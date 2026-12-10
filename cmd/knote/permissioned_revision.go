@@ -17,6 +17,7 @@ var errPermissionedRevisionUnavailable = errors.New("permissioned authorization 
 type permissionedRevisionState struct {
 	publisher     authz.RevisionPublisher
 	lifecycle     authz.RevocationLifecycle
+	cache         *authorized.QueryCache
 	scopeMu       sync.RWMutex
 	scope         authorized.ArtifactAuthorizationScope
 	scopeProvider func(context.Context) (authorized.ArtifactAuthorizationScope, error)
@@ -66,7 +67,7 @@ func newPermissionedRevisionState(
 		return nil, err
 	}
 	return &permissionedRevisionState{
-		publisher: publisher, lifecycle: lifecycle, scope: scope, scopeProvider: scopeProvider,
+		publisher: publisher, lifecycle: lifecycle, cache: cache, scope: scope, scopeProvider: scopeProvider,
 	}, nil
 }
 
@@ -119,6 +120,12 @@ func (s *permissionedRevisionState) refreshScope(ctx context.Context) error {
 	reservation, err := s.publisher.Reserve(ctx, current, target)
 	if err != nil {
 		return errPermissionedRevisionUnavailable
+	}
+	if s.cache != nil {
+		if _, err := s.cache.RotateEpoch(time.Now().UTC()); err != nil {
+			s.publisher.Abort(reservation)
+			return errPermissionedRevisionUnavailable
+		}
 	}
 	if err := s.publisher.Publish(ctx, reservation); err != nil {
 		s.publisher.Abort(reservation)

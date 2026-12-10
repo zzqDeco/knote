@@ -155,6 +155,7 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 		}
 	}
 	useCache := s.cache != nil
+	cacheEpoch := s.cache.currentEpoch()
 	var cacheKey queryCacheKey
 	if useCache && !s.traversal.enabled {
 		cacheKey = newQueryCacheKey(
@@ -297,7 +298,7 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("authorized query evidence package: %w", err)
 	}
-	if useCache && s.cache.containsInvalidatedResource(evidenceResourceIDs(checked.handles, checked.boundaries)) {
+	if useCache && s.cache.containsInvalidatedSince(cacheEpoch, evidenceResourceIDs(checked.handles, checked.boundaries)) {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
 
@@ -330,7 +331,7 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 		return QueryResult{}, fmt.Errorf("authorized query generate result: %w", err)
 	}
 	result = QueryResult{Generation: generation, Evidence: evidencePackage}
-	if useCache && !s.cache.put(cacheKey, result) {
+	if useCache && !s.cache.putAtEpoch(cacheEpoch, cacheKey, result) {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
 	return result, nil
@@ -766,7 +767,8 @@ func (s *Service) OpenCitation(
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	resourceIDs := evidenceResourceIDs(bindings.handles, bindings.boundaries)
-	if s.cache != nil && s.cache.containsInvalidatedResource(resourceIDs) {
+	cacheEpoch := s.cache.currentEpoch()
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	if _, err := s.checkCachedDecisionBindings(ctx, current, "c", bindings, nil); err != nil {
@@ -783,7 +785,7 @@ func (s *Service) OpenCitation(
 	if _, err := s.checkCachedDecisionBindings(ctx, current, "c-final", bindings, nil); err != nil {
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
-	if s.cache != nil && s.cache.containsInvalidatedResource(resourceIDs) {
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	return selected, nil

@@ -678,6 +678,128 @@ func cacheTestServiceWithLimits(
 	return service
 }
 
+func TestQueryCacheRotatesEpochInsteadOfDisablingAfter10000Revocations(t *testing.T) {
+	now := time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC)
+	cache, err := newQueryCache(16, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
+	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(document)}
+	authorizer := &queryTestAuthorizer{}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+		document.ResourceID: queryTestItem(document),
+	}}
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+
+	if _, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question: "before-rotation", Authorization: queryTestAuthorization("alice", "req-before"),
+	}); err != nil {
+		t.Fatalf("initial query failed: %v", err)
+	}
+	if cache.Epoch() != 1 {
+		t.Fatalf("initial epoch = %d, want 1", cache.Epoch())
+	}
+
+	rotations := 0
+	revokedAt := now.Add(-time.Second)
+	var lastRevoked protocol.ResourceID
+	for index := 1; index <= maxQueryCacheCapacity+2_000; index++ {
+		lastRevoked = protocol.ResourceID(fmt.Sprintf("res_%032x", index))
+		res, err := cache.InvalidateResource(lastRevoked, revokedAt)
+		if err != nil {
+			t.Fatalf("invalidate %d failed: %v", index, err)
+		}
+		if res.EpochRotated {
+			rotations++
+		}
+	}
+	if rotations != 1 || cache.Epoch() != 2 {
+		t.Fatalf("rotations=%d epoch=%d, want 1 rotation to epoch 2", rotations, cache.Epoch())
+	}
+	if !cache.containsInvalidatedResource([]protocol.ResourceID{lastRevoked}) {
+		t.Fatal("most recently revoked resource must remain tombstoned in new epoch")
+	}
+
+	// Unrelated valid resources must remain queryable and cacheable (no permanent global DoS).
+	after, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question: "after-12k-revocations", Authorization: queryTestAuthorization("alice", "req-after-1"),
+	})
+	if err != nil {
+		t.Fatalf("query after 12,000 revocations failed (global DoS regression): %v", err)
+	}
+	if after.Generation.Answer != "authorized answer" {
+		t.Fatalf("unexpected answer after rotation: %q", after.Generation.Answer)
+	}
+	beforeCalls := backend.retrieveCalls
+	if _, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question: "after-12k-revocations", Authorization: queryTestAuthorization("alice", "req-after-2"),
+	}); err != nil {
+		t.Fatalf("cached query after rotation failed: %v", err)
+	}
+	if backend.retrieveCalls != beforeCalls {
+		t.Fatalf("cache should serve hits cleanly in new epoch: retrieveCalls %d -> %d", beforeCalls, backend.retrieveCalls)
+	}
+}
+
+func TestQueryCacheEpochRotationRejectsInFlightQueryFromPriorEpoch(t *testing.T) {
+	now := time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC)
+	cache, err := newQueryCacheWithLimits(8, 2, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
+	request := protocol.QueryRequest{
+		Question: "in-flight", Authorization: queryTestAuthorization("alice", "req-inflight"),
+	}
+	key := cacheTestKey(request, "retriever-v1", "prompt-v1")
+	result := QueryResult{
+		Generation: kag.GenerateResult{Answer: "answer"},
+		Evidence:   protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
+	}
+
+	startEpoch := cache.currentEpoch()
+	if _, err := cache.InvalidateResource("res_00000000000000000000000000000001", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.InvalidateResource("res_00000000000000000000000000000002", now); err != nil {
+		t.Fatal(err)
+	}
+	// 3rd unique invalidation triggers epoch rotation from 1 -> 2.
+	rotated, err := cache.InvalidateResource("res_00000000000000000000000000000003", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rotated.EpochRotated || rotated.Epoch != 2 {
+		t.Fatalf("expected epoch rotation to 2, got %+v", rotated)
+	}
+	if !cache.containsInvalidatedSince(startEpoch, []protocol.ResourceID{document.ResourceID}) {
+		t.Fatal("in-flight operation from prior epoch must fail closed after rotation")
+	}
+	if cache.putAtEpoch(startEpoch, key, result) {
+		t.Fatal("in-flight result from prior epoch must not repopulate cache")
+	}
+	// A fresh operation starting in epoch 2 succeeds and populates the cache.
+	freshEpoch := cache.currentEpoch()
+	if cache.containsInvalidatedSince(freshEpoch, []protocol.ResourceID{document.ResourceID}) {
+		t.Fatal("fresh operation for unrelated resource in new epoch should not be blocked")
+	}
+	if !cache.putAtEpoch(freshEpoch, key, result) {
+		t.Fatal("fresh operation in new epoch should populate cache")
+	}
+	// Explicit RotateEpoch clears entries and bumps epoch to 3.
+	explicit, err := cache.RotateEpoch(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !explicit.EpochRotated || explicit.Epoch != 3 || explicit.RemovedEntries != 1 {
+		t.Fatalf("explicit RotateEpoch = %+v, want epoch=3 removed=1", explicit)
+	}
+	if _, ok := cache.get(key); ok {
+		t.Fatal("RotateEpoch did not evict prior epoch entry")
+	}
+}
+
 func TestQueryCacheQuestionDigestIsExact(t *testing.T) {
 	base := protocol.QueryRequest{Question: "question", Authorization: queryTestAuthorization("alice", "request-1")}
 	changed := base

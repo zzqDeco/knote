@@ -97,7 +97,8 @@ func (s *Service) AuthorizeProtectedContent(
 		return LiveAuthorizationReport{}, ErrProtectedContentUnavailable
 	}
 	resourceIDs := protectedBindingResourceIDs(binding)
-	if s.cache != nil && s.cache.containsInvalidatedResource(resourceIDs) {
+	cacheEpoch := s.cache.currentEpoch()
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
 		return LiveAuthorizationReport{}, ErrProtectedContentUnavailable
 	}
 	report, err := s.liveAuthorizationReport(ctx, current, binding, "replay")
@@ -111,7 +112,7 @@ func (s *Service) AuthorizeProtectedContent(
 	if err != nil || !report.Allowed() {
 		return report, ErrProtectedContentUnavailable
 	}
-	if s.cache != nil && s.cache.containsInvalidatedResource(resourceIDs) {
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
 		return report, ErrProtectedContentUnavailable
 	}
 	return report, nil
