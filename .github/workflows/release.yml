@@ -111,6 +111,7 @@ jobs:
             if [[ "${goos}" == "windows" ]]; then bin="${bin}.exe"; fi
             GOOS="${goos}" GOARCH="${goarch}" go build -trimpath -ldflags "${ldflags}" -o "${bin}" ./cmd/knote
             cp -R adapters "${name}/"
+            rm -rf "${name}/adapters/kag/__pycache__" "${name}/adapters/kag/"*test*.py
             if [[ "${goos}" == "windows" ]]; then
               (cd "${name}" && zip -qr "../dist/${name}.zip" ./*)
             else
@@ -120,6 +121,10 @@ jobs:
           done
           for archive in dist/knote_${RELEASE_TAG}_windows_*.zip; do
             unzip -Z1 "${archive}" | grep -Fx 'adapters/kag/knote_kag_adapter.py'
+            if unzip -Z1 "${archive}" | grep -E 'adapters/kag/.*test.*\.py$'; then
+              printf 'unexpected adapter test file in %s\n' "${archive}" >&2
+              exit 1
+            fi
           done
           (cd dist && shasum -a 256 * > checksums.txt)
 

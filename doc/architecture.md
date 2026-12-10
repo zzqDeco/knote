@@ -27,7 +27,7 @@ flowchart LR
   Runtime --> RepoIf["internal/repository interfaces"]
   EinoRunner --> EinoTools
   EinoTools --> Versioned
-  EinoTools -. deterministic fake composition .-> Authorized["internal/knowledge/authorized"]
+  EinoTools -. opt-in permissioned composition .-> Authorized["internal/knowledge/authorized"]
   Runtime --> Versioned["internal/knowledge/versioned"]
   Authorized --> Authz["internal/authz"]
   Authorized --> Catalog["internal/catalog"]
@@ -47,7 +47,7 @@ flowchart LR
   RepoIf -. future .-> Remote["internal/repository/remote"]
 ```
 
-`cmd/knote` is the composition root that creates `local.Store`, `kag.Client`, `versioned.Service`, Eino tools, the Eino runner, and `runtime.Manager`. The permissioned query application is currently selected only for deterministic fake mode; real primitive-provider composition is exercised by the dedicated smoke harness rather than the normal CLI. `internal/runtime` does not import the local repository, KAG backend, Python adapter, or TUI.
+`cmd/knote` is the composition root that creates `local.Store`, `kag.Client`, `versioned.Service`, optional `authorized.Service` + OpenFGA + `internal/telemetry`, Eino tools, the Eino runner, and `runtime.Manager`. Opt-in real permissioned composition is selected via `KNOTE_PERMISSIONED=1` (with post-`/build` and post-`/checkout` authorization scope refresh and CAS session rebinding); `KNOTE_KAG_FAKE=1` selects deterministic fake permissioned mode without mutating `.knote/config.yaml` on disk. `internal/runtime` does not import the local repository, KAG backend, Python adapter, or TUI.
 
 ## Runtime Layers
 
@@ -102,7 +102,7 @@ The first five methods are legacy/build compatibility contracts. The complete re
 
 The four permissioned primitives are the current authorized boundary. Discover returns a complete deterministic body-free resource catalog. Retrieve and expand return exact versioned resource handles without bodies, predicate labels, or relation text. Generate accepts only the already-authorized, digest-verified exact evidence set. `internal/knowledge/authorized.Service` owns `discover -> pre-ranking authorize -> retrieve -> per-hop authorize/expand -> exact load -> final authorize -> generate`; it never falls back to legacy `kag.query` or `kag.explain`.
 
-Fake mode implements the boundary deterministically. Real mode validates the immutable graph bundle before loading an operator-configured provider. The provider can return only allowlisted opaque graph IDs for retrieve; expand traverses verified `claim_bindings.jsonl` one structural hop at a time; generate receives only validated evidence. Provider output cannot define resource metadata, citations, or trace membership. ADR 0002 records the interception decision, ADR 0003 defines graph identity, and ADR 0004 defines the real provider contract. These real primitives and the OpenFGA/OpenSPG path are smoke-tested, but the normal CLI does not yet select the real permissioned composition.
+Fake mode implements the boundary deterministically. Real mode validates the immutable graph bundle before loading an operator-configured provider. The provider can return only allowlisted opaque graph IDs for retrieve; expand traverses verified `claim_bindings.jsonl` one structural hop at a time; generate receives only validated evidence. Provider output cannot define resource metadata, citations, or trace membership. ADR 0002 records the interception decision, ADR 0003 defines graph identity, and ADR 0004 defines the real provider contract. Real permissioned composition is selectable in `cmd/knote` via `KNOTE_PERMISSIONED=1` and verified by mandatory built-binary PTY acceptance (`scripts/smoke_permissioned_binary.sh`) as well as the disposable OpenFGA/OpenSPG live smoke (`scripts/smoke_permissioned_graph_real.sh`).
 
 Each Go client call starts one adapter subprocess. Context cancellation or timeout terminates that subprocess through `exec.CommandContext` and returns the caller's context error after reaping it. Real provider calls run behind an isolated runner and guardian with process-group or descendant cleanup, Linux subreaping, and a Windows kill-on-close job so detached helpers cannot outlive cancellation. `kag.cancel` remains a compatibility acknowledgement for its own one-request process and cannot interrupt another call.
 
