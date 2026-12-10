@@ -1,172 +1,82 @@
 # Architecture
 
-`knote` is a local-first TUI application with a small composition root and layered runtime boundaries:
+`knote` is an online MCP-first permissioned knowledge foundation and local CLI control plane delivered as a single static Go binary (`CGO_ENABLED=0`):
 
-1. `cmd/knote` parses CLI flags and wires concrete implementations.
-2. `internal/tui` owns Bubble Tea projection and keyboard interaction.
-3. `internal/runtime` owns Eino-only session/thread lifecycle, event dispatch, task controls, slash routing, confirm routing, and runner management.
-4. `internal/knowledge/versioned` owns versioned build/query/explain/eval/diff/commit/release/checkout/status operations and projection builds.
-5. `internal/knowledge/authorized` owns the authorization-aware query gateway, bounded Claim traversal, cache, citations, and revocation handling.
-6. `internal/authz` owns local/OpenFGA authorization checks and model contracts; `internal/catalog` owns deterministic projection planning, immutable serving snapshots, and graph bindings.
-7. `internal/eino/tools` exposes versioned and permissioned knowledge operations as shallow Eino `InvokableTool` adapters.
-8. `internal/runtime/eino` is the Eino ADK runner bridge. It constructs an OpenAI-compatible `ChatModelAgent`, inventories knote tools, and projects ADK events back to knote events.
-9. `internal/repository` defines workspace/session/version interfaces; `internal/repository/local` implements them with the local filesystem and Git CLI.
-10. `internal/knowledge/kag` owns the OpenSPG/KAG boundary and Python NDJSON adapter subprocess.
-11. `internal/repository/remote` is a future adapter skeleton for GitHub/Gitea/GitLab-style backends.
-
-The TUI and runtime are in the same Go binary. The KAG adapter remains a subprocess because OpenSPG/KAG is Python-native and has heavier environment requirements. The stable artifact contract is owned by knote, not by KAG.
+1. `cmd/knote` dispatches CLI subcommands (`serve`, `build`, `retrieve`, `reconcile`, `revoke`, `status`, `tui`) while keeping legacy root flag compatibility, and wires storage, authorization, retrieval, and optional Eino runtime dependencies.
+2. `internal/gateway` owns the online Streamable HTTP & stdio MCP (`2025-03-26`) server, per-request HS256 Bearer JWT and static stdio authenticators, strict-schema tool decoding, server-side `ScopeManager` (atomic revisions + epoch revocation/refresh), and `/healthz` + `/v1/admin/*` endpoints.
+3. `internal/knowledge/authorized` owns the fail-closed pre-ranking authorization pipeline, paginated discovery past 100 resources, bounded per-hop Claim traversal, Evidence-First `RetrieveEvidence` API, manifest-fingerprint verified bundle caching, epoch-rotated `QueryCache`, citation re-verification, and derived-artifact access checks.
+4. `internal/knowledge/hybrid` implements `kag.PrimitiveBackend` directly in Go over verified bundle files (ASCII/CJK-aware scoped BM25 with zero unauthorized corpus leakage, optional pre-filtered Vector RRF fusion, and native Go Claim traversal) so the default query hot path requires zero Python subprocesses.
+5. `internal/authz` owns OpenFGA 1.1 ReBAC checks and batch checks, full structural Catalog tuple projection (`ProjectCatalogStructuralTuples`), Claim tuple reconciliation, transactional per-batch tuple writes, atomic revision publishing, and epoch revocation lifecycle gates.
+6. `internal/catalog` owns deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe cross-platform projection storage.
+7. `internal/knowledge/versioned` owns versioned build/query/explain/eval/diff/commit/release/checkout orchestration and deterministic immutable bundle builds.
+8. `internal/repository` defines workspace/session/version contracts; `internal/repository/local` implements them over atomic filesystem bundles and the Git CLI (`internal/repository/remote` remains an unimplemented skeleton).
+9. `internal/tui`, `internal/runtime`, `internal/runtime/eino`, and `internal/eino/tools` implement the optional interactive Bubble Tea workbench and Eino ADK agent bridge.
+10. `internal/knowledge/kag` and `adapters/kag` isolate the optional OpenSPG/KAG Python NDJSON subprocess bridge behind `knote`-owned artifact and security contracts.
 
 ## Dependency Flow
 
 ```mermaid
 flowchart LR
-  User["User input"] --> TUI["internal/tui"]
-  TUI --> Runtime["internal/runtime"]
-  Runtime --> EinoRunner["internal/runtime/eino ADK runner"]
+  MCPClient["MCP Clients (HTTP / stdio)"] --> Gateway["internal/gateway"]
+  CLI["CLI Subcommands (cmd/knote)"] --> Versioned["internal/knowledge/versioned"]
+  CLI --> Authz["internal/authz"]
+  CLI --> Gateway
+  TUI["internal/tui (optional)"] --> Runtime["internal/runtime"]
+  Runtime --> EinoRunner["internal/runtime/eino"]
   Runtime --> EinoTools["internal/eino/tools"]
   Runtime --> RepoIf["internal/repository interfaces"]
   EinoRunner --> EinoTools
   EinoTools --> Versioned
-  EinoTools -. opt-in permissioned composition .-> Authorized["internal/knowledge/authorized"]
-  Runtime --> Versioned["internal/knowledge/versioned"]
-  Authorized --> Authz["internal/authz"]
+  EinoTools -. "permissioned" .-> Authorized["internal/knowledge/authorized"]
+  Gateway --> Authorized
+  Gateway --> Authz
+  Authorized --> Authz
   Authorized --> Catalog["internal/catalog"]
-  Authorized --> Kag
+  Authorized --> Hybrid["internal/knowledge/hybrid (default)"]
+  Authorized -. "optional KAG plugin" .-> Kag["internal/knowledge/kag"]
   Versioned --> Catalog
   Versioned --> RepoIf
   Catalog --> RepoIf
-  Versioned --> Kag["internal/knowledge/kag"]
+  Versioned -. "optional KAG build" .-> Kag
   Kag --> Adapter["adapters/kag/knote_kag_adapter.py"]
-  Adapter --> OpenSPG["OpenSPG/KAG"]
-  RepoIf -. implemented by .-> Local["internal/repository/local"]
-  Local --> Sessions[".knote/sessions/*.jsonl"]
-  Local --> Config[".knote/config.yaml"]
-  Local --> Artifacts["artifacts/*.jsonl"]
-  Local --> Evals["evals/*.jsonl"]
+  RepoIf -. "implemented by" .-> Local["internal/repository/local"]
+  Local --> Artifacts["artifacts/bundles/ & .knote/"]
   Local --> Git["Git CLI"]
-  RepoIf -. future .-> Remote["internal/repository/remote"]
 ```
 
-`cmd/knote` is the composition root that creates `local.Store`, `kag.Client`, `versioned.Service`, optional `authorized.Service` + OpenFGA + `internal/telemetry`, Eino tools, the Eino runner, and `runtime.Manager`. Opt-in real permissioned composition is selected via `KNOTE_PERMISSIONED=1` (with post-`/build` and post-`/checkout` authorization scope refresh and CAS session rebinding); `KNOTE_KAG_FAKE=1` selects deterministic fake permissioned mode without mutating `.knote/config.yaml` on disk. `internal/runtime` does not import the local repository, KAG backend, Python adapter, or TUI.
+Package import invariants across `internal/tui`, `internal/runtime`, `internal/runtime/eino`, `internal/knowledge/versioned`, `internal/knowledge/hybrid`, and `internal/gateway` are continuously enforced by `tests/boundary/boundary_test.go`.
 
-## Runtime Layers
+## Gateway And Identity Boundary
 
-`internal/runtime` is the interaction boundary for TUI now and Web later. It exposes start, message, confirm, interrupt, task stop, status, subscription, and runner info methods. Runtime owns the active session/thread state, deterministic slash routing, pending side-effect confirmations, and event fanout.
+In online mode (`knote serve`), caller identity (`PrincipalClaims`) is extracted exclusively at the trusted transport boundary (HS256 Bearer JWT for Streamable HTTP, or configured OS/process identity for `--mcp-stdio`). `internal/gateway.ScopeManager` combines the authenticated caller claims with the server-side `BundleEvidenceLoader.CurrentAuthorizationScope` and active `AuthorizationRevision` to construct `protocol.AuthorizationContext` per request.
 
-The runtime is Eino-only. Ordinary user messages go through the Eino ADK `ChatModelAgent`; slash commands are routed deterministically by runtime to either local session/status behavior or knote Eino tools. Startup requires an OpenAI-compatible profile and API key from `.knote/config.yaml` plus environment overrides such as `KNOTE_EINO_PROVIDER`, `KNOTE_EINO_MODEL`, `KNOTE_EINO_API_KEY`, `KNOTE_EINO_BASE_URL`, and `KNOTE_EINO_REASONING_EFFORT`. `OPENAI_MODEL`, `OPENAI_API_KEY`, and `OPENAI_BASE_URL` are also accepted. `KNOTE_RUNTIME_MODE=direct` is rejected.
+All MCP tool payloads (`knote_retrieve_evidence`, `knote_open_citation`, `knote_read_derived_artifact`, `knote_scope_status`) are decoded with `DisallowUnknownFields`, failing closed with `-32602` on unknown/smuggled fields and collapsing downstream authorization, existence, cache-epoch, or scope-drift failures to anti-oracle messages (`protected content is unavailable` / `citation is unavailable`).
 
-`internal/runtime/eino` holds the Eino-facing runner. It converts knote `InvokableTool` adapters into Eino base tools, constructs the OpenAI-compatible chat model, builds the ADK agent, executes turns through `adk.Runner`, and projects ADK tool/assistant/interrupt events into knote protocol events. It does not own knowledge semantics.
+## Knowledge Retrieval And KAG
 
-`internal/eino/tools` is intentionally shallow. Each tool parses JSON arguments, calls `internal/knowledge/versioned`, and returns JSON. Mutating tools require a side-effect gate so they cannot bypass runtime confirmation.
+`internal/knowledge/versioned` builds immutable, content-addressed artifact bundles (`documents.jsonl`, `chunks.jsonl`, `entities.jsonl`, `relations.jsonl`, `claims.jsonl`, `graph_bindings.jsonl`, `claim_bindings.jsonl`, `summaries.jsonl`, `projection.json`, `manifest.json`, `schema.yaml`, `build_report.md`) selected atomically via `artifacts/current.json`. Pure-Go `knote build` builds cold workspaces cleanly with zero Python or external LLM dependencies.
 
-Eino side effects are bridged back through runtime confirmation instead of executing directly. In Eino mode, mutating tools call a `SideEffectGate`; runtime stores the pending request, emits one `confirm.request` at a time, and only executes the approved tool once after TUI approval. Queued confirmations are FIFO, request ids include a monotonic suffix, and adapter failures returned by approved tools are projected as `tool.error`/`error` rather than `tool.complete`.
+On the query hot path, `internal/knowledge/authorized.Service` executes:
 
-The local OpenAI-compatible path is validated manually with `scripts/smoke_eino_local_proxy.sh`. That script probes `/v1/models`, starts the Eino-only TUI, requires a permissioned `knote_query` tool call, and waits for the evidence-bound `knote-authorized-ok` response. The smoke is intentionally manual because it depends on a local proxy and API key.
+1. **Paginated Discovery**: Calls `Discover` using monotonic `AfterResourceID` cursors up to 10,000 resources (breaking the legacy 100-resource ceiling) while detecting cross-page projection drift.
+2. **Pre-Ranking Authorization**: Batch-checks discovered boundaries via `internal/authz` before ranking; failed OpenFGA checks fail closed and record `OutcomeFailed` in closed-schema telemetry rather than being misclassified as policy denials.
+3. **Scoped Hybrid or Optional KAG Retrieval**: Calls `Retrieve` with only the pre-authorized `AllowedResources`. Default `hybrid.Engine` computes BM25 IDF/avgdl strictly over those allowed resources and runs optional pre-filtered vector RRF fusion in Go.
+4. **Bounded Per-Hop Traversal**: Expands `claim_bindings.jsonl` up to configured depth/frontier budgets, checking every frontier and participating source/entity/claim boundary live against OpenFGA.
+5. **Exact Load & Final Live Check**: Loads digest-verified content from the manifest-keyed `BundleEvidenceLoader` cache, performs the final higher-consistency check, and verifies cache epoch continuity before returning `EvidenceResult` (Evidence-First) or passing evidence to optional `Generate`.
 
-## Runtime And TUI
+When `--backend kag` is enabled, `internal/knowledge/kag` manages one-request Python subprocesses (`adapters/kag/knote_kag_adapter.py`) with isolated runner/guardian cleanup.
 
-`internal/tui` owns screen projection only. It keeps the transcript, composer history, overlay state, and status line, then calls runtime methods for every user intent. It does not execute Git, artifact, KAG, Eino, or repository side effects directly.
+## Authorization, Structural Reconciliation, And Epoch Revocation
 
-`internal/runtime` owns the event stream. User messages become `message.user`; read-only slash commands return status, details, settings, versions, or diff events; side-effecting slash commands first emit `confirm.request`. Confirmed actions are validated against runtime-owned pending confirmation state before they can run.
+`internal/authz` binds the OpenFGA 1.1 schema (`organization`, `knowledge_base`, `document`, `entity`, `claim`) cleanly separated into two sync planes:
 
-## Session Data
+- **Structural Tuples** (`ProjectCatalogStructuralTuples` / `PlanStructuralTupleDelta`): Automatically derived from published Catalog projections (`organization`, `parent`, `source_document`, `subject`, `object`) and synced deterministically via `knote reconcile` with per-batch OpenFGA write timeouts.
+- **Subject ACL Tuples** (`member`, `viewer`, `editor`, `restricted`): Managed independently by IdP/administrators so catalog rebuilds never overwrite human grants or restrictions.
 
-Each session is a JSONL event log under `.knote/sessions/<session-id>.jsonl`. `/clear` appends a `view.clear` event so the TUI projection resets without deleting history. `/new` creates a new session id and emits fresh `gateway.ready` and `session.info` events.
+`QueryCache` tracks per-resource invalidations within a monotonic `Epoch` generation (`maxInvalidations = 10_000`) and rotates epochs (`RotateEpoch`) when hitting the tombstone cap, refreshing scopes (`/v1/admin/refresh`), or revoking resources (`/v1/admin/revoke`), eliminating global 10k-revocation lockouts while failing closed all in-flight operations started in prior epochs.
 
-Permissioned sessions pair the event log with a versioned `.authorization.json` metadata envelope. Resume fails closed before loading history when the envelope is missing or its tenant, knowledge base, principal, authorization model, identity/ACL watermarks, task scope, or consistency preference differs. Protected blocks are then reauthorized against current policy before replay; legacy, malformed, or denied protected content is not restored.
+## Local Repository, TUI, And Release Governance
 
-## Knowledge And KAG
+`internal/repository/local` persists sessions (`0700`/`0600` on POSIX), config, evals, and atomic artifact bundles, using `git status --porcelain=v1 -z` for runtime-path-aware dirtiness detection. Optional Eino/TUI mode keeps `KNOTE_KAG_FAKE=1` purely in memory without mutating `.knote/config.yaml`, protects interactive mutations via runtime confirmation gates, and rejects unpermissioned `/eval`.
 
-`internal/knowledge/versioned` implements knote's versioned knowledge semantics:
-
-- `/build` reads sources through `repository.Workspace`, calls `kag.Backend.Build`, normalizes results into knote artifact records, and writes an `ArtifactSet` through the repository.
-- Natural-language query and explain prefer KAG, then fall back to stable local summaries when KAG is unavailable or empty.
-- The versioned service retains eval/report and knowledge-hash semantics, but runtime rejects `/eval` because the legacy explain dependency is not a permissioned-query boundary. Evaluation must not be re-exposed until it consumes only authorized evidence.
-- Version commands delegate to `repository.Versions`, so Git-backed local versions and future remote-backed versions share the same semantic facade.
-
-`internal/knowledge` remains a compatibility shim over `internal/knowledge/versioned` while old imports are being removed.
-
-`internal/knowledge/kag` talks to `adapters/kag/knote_kag_adapter.py` over newline-delimited JSON on stdio. Public methods are:
-
-- `kag.health`
-- `kag.build`
-- `kag.query`
-- `kag.explain`
-- `kag.cancel`
-- `kag.discover`
-- `kag.retrieve`
-- `kag.expand`
-- `kag.generate`
-
-The first five methods are legacy/build compatibility contracts. The complete real `kag.query` and `kag.explain` solver path is not a permissioned-query boundary: retrieval summaries, graph selectors, task memory, and intermediate LLM calls can observe content before the final answer returns.
-
-The four permissioned primitives are the current authorized boundary. Discover returns a complete deterministic body-free resource catalog. Retrieve and expand return exact versioned resource handles without bodies, predicate labels, or relation text. Generate accepts only the already-authorized, digest-verified exact evidence set. `internal/knowledge/authorized.Service` owns `discover -> pre-ranking authorize -> retrieve -> per-hop authorize/expand -> exact load -> final authorize -> generate`; it never falls back to legacy `kag.query` or `kag.explain`.
-
-Fake mode implements the boundary deterministically. Real mode validates the immutable graph bundle before loading an operator-configured provider. The provider can return only allowlisted opaque graph IDs for retrieve; expand traverses verified `claim_bindings.jsonl` one structural hop at a time; generate receives only validated evidence. Provider output cannot define resource metadata, citations, or trace membership. ADR 0002 records the interception decision, ADR 0003 defines graph identity, and ADR 0004 defines the real provider contract. Real permissioned composition is selectable in `cmd/knote` via `KNOTE_PERMISSIONED=1` and verified by mandatory built-binary PTY acceptance (`scripts/smoke_permissioned_binary.sh`) as well as the disposable OpenFGA/OpenSPG live smoke (`scripts/smoke_permissioned_graph_real.sh`).
-
-Each Go client call starts one adapter subprocess. Context cancellation or timeout terminates that subprocess through `exec.CommandContext` and returns the caller's context error after reaping it. Real provider calls run behind an isolated runner and guardian with process-group or descendant cleanup, Linux subreaping, and a Windows kill-on-close job so detached helpers cannot outlive cancellation. `kag.cancel` remains a compatibility acknowledgement for its own one-request process and cannot interrupt another call.
-
-Fake mode is selected with `KNOTE_KAG_FAKE=1` and returns deterministic responses for tests and local development. Legacy real build/query/explain expects OpenSPG at `127.0.0.1:8887` by default and `openspg-kag` importable from `KNOTE_PYTHON`. Real permissioned primitives additionally require `KNOTE_KAG_PERMISSIONED_PROVIDER=module:factory` and a current immutable graph bundle. KAG build output is normalized into knote-owned artifacts before it becomes part of the public workspace contract.
-
-## Authorization, Projection, And Revocation
-
-`internal/catalog` plans complete replacement projections and publishes only immutable snapshots whose content, ACL, index, and graph identities agree. The selected bundle is the sole serving identity authority; OpenSPG IDs, labels, snippets, solver traces, and caller-supplied DSL are not trusted as bindings.
-
-`internal/authz` batches authorization decisions through a strict fail-closed contract. `internal/knowledge/authorized` authorizes the body-free catalog before ranking, authorizes each traversal frontier and Claim/object hop, validates exact content digests before use, and authorizes the final path/evidence set before generation. Denied or cross-tenant resources cannot participate in relevance, traversal, exact load, generation, traces, or citations.
-
-Authorized cache keys bind visibility, execution, traversal, projection, identity, and ACL state; cache hits are live-revalidated. Revocation installs permanent tombstones before further authorization, blocks in-flight repopulation, and closes future cache, citation, and protected-session replay. This cannot retract content that a user already viewed or copied.
-
-## Local Repository
-
-`internal/repository/local` implements the repository interfaces for the MVP:
-
-- `.knote/config.yaml`
-- `.knote/sessions/*.jsonl`
-- `sources/`
-- `artifacts/*.jsonl`
-- `evals/*.jsonl`
-- Git status, diff, log, commit, tag, and checkout
-
-The artifact files are:
-
-- `documents.jsonl`
-- `chunks.jsonl`
-- `entities.jsonl`
-- `relations.jsonl`
-- `claims.jsonl`
-- `graph_bindings.jsonl`
-- `claim_bindings.jsonl`
-- `summaries.jsonl`
-- `projection.json`
-- `manifest.json`
-- `schema.yaml`
-- `build_report.md`
-
-JSONL records are sorted by deterministic ids where applicable. Writes use temporary files and rename for atomic replacement. Runtime cache paths under `.knote/cache/`, `.knote/checkpoints/`, `.knote/kag-runtime/`, and `.knote/sessions/` are not knowledge artifacts.
-
-## Remote Repository Skeleton
-
-`internal/repository/remote` is intentionally not wired into `cmd/knote` for v0. It only models the future remote repository boundary and returns `repository.ErrRemoteNotImplemented` for every `Workspace`, `Sessions`, and `Versions` method.
-
-The remote model does not simulate a local dirty working tree. It uses explicit remote concepts:
-
-- base ref
-- draft tree
-- commit proposal
-- pull or merge request
-- tag or release
-
-This keeps runtime stable: future remote implementations can make `/commit` create a branch commit or PR without changing TUI command handling.
-
-## Git And Release Gate
-
-The local version implementation scopes version operations to `.knote/config.yaml`, `sources/`, `artifacts/`, and `evals/`. `/commit` stages only these paths. `/release` creates an annotated tag only after:
-
-1. the workspace is clean, ignoring runtime-only session/cache files;
-2. `evals/report.md` and `evals/results.jsonl` exist;
-3. eval results have no adapter errors;
-4. eval results are tied to the current knowledge hash.
-
-The knowledge hash covers `.knote/config.yaml`, `sources/`, `artifacts/`, and `evals/questions.jsonl`, so post-eval knowledge changes make the release gate fail until `/eval` is rerun.
-
-The current permissioned runtime cannot refresh that report because `/eval` fails closed. Repository product releases therefore use the reviewed tag workflow; this service-level knowledge release gate remains available only to workspaces with an already valid report until a permissioned evaluation path is implemented.
+Repository branching follows Trunk-Based Development targeting `main`, with releases cut exclusively by pushing a new immutable `release/vMAJOR.MINOR.PATCH` branch from verified `main` (see `CONTRIBUTING.md`).
