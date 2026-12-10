@@ -15,14 +15,21 @@ const maxQueryCacheCapacity = 10_000
 // QueryCache is a bounded, insertion-ordered cache for authorized query
 // results. Entries are only usable through Service, which revalidates every
 // authorization and evidence boundary before returning a hit.
+//
+// Revocations are tracked per resource inside the current cache epoch. When
+// the bounded tombstone set reaches maxInvalidations, QueryCache rotates to a
+// new epoch (clearing stale entries and tombstones while failing closed any
+// in-flight operation started in the previous epoch) instead of permanently
+// disabling the cache.
 type QueryCache struct {
-	mu           sync.Mutex
-	capacity     int
-	now          func() time.Time
-	nextRevision uint64
-	entries      map[queryCacheKey]queryCacheEntry
-	invalidated  map[protocol.ResourceID]struct{}
-	disabled     bool
+	mu               sync.Mutex
+	capacity         int
+	maxInvalidations int
+	now              func() time.Time
+	epoch            uint64
+	nextRevision     uint64
+	entries          map[queryCacheKey]queryCacheEntry
+	invalidated      map[protocol.ResourceID]struct{}
 }
 
 type queryCacheKey struct {
@@ -62,6 +69,8 @@ type CacheInvalidationResult struct {
 	ObservedAt         time.Time     `json:"observed_at"`
 	PropagationLatency time.Duration `json:"propagation_latency"`
 	RemovedEntries     int           `json:"removed_entries"`
+	Epoch              uint64        `json:"epoch,omitempty"`
+	EpochRotated       bool          `json:"epoch_rotated,omitempty"`
 }
 
 // NewQueryCache creates a bounded cache. Capacity is counted in complete query
@@ -71,17 +80,26 @@ func NewQueryCache(capacity int) (*QueryCache, error) {
 }
 
 func newQueryCache(capacity int, now func() time.Time) (*QueryCache, error) {
+	return newQueryCacheWithLimits(capacity, maxQueryCacheCapacity, now)
+}
+
+func newQueryCacheWithLimits(capacity int, maxInvalidations int, now func() time.Time) (*QueryCache, error) {
 	if capacity < 1 || capacity > maxQueryCacheCapacity {
 		return nil, fmt.Errorf("authorized query cache capacity must be between 1 and %d", maxQueryCacheCapacity)
+	}
+	if maxInvalidations < 1 || maxInvalidations > maxQueryCacheCapacity {
+		return nil, fmt.Errorf("authorized query cache invalidation limit must be between 1 and %d", maxQueryCacheCapacity)
 	}
 	if now == nil {
 		return nil, fmt.Errorf("authorized query cache clock is required")
 	}
 	return &QueryCache{
-		capacity:    capacity,
-		now:         now,
-		entries:     make(map[queryCacheKey]queryCacheEntry, capacity),
-		invalidated: make(map[protocol.ResourceID]struct{}),
+		capacity:         capacity,
+		maxInvalidations: maxInvalidations,
+		now:              now,
+		epoch:            1,
+		entries:          make(map[queryCacheKey]queryCacheEntry, capacity),
+		invalidated:      make(map[protocol.ResourceID]struct{}),
 	}, nil
 }
 
@@ -117,7 +135,21 @@ func newQueryCacheKey(
 }
 
 func (c *QueryCache) initialized() bool {
-	return c != nil && c.capacity > 0 && c.now != nil && c.entries != nil && c.invalidated != nil
+	return c != nil && c.capacity > 0 && c.maxInvalidations > 0 && c.epoch > 0 && c.now != nil && c.entries != nil && c.invalidated != nil
+}
+
+// Epoch returns the current monotonic cache generation epoch, or 0 if nil.
+func (c *QueryCache) Epoch() uint64 {
+	return c.currentEpoch()
+}
+
+func (c *QueryCache) currentEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epoch
 }
 
 func (c *QueryCache) get(key queryCacheKey) (queryCacheSnapshot, bool) {
@@ -126,9 +158,6 @@ func (c *QueryCache) get(key queryCacheKey) (queryCacheSnapshot, bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.disabled {
-		return queryCacheSnapshot{}, false
-	}
 	entry, ok := c.entries[key]
 	if !ok {
 		return queryCacheSnapshot{}, false
@@ -139,6 +168,10 @@ func (c *QueryCache) get(key queryCacheKey) (queryCacheSnapshot, bool) {
 // put returns false when a revocation tombstone prevents this result from
 // becoming current. Service uses the result to fail an in-flight query closed.
 func (c *QueryCache) put(key queryCacheKey, result QueryResult) bool {
+	return c.putAtEpoch(0, key, result)
+}
+
+func (c *QueryCache) putAtEpoch(startEpoch uint64, key queryCacheKey, result QueryResult) bool {
 	if c == nil {
 		return false
 	}
@@ -147,7 +180,7 @@ func (c *QueryCache) put(key queryCacheKey, result QueryResult) bool {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.disabled {
+	if startEpoch != 0 && c.epoch != startEpoch {
 		return false
 	}
 	for resourceID := range resourceIDs {
@@ -171,9 +204,6 @@ func (c *QueryCache) deleteIfRevision(key queryCacheKey, revision uint64) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.disabled {
-		return
-	}
 	if entry, ok := c.entries[key]; ok && entry.revision == revision {
 		delete(c.entries, key)
 	}
@@ -185,20 +215,21 @@ func (c *QueryCache) containsRevision(key queryCacheKey, revision uint64) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.disabled {
-		return false
-	}
 	entry, ok := c.entries[key]
 	return ok && entry.revision == revision
 }
 
 func (c *QueryCache) containsInvalidatedResource(resourceIDs []protocol.ResourceID) bool {
+	return c.containsInvalidatedSince(0, resourceIDs)
+}
+
+func (c *QueryCache) containsInvalidatedSince(startEpoch uint64, resourceIDs []protocol.ResourceID) bool {
 	if c == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.disabled {
+	if startEpoch != 0 && c.epoch != startEpoch {
 		return true
 	}
 	for _, resourceID := range resourceIDs {
@@ -209,11 +240,45 @@ func (c *QueryCache) containsInvalidatedResource(resourceIDs []protocol.Resource
 	return false
 }
 
+// RotateEpoch advances the cache generation, evicting all cached entries and
+// bounded tombstones from the prior epoch while failing closed any in-flight
+// operations that began before the rotation.
+func (c *QueryCache) RotateEpoch(revokedAt time.Time) (CacheInvalidationResult, error) {
+	if revokedAt.IsZero() {
+		return CacheInvalidationResult{}, fmt.Errorf("rotate authorized query cache epoch requires a timestamp")
+	}
+	if c == nil || !c.initialized() {
+		return CacheInvalidationResult{}, fmt.Errorf("authorized query cache is not initialized")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	observedAt := c.now().UTC()
+	if observedAt.IsZero() {
+		return CacheInvalidationResult{}, fmt.Errorf("authorized query cache clock returned a zero timestamp")
+	}
+	removed := len(c.entries)
+	c.epoch++
+	clear(c.entries)
+	clear(c.invalidated)
+	latency := observedAt.Sub(revokedAt.UTC())
+	if latency < 0 {
+		latency = 0
+	}
+	return CacheInvalidationResult{
+		ObservedAt:         observedAt,
+		PropagationLatency: latency,
+		RemovedEntries:     removed,
+		Epoch:              c.epoch,
+		EpochRotated:       true,
+	}, nil
+}
+
 // InvalidateResource removes every entry whose evidence, provenance, decision,
-// citation, or trace references resourceID. The resource remains invalidated
-// for this cache's lifetime so an in-flight query cannot repopulate it after
-// the revocation event. The result is safe for operational metrics because it
-// contains no cache key or content-bearing value.
+// citation, or trace references resourceID. Within the current epoch, the
+// resource stays tombstoned so an in-flight query cannot repopulate it. When
+// the bounded tombstone set reaches maxInvalidations, QueryCache rotates to a
+// new epoch (clearing old entries and tombstones and rejecting in-flight reads
+// from the prior epoch) and records resourceID in the fresh epoch.
 func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedAt time.Time) (CacheInvalidationResult, error) {
 	if err := resourceID.Validate(); err != nil {
 		return CacheInvalidationResult{}, fmt.Errorf("invalidate authorized query cache resource: %w", err)
@@ -230,20 +295,22 @@ func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedA
 	if observedAt.IsZero() {
 		return CacheInvalidationResult{}, fmt.Errorf("authorized query cache clock returned a zero timestamp")
 	}
-	if c.disabled {
-		return CacheInvalidationResult{ObservedAt: observedAt}, nil
-	}
-	if _, exists := c.invalidated[resourceID]; !exists && len(c.invalidated) >= maxQueryCacheCapacity {
+	if _, exists := c.invalidated[resourceID]; !exists && len(c.invalidated) >= c.maxInvalidations {
 		removed := len(c.entries)
+		c.epoch++
 		clear(c.entries)
 		clear(c.invalidated)
-		c.disabled = true
+		c.invalidated[resourceID] = struct{}{}
 		latency := observedAt.Sub(revokedAt.UTC())
 		if latency < 0 {
 			latency = 0
 		}
 		return CacheInvalidationResult{
-			ObservedAt: observedAt, PropagationLatency: latency, RemovedEntries: removed,
+			ObservedAt:         observedAt,
+			PropagationLatency: latency,
+			RemovedEntries:     removed,
+			Epoch:              c.epoch,
+			EpochRotated:       true,
 		}, nil
 	}
 	c.invalidated[resourceID] = struct{}{}
@@ -260,7 +327,10 @@ func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedA
 		latency = 0
 	}
 	return CacheInvalidationResult{
-		ObservedAt: observedAt, PropagationLatency: latency, RemovedEntries: removed,
+		ObservedAt:         observedAt,
+		PropagationLatency: latency,
+		RemovedEntries:     removed,
+		Epoch:              c.epoch,
 	}, nil
 }
 

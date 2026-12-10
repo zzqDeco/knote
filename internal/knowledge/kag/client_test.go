@@ -151,6 +151,26 @@ func TestResolveAdapterPathChecksExecutableParents(t *testing.T) {
 	}
 }
 
+func TestPythonBinPrefersPathVirtualenvOverSystemPython(t *testing.T) {
+	venvBin := t.TempDir()
+	fakePy := filepath.Join(venvBin, "python3")
+	if err := os.WriteFile(fakePy, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KNOTE_PYTHON", "")
+	t.Setenv("PATH", venvBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if got := pythonBin(); got != fakePy {
+		t.Fatalf("pythonBin() = %q, want PATH virtualenv %q", got, fakePy)
+	}
+
+	explicit := filepath.Join(venvBin, "custom-python")
+	t.Setenv("KNOTE_PYTHON", explicit)
+	if got := pythonBin(); got != explicit {
+		t.Fatalf("pythonBin() with KNOTE_PYTHON = %q, want %q", got, explicit)
+	}
+}
+
 func pythonForTest() string {
 	if _, err := os.Stat("/usr/bin/python3"); err == nil {
 		return "/usr/bin/python3"

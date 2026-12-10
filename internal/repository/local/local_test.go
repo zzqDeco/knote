@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1547,12 +1548,55 @@ func testSessionAuthorizationEnvelope(t *testing.T, sessionID, requestID string,
 
 func assertPermissions(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := info.Mode().Perm(); got != want {
 		t.Fatalf("%s permissions = %04o, want %04o", path, got, want)
+	}
+}
+
+func TestGitDirtyIgnoresLeadingSpaceRuntimePathsAndDetectsRenames(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{name: "empty", out: "", want: false},
+		{name: "leading space tracked runtime file", out: " M .knote/sessions/sess_1.jsonl\x00", want: false},
+		{name: "untracked runtime directory", out: "?? .knote/kag-runtime/\x00", want: false},
+		{name: "multiple runtime files", out: " M .knote/sessions/a.jsonl\x00?? .knote/projections/p1\x00", want: false},
+		{name: "runtime rename within runtime dir", out: "R  .knote/cache/b\x00.knote/cache/a\x00", want: false},
+		{name: "rename out of sources into runtime", out: "R  .knote/cache/leaked.md\x00sources/doc.md\x00", want: true},
+		{name: "modified knowledge source", out: " M sources/doc.md\x00", want: true},
+		{name: "malformed porcelain entry fails dirty", out: "bad\x00", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := porcelainZHasNonRuntimeChanges(tc.out); got != tc.want {
+				t.Fatalf("porcelainZHasNonRuntimeChanges(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
+	}
+
+	workspace := initRepo(t)
+	mustWrite(t, filepath.Join(workspace, ".knote", "cache", "tracked.txt"), "v1\n")
+	runGit(t, workspace, "add", "-f", ".gitignore", ".knote/cache/tracked.txt")
+	runGit(t, workspace, "commit", "-m", "initial")
+
+	// Modify only the tracked runtime-only file so git emits leading-space " M .knote/cache/tracked.txt".
+	mustWrite(t, filepath.Join(workspace, ".knote", "cache", "tracked.txt"), "v2\n")
+	if (gitClient{workspace: workspace}).Dirty(context.Background()) {
+		t.Fatal("modifying a runtime-only path with leading-space porcelain status must not mark workspace dirty")
+	}
+
+	mustWrite(t, filepath.Join(workspace, "sources", "note.md"), "# Note\n")
+	if !(gitClient{workspace: workspace}).Dirty(context.Background()) {
+		t.Fatal("adding a knowledge source must mark workspace dirty")
 	}
 }
 

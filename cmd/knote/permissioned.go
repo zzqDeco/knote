@@ -15,6 +15,7 @@ import (
 	einotools "github.com/zzqDeco/knote/internal/eino/tools"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
+	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
 	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -24,6 +25,7 @@ import (
 
 const (
 	permissionedEnabledEnv           = "KNOTE_PERMISSIONED"
+	permissionedBackendEnv           = "KNOTE_PERMISSIONED_BACKEND"
 	permissionedPrincipalEnv         = "KNOTE_PERMISSIONED_PRINCIPAL"
 	permissionedIdentityWatermarkEnv = "KNOTE_PERMISSIONED_IDENTITY_WATERMARK"
 	permissionedProviderEnv          = "KNOTE_KAG_PERMISSIONED_PROVIDER"
@@ -34,6 +36,8 @@ const (
 	openFGAConsistencyEnv            = "KNOTE_OPENFGA_CONSISTENCY"
 	permissionedTelemetryPathEnv     = "KNOTE_PERMISSIONED_TELEMETRY_PATH"
 
+	permissionedBackendKAG       = "kag"
+	permissionedBackendHybrid    = "hybrid"
 	permissionedQueryCacheSize   = 64
 	permissionedRetrieverVersion = "permissioned-retriever-v1"
 	permissionedPromptVersion    = "permissioned-prompt-v1"
@@ -45,6 +49,7 @@ var permissionedRequestSequence atomic.Uint64
 type permissionedRuntimeConfig struct {
 	Enabled           bool
 	Fake              bool
+	Backend           string
 	Principal         string
 	IdentityWatermark string
 	Provider          string
@@ -100,9 +105,21 @@ func loadPermissionedRuntimeConfig(fake bool) (permissionedRuntimeConfig, error)
 	if err != nil {
 		return permissionedRuntimeConfig{}, err
 	}
-	provider, err := requiredPermissionedEnv(permissionedProviderEnv)
-	if err != nil {
-		return permissionedRuntimeConfig{}, err
+	backend := strings.TrimSpace(os.Getenv(permissionedBackendEnv))
+	if backend == "" {
+		backend = permissionedBackendKAG
+	}
+	var provider string
+	switch backend {
+	case permissionedBackendKAG:
+		provider, err = requiredPermissionedEnv(permissionedProviderEnv)
+		if err != nil {
+			return permissionedRuntimeConfig{}, err
+		}
+	case permissionedBackendHybrid:
+		provider = strings.TrimSpace(os.Getenv(permissionedProviderEnv))
+	default:
+		return permissionedRuntimeConfig{}, fmt.Errorf("%s has unsupported value %q", permissionedBackendEnv, backend)
 	}
 	endpoint, err := requiredPermissionedEnv(openFGAEndpointEnv)
 	if err != nil {
@@ -140,7 +157,7 @@ func loadPermissionedRuntimeConfig(fake bool) (permissionedRuntimeConfig, error)
 		}
 	}
 	return permissionedRuntimeConfig{
-		Enabled: true, Principal: principal, IdentityWatermark: identityWatermark, Provider: provider,
+		Enabled: true, Backend: backend, Principal: principal, IdentityWatermark: identityWatermark, Provider: provider,
 		TelemetryPath: telemetryPath,
 		OpenFGA: authz.OpenFGAConfig{
 			Endpoint: endpoint, StoreID: storeID, AuthorizationModelID: modelID,
@@ -215,8 +232,19 @@ func newPermissionedApplication(
 	if err != nil {
 		return nil, fmt.Errorf("initialize permissioned OpenFGA authorizer: %w", err)
 	}
+	primitiveBackend := backend
+	if config.Backend == permissionedBackendHybrid {
+		hybridEngine, err := hybrid.New(hybrid.Options{
+			Reader:      reader,
+			Synthesizer: permissionedHybridSynthesizer,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("initialize permissioned hybrid retrieval engine: %w", err)
+		}
+		primitiveBackend = hybridEngine
+	}
 	service, err := authorized.New(authorized.Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+		KAG: primitiveBackend, Authorizer: authorizer, Loader: loader, Cache: cache,
 		RetrieverVersion: permissionedRetrieverVersion, PromptVersion: permissionedPromptVersion,
 		RetrieveLimit: 20, EvidenceLimit: 8, Traversal: productionTraversalConfig(),
 		Telemetry: telemetrySink,
@@ -295,6 +323,24 @@ func fakeBuildAuthorizationProvider(
 	}, nil
 }
 
+func permissionedHybridSynthesizer(_ context.Context, req kag.GenerateRequest) (string, error) {
+	if len(req.Evidence) == 0 {
+		return "", fmt.Errorf("authorized evidence is required")
+	}
+	lines := make([]string, 0, len(req.Evidence))
+	for _, item := range req.Evidence {
+		content := strings.TrimSpace(item.Content)
+		if content == "" {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("[%s] %s", item.CitationHandle, content))
+	}
+	if len(lines) == 0 {
+		return "", fmt.Errorf("authorized evidence has no text")
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
 func productionTraversalConfig() authorized.TraversalConfig {
 	return authorized.TraversalConfig{
 		Enabled:          true,
@@ -306,7 +352,7 @@ func productionTraversalConfig() authorized.TraversalConfig {
 		Direction: protocol.TraversalOutbound,
 		Limits: protocol.TraversalLimits{
 			MaxDepth: 3, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
-			MaxTotalResources: 128, MaxBatchChecks: 32, MaxWallClockMillis: 5_000,
+			MaxTotalResources: 1024, MaxBatchChecks: 128, MaxWallClockMillis: 5_000,
 		},
 	}
 }

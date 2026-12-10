@@ -2,37 +2,79 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        required: true
-        type: string
-        description: Release tag
+    branches: ["release/v*"]
 
 permissions:
   contents: read
 
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  CGO_ENABLED: "0"
+
 jobs:
-  verify:
+  validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      commit: ${{ steps.verified_commit.outputs.commit }}
-    env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      CGO_ENABLED: "0"
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
     steps:
-      - name: Checkout
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require new semantic release branch from current main
+        id: check
+        env:
+          CREATED: ${{ github.event.created }}
+          FORCED: ${{ github.event.forced }}
+          REF_NAME: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$CREATED" == true && "$FORCED" == false ]] || {
+            echo 'Published release branches are permanent archives; cut a new release/vMAJOR.MINOR.PATCH branch from main.' >&2
+            exit 1
+          }
+          [[ "$REF_NAME" =~ ^release/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "Invalid release branch name: $REF_NAME (expected release/vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          }
+          version="${REF_NAME#release/}"
+          main_sha="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)"
+          [[ "$SOURCE_SHA" == "$main_sha" ]] || {
+            echo "Release source ($SOURCE_SHA) must exactly match current main ($main_sha)." >&2
+            exit 1
+          }
+          if gh api "repos/$GH_REPO/git/ref/tags/$version" >/dev/null 2>&1; then
+            echo "Release tag $version already exists and must never be rewritten." >&2
+            exit 1
+          fi
+          printf 'version=%s\nsha=%s\n' "$version" "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  verify-stamped-binary:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      VERIFIED_COMMIT: ${{ needs.validate.outputs.sha }}
+    steps:
+      - name: Checkout verified commit
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Record verified commit
-        id: verified_commit
-        shell: bash
-        run: echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          ref: ${{ env.VERIFIED_COMMIT }}
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -44,27 +86,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Go tests
-        run: KNOTE_KAG_FAKE=1 go test ./...
-
-      - name: OpenFGA authorization model tests
-        run: GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml
-
-      - name: Python adapter tests
-        run: python -m unittest discover -s adapters/kag -p '*test*.py'
-
-      - name: Phase 2 permissioned graph deterministic smoke
-        run: python tests/smoke/permissioned_graph_real_smoke.py --self-test
-
       - name: Verify release version stamping
         shell: bash
         run: |
           set -euo pipefail
           commit="$(git rev-parse --short HEAD)"
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ldflags="-X main.version=${RELEASE_TAG} -X main.commit=${commit} -X main.date=${build_date}"
+          ldflags="-X main.version=${RELEASE_VERSION} -X main.commit=${commit} -X main.date=${build_date}"
           go build -trimpath -ldflags "${ldflags}" -o bin/knote ./cmd/knote
-          expected="version=${RELEASE_TAG} commit=${commit} date=${build_date}"
+          expected="version=${RELEASE_VERSION} commit=${commit} date=${build_date}"
           actual="$(bin/knote --version)"
           [[ "${actual}" == "${expected}" ]] || {
             printf 'release version mismatch\nexpected: %s\nactual:   %s\n' "${expected}" "${actual}" >&2
@@ -75,20 +105,21 @@ jobs:
         run: scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
   release:
-    needs: verify
+    needs: [validate, verify, verify-stamped-binary]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
-      CGO_ENABLED: "0"
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      VERIFIED_COMMIT: ${{ needs.validate.outputs.sha }}
     steps:
-      - name: Checkout
+      - name: Checkout verified commit
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
           ref: ${{ env.VERIFIED_COMMIT }}
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -102,15 +133,16 @@ jobs:
           mkdir -p dist
           commit="$(git rev-parse --short HEAD)"
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ldflags="-X main.version=${RELEASE_TAG} -X main.commit=${commit} -X main.date=${build_date}"
+          ldflags="-X main.version=${RELEASE_VERSION} -X main.commit=${commit} -X main.date=${build_date}"
           for target in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64" "windows amd64" "windows arm64"; do
             read -r goos goarch <<< "${target}"
-            name="knote_${RELEASE_TAG}_${goos}_${goarch}"
+            name="knote_${RELEASE_VERSION}_${goos}_${goarch}"
             mkdir -p "${name}"
             bin="${name}/knote"
             if [[ "${goos}" == "windows" ]]; then bin="${bin}.exe"; fi
             GOOS="${goos}" GOARCH="${goarch}" go build -trimpath -ldflags "${ldflags}" -o "${bin}" ./cmd/knote
             cp -R adapters "${name}/"
+            rm -rf "${name}/adapters/kag/__pycache__" "${name}/adapters/kag/"*test*.py
             if [[ "${goos}" == "windows" ]]; then
               (cd "${name}" && zip -qr "../dist/${name}.zip" ./*)
             else
@@ -118,24 +150,36 @@ jobs:
             fi
             rm -rf "${name}"
           done
-          for archive in dist/knote_${RELEASE_TAG}_windows_*.zip; do
+          for archive in dist/knote_${RELEASE_VERSION}_windows_*.zip; do
             unzip -Z1 "${archive}" | grep -Fx 'adapters/kag/knote_kag_adapter.py'
+            if unzip -Z1 "${archive}" | grep -E 'adapters/kag/.*test.*\.py$'; then
+              printf 'unexpected adapter test file in %s\n' "${archive}" >&2
+              exit 1
+            fi
           done
           (cd dist && shasum -a 256 * > checksums.txt)
 
-      - name: Upload release assets
+      - name: Create permanent release tag and publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          git fetch --force origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
-          tag_commit="$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}")"
-          [[ "${tag_commit}" == "${VERIFIED_COMMIT}" ]] || {
-            printf 'release tag moved after verification\nexpected: %s\nactual:   %s\n' "${VERIFIED_COMMIT}" "${tag_commit}" >&2
+          branch_sha="$(gh api "repos/$GH_REPO/git/ref/heads/release/$RELEASE_VERSION" --jq .object.sha)"
+          [[ "$branch_sha" == "$VERIFIED_COMMIT" ]] || {
+            printf 'release archive moved after verification\nexpected: %s\nactual:   %s\n' "$VERIFIED_COMMIT" "$branch_sha" >&2
             exit 1
           }
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" dist/* --clobber
+          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_VERSION" >/dev/null 2>&1; then
+            tag_sha="$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_VERSION" --jq .object.sha)"
+            [[ "$tag_sha" == "$VERIFIED_COMMIT" ]] || {
+              printf 'release tag %s already points to %s (expected %s)\n' "$RELEASE_VERSION" "$tag_sha" "$VERIFIED_COMMIT" >&2
+              exit 1
+            }
           else
-            gh release create "${RELEASE_TAG}" dist/* --title "${RELEASE_TAG}" --generate-notes
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f "ref=refs/tags/$RELEASE_VERSION" \
+              -f "sha=$VERIFIED_COMMIT" >/dev/null
           fi
+          gh release create "$RELEASE_VERSION" dist/* --verify-tag \
+            --title "$RELEASE_VERSION" --generate-notes

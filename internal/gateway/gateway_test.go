@@ -1,0 +1,744 @@
+package gateway_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/zzqDeco/knote/internal/authz"
+	"github.com/zzqDeco/knote/internal/catalog"
+	"github.com/zzqDeco/knote/internal/gateway"
+	"github.com/zzqDeco/knote/internal/knowledge/authorized"
+	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
+	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/versioned"
+	"github.com/zzqDeco/knote/internal/protocol"
+	"github.com/zzqDeco/knote/internal/repository"
+	"github.com/zzqDeco/knote/internal/repository/local"
+)
+
+const (
+	testStoreID     = "01GXSA8YR785C4FYS3C0RTG7B1"
+	testModelID     = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	testAdminToken  = "knote-admin-secret-token-value"
+	testJWTSecret   = "knote-test-hmac-secret-at-least-32-bytes"
+	aliceCanaryText = "CANARY_ALICE_PROJECT_OMEGA_9911"
+)
+
+type noopBuildBackend struct{}
+
+func (noopBuildBackend) Build(context.Context) (kag.Response, error) {
+	return kag.Response{Type: "response", Data: map[string]any{"mode": "hybrid"}}, nil
+}
+
+func (noopBuildBackend) Query(context.Context, string) (kag.Response, error) {
+	return kag.Response{}, fmt.Errorf("unexpected Query call")
+}
+
+func (noopBuildBackend) Explain(context.Context, string) (kag.Response, error) {
+	return kag.Response{}, fmt.Errorf("unexpected Explain call")
+}
+
+func (noopBuildBackend) BuildInNamespace(context.Context, string, string) (kag.Response, error) {
+	return kag.Response{Type: "response", Data: map[string]any{"mode": "hybrid"}}, nil
+}
+
+func (noopBuildBackend) BuildInNamespaceWithCorpus(context.Context, string, string, []kag.CorpusRecord) (kag.Response, error) {
+	return kag.Response{Type: "response", Data: map[string]any{"mode": "hybrid"}}, nil
+}
+
+func (noopBuildBackend) QueryInNamespace(context.Context, string, string) (kag.Response, error) {
+	return kag.Response{}, fmt.Errorf("unexpected QueryInNamespace call")
+}
+
+func (noopBuildBackend) ExplainInNamespace(context.Context, string, string) (kag.Response, error) {
+	return kag.Response{}, fmt.Errorf("unexpected ExplainInNamespace call")
+}
+
+type gatewayTestHarness struct {
+	t           *testing.T
+	workspace   string
+	store       local.Store
+	authorizer  *authz.LocalAuthorizer
+	scope       *gateway.ScopeManager
+	server      *httptest.Server
+	mcpHandler  *gateway.MCPHandler
+	docAliceID  protocol.ResourceID
+	docSharedID protocol.ResourceID
+	derivedRes  protocol.ResourceHandle
+}
+
+func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
+	t.Helper()
+	ctx := context.Background()
+	workspace := t.TempDir()
+	mustWriteFile(t, filepath.Join(workspace, "sources", "alice-only.md"),
+		"# Alice Secret Plan\n\n"+aliceCanaryText+" uses OpenFGA strict enforcement.\n")
+	mustWriteFile(t, filepath.Join(workspace, "sources", "shared-guide.md"),
+		"# Team Handbook\n\nAll engineers use enterprise permissioned hybrid retrieval.\n")
+
+	store := local.New(workspace)
+	buildScope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
+	if err != nil {
+		t.Fatalf("ResolveMaterializationAuthorizationScope: %v", err)
+	}
+	aliceBuildCtx, err := protocol.WithAuthorizationContext(ctx, protocol.AuthorizationContext{
+		Version:              protocol.SecurityContractVersion,
+		TenantID:             buildScope.TenantID,
+		KnowledgeBaseID:      buildScope.KnowledgeBaseID,
+		PrincipalID:          "alice",
+		SessionID:            "build_sess_alice",
+		RequestID:            "build_req_alice",
+		AuthorizationModelID: testModelID,
+		IdentityWatermark:    "wm_alice",
+		ACLWatermark:         buildScope.ACLWatermark,
+		Consistency:          protocol.ConsistencyHigherConsistency,
+	})
+	if err != nil {
+		t.Fatalf("WithAuthorizationContext: %v", err)
+	}
+	proj := buildBundleAndProjection(t, aliceBuildCtx, workspace, store)
+	structural, err := authz.ProjectCatalogStructuralTuples(proj, "acme")
+	if err != nil {
+		t.Fatalf("ProjectCatalogStructuralTuples: %v", err)
+	}
+
+	var docAlice, docShared catalog.ResourceMetadata
+	var derivedMeta catalog.ResourceMetadata
+	for _, r := range proj.Resources {
+		if !r.IsServing() {
+			continue
+		}
+		switch {
+		case r.Type == protocol.ResourceDocument && r.SourceKey == "sources/alice-only.md":
+			docAlice = r
+		case r.Type == protocol.ResourceDocument && r.SourceKey == "sources/shared-guide.md":
+			docShared = r
+		case r.Type == protocol.ResourceDerivedArtifact:
+			derivedMeta = r
+		}
+	}
+	derivedHandle, err := derivedMeta.ServingHandle()
+	if err != nil {
+		t.Fatalf("derivedMeta.ServingHandle: %v", err)
+	}
+
+	tuples := append([]authz.Tuple{}, structural.Tuples...)
+	tuples = append(tuples,
+		authz.Tuple{User: "user:alice", Relation: authz.RelationMember, Object: "organization:acme"},
+		authz.Tuple{User: "user:bob", Relation: authz.RelationMember, Object: "organization:acme"},
+		authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: docAlice.AuthorizationObject},
+		authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: docShared.AuthorizationObject},
+		authz.Tuple{User: "user:bob", Relation: authz.RelationViewer, Object: docShared.AuthorizationObject},
+	)
+	authorizer, err := authz.NewLocalAuthorizer(testModelID, tuples)
+	if err != nil {
+		t.Fatalf("NewLocalAuthorizer: %v", err)
+	}
+
+	loader, err := authorized.NewBundleEvidenceLoader(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := authorized.NewQueryCache(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := hybrid.New(hybrid.Options{Reader: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSvc, err := authorized.New(authorized.Options{
+		KAG:              engine,
+		Authorizer:       authorizer,
+		Loader:           loader,
+		Cache:            cache,
+		RetrieverVersion: "hybrid-v1",
+		PromptVersion:    "evidence-only",
+		RetrieveLimit:    20,
+		EvidenceLimit:    8,
+		Traversal: authorized.TraversalConfig{
+			Enabled:          true,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicatePartOf},
+			ResourceKinds:    []protocol.GraphResourceKind{protocol.GraphResourceClaim, protocol.GraphResourceEntity},
+			Direction:        protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 2, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
+				MaxTotalResources: 256, MaxBatchChecks: 50, MaxWallClockMillis: 5_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scopeMgr, err := gateway.NewScopeManager(ctx, gateway.ScopeManagerOptions{
+		StoreID:              testStoreID,
+		AuthorizationModelID: testModelID,
+		BackendName:          hybrid.Mode,
+		Cache:                cache,
+		ScopeProvider:        loader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth, err := gateway.NewHS256JWTAuthenticator(gateway.HS256Config{
+		Secret:   []byte(testJWTSecret),
+		Issuer:   "https://auth.example.internal",
+		Audience: "knote-mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
+		Service:        authSvc,
+		Scope:          scopeMgr,
+		Authenticator:  auth,
+		AdminToken:     testAdminToken,
+		AllowedOrigins: []string{"https://app.example.internal"},
+		ServerVersion:  "test-1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpHandler, err := gateway.NewMCPHandler(authSvc, scopeMgr, "test-1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+
+	return &gatewayTestHarness{
+		t:           t,
+		workspace:   workspace,
+		store:       store,
+		authorizer:  authorizer,
+		scope:       scopeMgr,
+		server:      server,
+		mcpHandler:  mcpHandler,
+		docAliceID:  docAlice.ResourceID,
+		docSharedID: docShared.ResourceID,
+		derivedRes:  derivedHandle,
+	}
+}
+
+func buildBundleAndProjection(t *testing.T, ctx context.Context, workspace string, store local.Store) catalog.Projection {
+	t.Helper()
+	svc := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+	})
+	if _, err := svc.Build(ctx); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	projBytes, err := store.ReadCurrentProjection(ctx)
+	if err != nil {
+		t.Fatalf("ReadCurrentProjection: %v", err)
+	}
+	var proj catalog.Projection
+	if err := json.Unmarshal(projBytes, &proj); err != nil {
+		t.Fatalf("unmarshal projection: %v", err)
+	}
+	return proj
+}
+
+func (h *gatewayTestHarness) signToken(subject, watermark string, opts ...func(*gateway.JWTClaims)) string {
+	h.t.Helper()
+	claims := gateway.JWTClaims{
+		Subject:           subject,
+		IdentityWatermark: watermark,
+		Issuer:            "https://auth.example.internal",
+		Audience:          gateway.Audience{"knote-mcp"},
+		ExpiresAt:         time.Now().Add(time.Hour).Unix(),
+	}
+	for _, opt := range opts {
+		opt(&claims)
+	}
+	token, err := gateway.SignHS256Token([]byte(testJWTSecret), claims)
+	if err != nil {
+		h.t.Fatalf("SignHS256Token: %v", err)
+	}
+	return token
+}
+
+func (h *gatewayTestHarness) postMCP(token string, body any, headers ...[2]string) (*http.Response, []byte) {
+	h.t.Helper()
+	var payload []byte
+	switch v := body.(type) {
+	case string:
+		payload = []byte(v)
+	default:
+		var err error
+		payload, err = json.Marshal(v)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequest(http.MethodPost, h.server.URL+"/mcp", bytes.NewReader(payload))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for _, kv := range headers {
+		req.Header.Set(kv[0], kv[1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(resp.Body); err != nil {
+		h.t.Fatal(err)
+	}
+	return resp, buf.Bytes()
+}
+
+func (h *gatewayTestHarness) callTool(token, name string, args any) (map[string]any, *struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}) {
+	h.t.Helper()
+	resp, raw := h.postMCP(token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		h.t.Fatalf("POST /mcp status=%d body=%s", resp.StatusCode, raw)
+	}
+	var rpc struct {
+		Result map[string]any `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &rpc); err != nil {
+		h.t.Fatalf("decode RPC response: %v (raw=%s)", err, raw)
+	}
+	return rpc.Result, rpc.Error
+}
+
+func TestGatewayAuthAndOriginEnforcementFailClosed(t *testing.T) {
+	h := newGatewayTestHarness(t)
+
+	// Missing Bearer token -> 401 with WWW-Authenticate and generic error body.
+	resp, raw := h.postMCP("", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("missing token status=%d www-auth=%q", resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+	}
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "exp") {
+		t.Fatalf("401 leaked internal detail: %s", raw)
+	}
+
+	// Health check is public and content-free.
+	healthResp, err := http.Get(h.server.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthResp.Body.Close()
+	if healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz status=%d", healthResp.StatusCode)
+	}
+
+	// Untrusted Origin -> 403 even before body/auth.
+	validAlice := h.signToken("alice", "wm_alice")
+	resp, _ = h.postMCP(validAlice, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}, [2]string{"Origin", "https://evil.example"})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("untrusted origin status=%d, want 403", resp.StatusCode)
+	}
+	resp, _ = h.postMCP(validAlice, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}, [2]string{"Origin", "https://app.example.internal"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("allowed origin status=%d, want 200", resp.StatusCode)
+	}
+
+	// Bad JWT variants -> all 401.
+	badSig, err := gateway.SignHS256Token([]byte("different-wrong-secret-0123456789"), gateway.JWTClaims{
+		Subject: "alice", IdentityWatermark: "wm_alice", Issuer: "https://auth.example.internal",
+		Audience: gateway.Audience{"knote-mcp"}, ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	algNoneHeader := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	algNonePayload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":"alice","identity_watermark":"wm_alice","iss":"https://auth.example.internal","aud":"knote-mcp","exp":%d}`, time.Now().Add(time.Hour).Unix())))
+	algNone := algNoneHeader + "." + algNonePayload + ".sig"
+
+	expired := h.signToken("alice", "wm_alice", func(c *gateway.JWTClaims) {
+		c.ExpiresAt = time.Now().Add(-5 * time.Minute).Unix()
+	})
+	notBefore := h.signToken("alice", "wm_alice", func(c *gateway.JWTClaims) {
+		c.NotBefore = time.Now().Add(10 * time.Minute).Unix()
+	})
+	wrongIss := h.signToken("alice", "wm_alice", func(c *gateway.JWTClaims) {
+		c.Issuer = "https://wrong.issuer"
+	})
+	wrongAud := h.signToken("alice", "wm_alice", func(c *gateway.JWTClaims) {
+		c.Audience = gateway.Audience{"other-aud"}
+	})
+	wildcardSub := h.signToken("*", "wm_alice")
+
+	for name, tok := range map[string]string{
+		"bad_sig":  badSig,
+		"alg_none": algNone,
+		"expired":  expired,
+		"nbf":      notBefore,
+		"issuer":   wrongIss,
+		"audience": wrongAud,
+		"wildcard": wildcardSub,
+	} {
+		r, _ := h.postMCP(tok, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s token status=%d, want 401", name, r.StatusCode)
+		}
+	}
+}
+
+func TestGatewayRejectsSmuggledPrincipalInToolArguments(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	bobToken := h.signToken("bob", "wm_bob")
+
+	// Attempt to smuggle principal_id inside knote_retrieve_evidence arguments.
+	res, rpcErr := h.callTool(bobToken, "knote_retrieve_evidence", map[string]any{
+		"query":        "hybrid retrieval",
+		"principal_id": "alice",
+	})
+	if rpcErr == nil || rpcErr.Code != -32602 {
+		t.Fatalf("expected JSON-RPC -32602 for smuggled field, got res=%+v err=%+v", res, rpcErr)
+	}
+}
+
+func TestGatewayMultiUserConcurrencyCitationAndDerivedArtifactIsolation(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	aliceToken := h.signToken("alice", "wm_alice")
+	bobToken := h.signToken("bob", "wm_bob")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 12)
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			res, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{
+				"query":         aliceCanaryText,
+				"include_paths": true,
+			})
+			if rpcErr != nil {
+				errs <- fmt.Errorf("alice rpcErr: %+v", rpcErr)
+				return
+			}
+			if res["isError"] == true {
+				errs <- fmt.Errorf("alice got tool error: %+v", res)
+				return
+			}
+			sc := res["structuredContent"].(map[string]any)
+			if sc["mode"] != "evidence_only" {
+				errs <- fmt.Errorf("unexpected mode: %v", sc["mode"])
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			res, rpcErr := h.callTool(bobToken, "knote_retrieve_evidence", map[string]any{
+				"query": aliceCanaryText,
+			})
+			if rpcErr != nil {
+				errs <- fmt.Errorf("bob rpcErr: %+v", rpcErr)
+				return
+			}
+			rawRes, _ := json.Marshal(res)
+			if strings.Contains(string(rawRes), aliceCanaryText) {
+				errs <- fmt.Errorf("bob saw canary text: %s", rawRes)
+				return
+			}
+			// Bob may get zero matching evidence on the canary query (fail-closed anti-oracle)
+			// or only shared guide; check isError uses generic anti-oracle text if true.
+			if res["isError"] == true {
+				content := res["content"].([]any)[0].(map[string]any)["text"].(string)
+				if content != authorized.ErrProtectedContentUnavailable.Error() {
+					errs <- fmt.Errorf("bob error leaked details: %q", content)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// Alice retrieves evidence package and opens citation; bob trying to replay alice's package fails closed.
+	aliceRes, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{"query": aliceCanaryText})
+	if rpcErr != nil || aliceRes["isError"] == true {
+		t.Fatalf("alice retrieve failed: res=%+v err=%+v", aliceRes, rpcErr)
+	}
+	sc := aliceRes["structuredContent"].(map[string]any)
+	pkg := sc["evidence_package"].(map[string]any)
+	items := pkg["items"].([]any)
+	firstCitation := items[0].(map[string]any)["citation"].(map[string]any)["handle"].(string)
+
+	openRes, rpcErr := h.callTool(aliceToken, "knote_open_citation", map[string]any{
+		"evidence_package": pkg,
+		"citation_handle":  firstCitation,
+	})
+	if rpcErr != nil || openRes["isError"] == true {
+		t.Fatalf("alice open citation failed: res=%+v err=%+v", openRes, rpcErr)
+	}
+
+	bobOpenRes, rpcErr := h.callTool(bobToken, "knote_open_citation", map[string]any{
+		"evidence_package": pkg,
+		"citation_handle":  firstCitation,
+	})
+	if rpcErr != nil || bobOpenRes["isError"] != true {
+		t.Fatalf("bob opening alice citation should fail closed: res=%+v err=%+v", bobOpenRes, rpcErr)
+	}
+	bobErrText := bobOpenRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if bobErrText != authorized.ErrCitationUnavailable.Error() {
+		t.Fatalf("bob citation error = %q, want anti-oracle %q", bobErrText, authorized.ErrCitationUnavailable.Error())
+	}
+
+	// Derived artifact read: alice sees all docs -> allow; bob lacks alice-only -> fail closed.
+	aliceArtifactRes, rpcErr := h.callTool(aliceToken, "knote_read_derived_artifact", map[string]any{
+		"resource": h.derivedRes,
+	})
+	if rpcErr != nil || aliceArtifactRes["isError"] == true {
+		t.Fatalf("alice read_derived_artifact failed: res=%+v err=%+v", aliceArtifactRes, rpcErr)
+	}
+	bobArtifactRes, rpcErr := h.callTool(bobToken, "knote_read_derived_artifact", map[string]any{
+		"resource": h.derivedRes,
+	})
+	if rpcErr != nil || bobArtifactRes["isError"] != true {
+		t.Fatalf("bob read_derived_artifact should fail closed: res=%+v err=%+v", bobArtifactRes, rpcErr)
+	}
+}
+
+func TestGatewayLiveRevocationAndBundleRefresh(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	aliceToken := h.signToken("alice", "wm_alice")
+	bobToken := h.signToken("bob", "wm_bob")
+
+	// Warm alice cache first.
+	warmRes, _ := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{"query": aliceCanaryText})
+	if warmRes["isError"] == true {
+		t.Fatalf("warm retrieve failed: %+v", warmRes)
+	}
+	warmPkg := warmRes["structuredContent"].(map[string]any)["evidence_package"].(map[string]any)
+	warmCitation := warmPkg["items"].([]any)[0].(map[string]any)["citation"].(map[string]any)["handle"].(string)
+
+	// Revoke alice's tuple in authorizer and call POST /v1/admin/revoke (retire: false).
+	if err := h.authorizer.RemoveTuple(authz.Tuple{
+		User: "user:alice", Relation: authz.RelationViewer, Object: "document:" + string(h.docAliceID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing admin bearer -> 401.
+	unauthRevoke, err := http.Post(h.server.URL+"/v1/admin/revoke", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"resource_ids":[%q]}`, h.docAliceID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthRevoke.Body.Close()
+	if unauthRevoke.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admin revoke status=%d, want 401", unauthRevoke.StatusCode)
+	}
+
+	revReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/admin/revoke",
+		strings.NewReader(fmt.Sprintf(`{"resource_ids":[%q]}`, h.docAliceID)))
+	revReq.Header.Set("Authorization", "Bearer "+testAdminToken)
+	revReq.Header.Set("Content-Type", "application/json")
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revResp.Body.Close()
+	if revResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin revoke status=%d", revResp.StatusCode)
+	}
+
+	// Alice is now denied on both retrieve and prior citation, while bob still reads shared-guide.md!
+	aliceDenied, _ := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{"query": aliceCanaryText})
+	if aliceDenied["isError"] != true {
+		t.Fatalf("alice retrieve after revoke should fail closed: %+v", aliceDenied)
+	}
+	aliceCitDenied, _ := h.callTool(aliceToken, "knote_open_citation", map[string]any{
+		"evidence_package": warmPkg,
+		"citation_handle":  warmCitation,
+	})
+	if aliceCitDenied["isError"] != true {
+		t.Fatalf("alice citation after revoke should fail closed: %+v", aliceCitDenied)
+	}
+	bobShared, _ := h.callTool(bobToken, "knote_retrieve_evidence", map[string]any{"query": "hybrid retrieval"})
+	if bobShared["isError"] == true {
+		t.Fatalf("bob shared retrieve after alice revoke should succeed: %+v", bobShared)
+	}
+
+	// Emergency global retirement (retire: true) blocks shared doc globally for bob too!
+	retireReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/admin/revoke",
+		strings.NewReader(fmt.Sprintf(`{"resource_ids":[%q],"retire":true}`, h.docSharedID)))
+	retireReq.Header.Set("Authorization", "Bearer "+testAdminToken)
+	retireReq.Header.Set("Content-Type", "application/json")
+	retireResp, err := http.DefaultClient.Do(retireReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireResp.Body.Close()
+	if retireResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin retire status=%d", retireResp.StatusCode)
+	}
+
+	// Notice chunks of docShared carry docShared as AuthorizationResourceID, so FinishRequest
+	// blocks any evidence referencing docShared globally!
+	bobRetired, _ := h.callTool(bobToken, "knote_retrieve_evidence", map[string]any{"query": "hybrid retrieval"})
+	if bobRetired["isError"] != true {
+		t.Fatalf("bob retrieve after global retirement should fail closed: %+v", bobRetired)
+	}
+
+	// Rebuild bundle with updated content on disk without restarting server.
+	mustWriteFile(t, filepath.Join(h.workspace, "sources", "shared-guide.md"),
+		"# Team Handbook v2\n\nAll engineers use enterprise permissioned hybrid retrieval and HOTRELOAD_TOKEN_V2.\n")
+	projV2 := buildBundleAndProjection(t, context.Background(), h.workspace, h.store)
+	structuralV2, err := authz.ProjectCatalogStructuralTuples(projV2, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restore alice + bob ACLs onto a fresh bundle refresh by testing alice on v2 alice-only (still viewer? no, test fresh user or keep docShared ACL in authorizer).
+	// Install any new structural tuples (chunks stay under same docSharedID so bob still has viewer on docSharedID if not retired; test ScopeStatus before and after refresh!).
+	for _, tuple := range structuralV2.Tuples {
+		if err := h.authorizer.AddTuple(tuple); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Before /v1/admin/refresh, scope drift causes knote_scope_status to fail closed!
+	beforeRefresh, _ := h.callTool(aliceToken, "knote_scope_status", map[string]any{})
+	if beforeRefresh["isError"] != true {
+		t.Fatalf("expected drifted bundle before refresh to fail closed, got %+v", beforeRefresh)
+	}
+
+	refreshReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/admin/refresh", nil)
+	refreshReq.Header.Set("Authorization", "Bearer "+testAdminToken)
+	refreshResp, err := http.DefaultClient.Do(refreshReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refreshStatus gateway.ScopeStatus
+	if err := json.NewDecoder(refreshResp.Body).Decode(&refreshStatus); err != nil {
+		refreshResp.Body.Close()
+		t.Fatal(err)
+	}
+	refreshResp.Body.Close()
+	if refreshResp.StatusCode != http.StatusOK || !refreshStatus.ScopeInSync || refreshStatus.ProjectionVersion != projV2.Version {
+		t.Fatalf("refresh status=%+v http=%d want projection=%s", refreshStatus, refreshResp.StatusCode, projV2.Version)
+	}
+
+	afterRefresh, _ := h.callTool(aliceToken, "knote_scope_status", map[string]any{})
+	if afterRefresh["isError"] == true {
+		t.Fatalf("knote_scope_status after refresh failed: %+v", afterRefresh)
+	}
+	statusContent := afterRefresh["structuredContent"].(map[string]any)
+	if statusContent["projection_version"] != projV2.Version {
+		t.Fatalf("projection_version = %v, want %s", statusContent["projection_version"], projV2.Version)
+	}
+}
+
+func TestGatewayStdioMCPProtocolFlow(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	claims := gateway.PrincipalClaims{
+		PrincipalID:       "alice",
+		IdentityWatermark: "wm_alice_stdio",
+		SessionID:         "sess_stdio_1",
+		Consistency:       protocol.ConsistencyHigherConsistency,
+	}
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":"OpenFGA strict enforcement"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"knote_scope_status","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	var output bytes.Buffer
+	if err := h.mcpHandler.ServeStdio(context.Background(), strings.NewReader(input), &output, claims); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 stdio responses (notification skipped), got %d:\n%s", len(lines), output.String())
+	}
+
+	var initResp struct {
+		Result struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			ServerInfo      struct {
+				Name string `json:"name"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
+		t.Fatal(err)
+	}
+	if initResp.Result.ProtocolVersion != gateway.MCPProtocolVersion || initResp.Result.ServerInfo.Name != "knote" {
+		t.Fatalf("unexpected initialize response: %+v", initResp)
+	}
+
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Result.Tools) != 4 {
+		t.Fatalf("expected 4 MCP tools, got %+v", listResp.Result.Tools)
+	}
+
+	var retrieveResp struct {
+		Result struct {
+			IsError           bool `json:"isError"`
+			StructuredContent struct {
+				Mode string `json:"mode"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &retrieveResp); err != nil {
+		t.Fatal(err)
+	}
+	if retrieveResp.Result.IsError || retrieveResp.Result.StructuredContent.Mode != "evidence_only" {
+		t.Fatalf("unexpected stdio retrieve result: %+v", retrieveResp)
+	}
+}
+
+func mustWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

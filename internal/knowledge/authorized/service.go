@@ -21,9 +21,10 @@ var (
 )
 
 const (
-	defaultRetrieveLimit = 20
-	defaultEvidenceLimit = 8
-	maxPrimitiveLimit    = 100
+	defaultRetrieveLimit         = 20
+	defaultEvidenceLimit         = 8
+	maxPrimitiveLimit            = 100
+	defaultMaxDiscoveryResources = kag.MaxRetrieveAllowedResources
 )
 
 type EvidenceLoader interface {
@@ -38,32 +39,50 @@ type Options struct {
 	Traversal        TraversalConfig
 	RetrieverVersion string
 	PromptVersion    string
-	RetrieveLimit    int
-	EvidenceLimit    int
-	ExpandLimit      int
-	Now              func() time.Time
-	Telemetry        telemetry.Sink
+	RetrieveLimit         int
+	EvidenceLimit         int
+	ExpandLimit           int
+	MaxDiscoveryResources int
+	Now                   func() time.Time
+	Telemetry             telemetry.Sink
 }
 
 type Service struct {
-	kag              kag.PrimitiveBackend
-	authorizer       authz.BatchChecker
-	loader           EvidenceLoader
-	cache            *QueryCache
-	retrieverVersion string
-	promptVersion    string
-	retrieveLimit    int
-	evidenceLimit    int
-	traversal        traversalConfig
-	traversalDigest  traversalPlanDigest
-	now              func() time.Time
-	telemetry        telemetry.Sink
+	kag                   kag.PrimitiveBackend
+	authorizer            authz.BatchChecker
+	loader                EvidenceLoader
+	cache                 *QueryCache
+	retrieverVersion      string
+	promptVersion         string
+	retrieveLimit         int
+	evidenceLimit         int
+	maxDiscoveryResources int
+	traversal             traversalConfig
+	traversalDigest       traversalPlanDigest
+	now                   func() time.Time
+	telemetry             telemetry.Sink
 }
 
 type QueryResult struct {
 	Generation kag.GenerateResult
 	Evidence   protocol.EvidencePackage
 	Traversal  *TraversalReport
+}
+
+// EvidenceResult is the Evidence-First output returned to external Agents
+// (MCP clients, HTTP gateways, or Eino runners) without invoking inner
+// answer generation.
+type EvidenceResult struct {
+	Evidence  protocol.EvidencePackage
+	Paths     []kag.GeneratePath
+	Traversal *TraversalReport
+}
+
+type resolvedAuthorizedEvidence struct {
+	items          []protocol.EvidenceItem
+	traversalPaths []traversalPath
+	traversalPlan  traversalPlanDigest
+	checked        checkedEvidence
 }
 
 func New(options Options) (*Service, error) {
@@ -102,6 +121,13 @@ func New(options Options) (*Service, error) {
 	if options.ExpandLimit != 0 {
 		return nil, fmt.Errorf("legacy untyped expand_limit is not supported; configure a typed traversal plan")
 	}
+	maxDiscovery := options.MaxDiscoveryResources
+	if maxDiscovery == 0 {
+		maxDiscovery = defaultMaxDiscoveryResources
+	}
+	if maxDiscovery < 1 || maxDiscovery > kag.MaxRetrieveAllowedResources {
+		return nil, fmt.Errorf("max_discovery_resources must be between 1 and %d", kag.MaxRetrieveAllowedResources)
+	}
 	traversal, traversalDigest, err := normalizeTraversalConfig(options.Traversal)
 	if err != nil {
 		return nil, err
@@ -116,9 +142,63 @@ func New(options Options) (*Service, error) {
 		kag: options.KAG, authorizer: options.Authorizer, loader: options.Loader, cache: options.Cache,
 		retrieverVersion: options.RetrieverVersion, promptVersion: options.PromptVersion,
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
-		traversal: traversal, traversalDigest: traversalDigest,
+		maxDiscoveryResources: maxDiscovery,
+		traversal:             traversal, traversalDigest: traversalDigest,
 		now: options.Now, telemetry: options.Telemetry,
 	}, nil
+}
+
+// RetrieveEvidence executes the fail-closed discovery, pre-ranking
+// authorization, scoped retrieval, optional bounded Claim traversal, exact
+// verified bundle loading, and final live OpenFGA gate, returning the
+// digest-verified EvidencePackage without invoking inner answer generation.
+func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRequest) (result EvidenceResult, err error) {
+	if ctx == nil {
+		return EvidenceResult{}, fmt.Errorf("authorized query requires a context")
+	}
+	if err := request.Validate(); err != nil {
+		return EvidenceResult{}, fmt.Errorf("authorized query: %w", err)
+	}
+	queryContext := ctx
+	var budget *traversalBudget
+	if s.traversal.enabled {
+		var cancel context.CancelFunc
+		budget, queryContext, cancel = newTraversalBudget(ctx, s.traversal.limits, s.now)
+		defer cancel()
+		defer func() {
+			report := budget.report()
+			result.Traversal = &report
+			_ = s.telemetry.Emit(ctx, traversalTelemetryRecord(report, QueryResult{Evidence: result.Evidence}, err))
+		}()
+		if err := budget.check(); err != nil {
+			return EvidenceResult{}, err
+		}
+	}
+	cacheEpoch := s.cache.currentEpoch()
+	resolved, err := s.resolveAuthorizedEvidence(queryContext, request, budget)
+	if err != nil {
+		return EvidenceResult{}, err
+	}
+	checkedAt := s.now().UTC()
+	if checkedAt.IsZero() {
+		return EvidenceResult{}, fmt.Errorf("authorized query final evidence check returned a zero timestamp")
+	}
+	evidencePackage, err := buildEvidencePackage(request.Authorization, resolved.items, resolved.checked, checkedAt)
+	if err != nil {
+		return EvidenceResult{}, fmt.Errorf("authorized query evidence package: %w", err)
+	}
+	var paths []kag.GeneratePath
+	if s.traversal.enabled {
+		paths, err = generateTraversalPaths(resolved.traversalPaths)
+		if err != nil || len(paths) != len(resolved.items) {
+			return EvidenceResult{}, errInvalidTraversalResponse
+		}
+	}
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, evidenceResourceIDs(resolved.checked.handles, resolved.checked.boundaries)) {
+		return EvidenceResult{}, ErrProtectedContentUnavailable
+	}
+	result = EvidenceResult{Evidence: evidencePackage, Paths: paths}
+	return result, nil
 }
 
 func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (result QueryResult, err error) {
@@ -144,6 +224,7 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 		}
 	}
 	useCache := s.cache != nil
+	cacheEpoch := s.cache.currentEpoch()
 	var cacheKey queryCacheKey
 	if useCache && !s.traversal.enabled {
 		cacheKey = newQueryCacheKey(
@@ -159,109 +240,19 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 			s.cache.deleteIfRevision(cacheKey, snapshot.revision)
 		}
 	}
-	authorization := request.Authorization
-	allowedResources, err := s.discoverAuthorizedResources(queryContext, authorization, budget)
+	resolved, err := s.resolveAuthorizedEvidence(queryContext, request, budget)
 	if err != nil {
 		return QueryResult{}, err
 	}
-	retrieveRequest := kag.RetrieveRequest{
-		Authorization:    authorization,
-		Query:            request.Question,
-		AllowedResources: allowedResources,
-		Limit:            s.retrieveLimit,
-	}
-	retrieved, err := s.kag.Retrieve(queryContext, retrieveRequest)
-	if err != nil {
-		if budget != nil {
-			return QueryResult{}, traversalExternalCallError(budget, err)
-		}
-		return QueryResult{}, fmt.Errorf("authorized query retrieve: %w", err)
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return QueryResult{}, err
-		}
-	}
-	if err := retrieved.ValidateFor(retrieveRequest); err != nil {
-		if budget != nil {
-			return QueryResult{}, errInvalidTraversalResponse
-		}
-		return QueryResult{}, fmt.Errorf("authorized query retrieve result: %w", err)
-	}
-	if len(retrieved.Candidates) == 0 {
-		return QueryResult{}, errNoEvidence
-	}
-
-	var selected []kag.CandidateHandle
-	var traversalPaths []traversalPath
-	var traversalGroups []traversalTerminalGroup
-	var traversalPlan traversalPlanDigest
-	if s.traversal.enabled {
-		execution, err := s.executeTraversal(queryContext, authorization, retrieved.Candidates, budget)
-		if err != nil {
-			return QueryResult{}, err
-		}
-		traversalPlan = execution.planDigest
-		traversalGroups = execution.terminalGroups()
-		selected = traversalGroupCandidates(traversalGroups)
-	} else {
-		// Discovery authorized every exact resource before the provider ranked
-		// it, and RetrieveResult.ValidateFor proved the provider stayed inside
-		// that scope. The final evidence check below remains the live revocation
-		// gate immediately before generation.
-		selected = appendCandidates(nil, retrieved.Candidates, s.evidenceLimit)
-	}
-	if len(selected) == 0 {
-		return QueryResult{}, errNoEvidence
-	}
-
-	handles := make([]protocol.ResourceHandle, len(selected))
-	for index, candidate := range selected {
-		handles[index] = candidate.Resource
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return QueryResult{}, err
-		}
-	}
-	items, err := s.loadExact(queryContext, authorization, handles)
-	if err != nil {
-		if budget != nil {
-			return QueryResult{}, traversalExternalCallError(budget, err)
-		}
-		return QueryResult{}, fmt.Errorf("authorized query load evidence: %w", err)
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return QueryResult{}, err
-		}
-	}
-	var checked checkedEvidence
-	if s.traversal.enabled {
-		items, traversalPaths, checked, err = s.finalizeTraversalEvidence(
-			queryContext, authorization, items, traversalGroups, s.evidenceLimit, budget,
-		)
-		if err == nil {
-			budget.setCompletePaths(len(items))
-		}
-	} else {
-		items, checked, err = s.checkEvidence(queryContext, authorization, "f", items)
-	}
-	if err != nil {
-		if errors.Is(err, errNoEvidence) {
-			return QueryResult{}, errNoEvidence
-		}
-		return QueryResult{}, fmt.Errorf("authorized query final evidence check: %w", err)
-	}
 	if useCache && s.traversal.enabled {
-		pathDigest, err := digestTraversalPaths(traversalPaths)
+		pathDigest, err := digestTraversalPaths(resolved.traversalPaths)
 		if err != nil {
 			return QueryResult{}, errInvalidTraversalResponse
 		}
 		cacheKey = newQueryCacheKey(
 			request, s.retrieverVersion, s.promptVersion,
 			s.retrieveLimit, s.evidenceLimit,
-			traversalPlan, pathDigest,
+			resolved.traversalPlan, pathDigest,
 		)
 		if snapshot, ok := s.cache.get(cacheKey); ok {
 			cached, err := s.revalidateCached(queryContext, request, snapshot.result, budget)
@@ -282,18 +273,18 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 	if checkedAt.IsZero() {
 		return QueryResult{}, fmt.Errorf("authorized query final evidence check returned a zero timestamp")
 	}
-	evidencePackage, err := buildEvidencePackage(authorization, items, checked, checkedAt)
+	evidencePackage, err := buildEvidencePackage(request.Authorization, resolved.items, resolved.checked, checkedAt)
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("authorized query evidence package: %w", err)
 	}
-	if useCache && s.cache.containsInvalidatedResource(evidenceResourceIDs(checked.handles, checked.boundaries)) {
+	if useCache && s.cache.containsInvalidatedSince(cacheEpoch, evidenceResourceIDs(resolved.checked.handles, resolved.checked.boundaries)) {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
 
-	generateRequest := newGenerateRequest(authorization, request.Question, items)
+	generateRequest := newGenerateRequest(request.Authorization, request.Question, resolved.items)
 	if s.traversal.enabled {
-		paths, err := generateTraversalPaths(traversalPaths)
-		if err != nil || len(paths) != len(items) {
+		paths, err := generateTraversalPaths(resolved.traversalPaths)
+		if err != nil || len(paths) != len(resolved.items) {
 			return QueryResult{}, errInvalidTraversalResponse
 		}
 		generateRequest.Paths = paths
@@ -319,10 +310,117 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 		return QueryResult{}, fmt.Errorf("authorized query generate result: %w", err)
 	}
 	result = QueryResult{Generation: generation, Evidence: evidencePackage}
-	if useCache && !s.cache.put(cacheKey, result) {
+	if useCache && !s.cache.putAtEpoch(cacheEpoch, cacheKey, result) {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
 	return result, nil
+}
+
+func (s *Service) resolveAuthorizedEvidence(
+	queryContext context.Context,
+	request protocol.QueryRequest,
+	budget *traversalBudget,
+) (resolvedAuthorizedEvidence, error) {
+	authorization := request.Authorization
+	allowedResources, err := s.discoverAuthorizedResources(queryContext, authorization, budget)
+	if err != nil {
+		return resolvedAuthorizedEvidence{}, err
+	}
+	retrieveRequest := kag.RetrieveRequest{
+		Authorization:    authorization,
+		Query:            request.Question,
+		AllowedResources: allowedResources,
+		Limit:            s.retrieveLimit,
+	}
+	retrieved, err := s.kag.Retrieve(queryContext, retrieveRequest)
+	if err != nil {
+		if budget != nil {
+			return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
+		}
+		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query retrieve: %w", err)
+	}
+	if budget != nil {
+		if err := budget.check(); err != nil {
+			return resolvedAuthorizedEvidence{}, err
+		}
+	}
+	if err := retrieved.ValidateFor(retrieveRequest); err != nil {
+		if budget != nil {
+			return resolvedAuthorizedEvidence{}, errInvalidTraversalResponse
+		}
+		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query retrieve result: %w", err)
+	}
+	if len(retrieved.Candidates) == 0 {
+		return resolvedAuthorizedEvidence{}, errNoEvidence
+	}
+
+	var selected []kag.CandidateHandle
+	var traversalPaths []traversalPath
+	var traversalGroups []traversalTerminalGroup
+	var traversalPlan traversalPlanDigest
+	if s.traversal.enabled {
+		execution, err := s.executeTraversal(queryContext, authorization, retrieved.Candidates, budget)
+		if err != nil {
+			return resolvedAuthorizedEvidence{}, err
+		}
+		traversalPlan = execution.planDigest
+		traversalGroups = execution.terminalGroups()
+		selected = traversalGroupCandidates(traversalGroups)
+	} else {
+		// Discovery authorized every exact resource before the provider ranked
+		// it, and RetrieveResult.ValidateFor proved the provider stayed inside
+		// that scope. The final evidence check below remains the live revocation
+		// gate immediately before generation or evidence return.
+		selected = appendCandidates(nil, retrieved.Candidates, s.evidenceLimit)
+	}
+	if len(selected) == 0 {
+		return resolvedAuthorizedEvidence{}, errNoEvidence
+	}
+
+	handles := make([]protocol.ResourceHandle, len(selected))
+	for index, candidate := range selected {
+		handles[index] = candidate.Resource
+	}
+	if budget != nil {
+		if err := budget.check(); err != nil {
+			return resolvedAuthorizedEvidence{}, err
+		}
+	}
+	items, err := s.loadExact(queryContext, authorization, handles)
+	if err != nil {
+		if budget != nil {
+			return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
+		}
+		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query load evidence: %w", err)
+	}
+	if budget != nil {
+		if err := budget.check(); err != nil {
+			return resolvedAuthorizedEvidence{}, err
+		}
+	}
+	var checked checkedEvidence
+	if s.traversal.enabled {
+		items, traversalPaths, checked, err = s.finalizeTraversalEvidence(
+			queryContext, authorization, items, traversalGroups, s.evidenceLimit, budget,
+		)
+		if err == nil {
+			budget.setCompletePaths(len(items))
+		}
+	} else {
+		items, checked, err = s.checkEvidence(queryContext, authorization, "f", items)
+	}
+	if err != nil {
+		if errors.Is(err, errNoEvidence) {
+			return resolvedAuthorizedEvidence{}, errNoEvidence
+		}
+		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query final evidence check: %w", err)
+	}
+	return resolvedAuthorizedEvidence{
+		items:          items,
+		traversalPaths: traversalPaths,
+		traversalPlan:  traversalPlan,
+		checked:        checked,
+	}, nil
 }
 
 func (s *Service) discoverAuthorizedResources(
@@ -340,57 +438,93 @@ func (s *Service) discoverAuthorizedResources(
 	if s.traversal.enabled {
 		resourceTypes = []protocol.ResourceType{protocol.ResourceEntity}
 	}
-	request := kag.DiscoverRequest{
-		Authorization: authorization,
-		ResourceTypes: resourceTypes,
-		Limit:         maxPrimitiveLimit,
+	maxDiscovery := s.maxDiscoveryResources
+	if maxDiscovery <= 0 {
+		maxDiscovery = defaultMaxDiscoveryResources
 	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return nil, err
+	if budget != nil && budget.limits.MaxTotalResources < maxDiscovery {
+		maxDiscovery = budget.limits.MaxTotalResources
+	}
+	var (
+		cursor             protocol.ResourceID
+		allDiscovered      []protocol.ResourceHandle
+		expectedProjection string
+	)
+	for {
+		request := kag.DiscoverRequest{
+			Authorization:   authorization,
+			ResourceTypes:   resourceTypes,
+			Limit:           maxPrimitiveLimit,
+			AfterResourceID: cursor,
 		}
-	}
-	discovered, err := s.kag.Discover(ctx, request)
-	if err != nil {
 		if budget != nil {
-			return nil, traversalExternalCallError(budget, err)
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
 		}
-		return nil, fmt.Errorf("authorized query discover: %w", err)
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return nil, err
+		discovered, err := s.kag.Discover(ctx, request)
+		if err != nil {
+			if budget != nil {
+				return nil, traversalExternalCallError(budget, err)
+			}
+			return nil, fmt.Errorf("authorized query discover: %w", err)
 		}
-	}
-	if err := discovered.ValidateFor(request); err != nil {
 		if budget != nil {
-			return nil, errInvalidTraversalResponse
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
 		}
-		return nil, fmt.Errorf("authorized query discover result: %w", err)
-	}
-	if !discovered.Complete {
-		if budget != nil {
-			return nil, errTraversalBudgetExceeded
+		if err := discovered.ValidateFor(request); err != nil {
+			if budget != nil {
+				return nil, errInvalidTraversalResponse
+			}
+			return nil, fmt.Errorf("authorized query discover result: %w", err)
 		}
-		return nil, errIncompleteCandidateDiscovery
+		for _, resource := range discovered.Resources {
+			if expectedProjection == "" {
+				expectedProjection = resource.Versions.Projection
+			} else if resource.Versions.Projection != expectedProjection {
+				if budget != nil {
+					return nil, errInvalidTraversalResponse
+				}
+				return nil, fmt.Errorf("authorized query discover projection drifted across pages")
+			}
+		}
+		allDiscovered = append(allDiscovered, discovered.Resources...)
+		if len(allDiscovered) > maxDiscovery {
+			if budget != nil {
+				return nil, errTraversalBudgetExceeded
+			}
+			return nil, errIncompleteCandidateDiscovery
+		}
+		if discovered.Complete {
+			break
+		}
+		if len(allDiscovered) >= maxDiscovery {
+			if budget != nil {
+				return nil, errTraversalBudgetExceeded
+			}
+			return nil, errIncompleteCandidateDiscovery
+		}
+		cursor = discovered.Resources[len(discovered.Resources)-1].ResourceID
 	}
-	if len(discovered.Resources) == 0 {
+	if len(allDiscovered) == 0 {
 		return nil, errNoEvidence
 	}
 
 	if budget != nil {
-		if err := budget.addResources(discovered.Resources); err != nil {
+		if err := budget.addResources(allDiscovered); err != nil {
 			return nil, err
 		}
 		checks, err := s.checkTraversalResources(
-			ctx, authorization, "tr-discover", discovered.Resources, budget,
+			ctx, authorization, "tr-discover", allDiscovered, budget,
 		)
 		if err != nil {
 			return nil, err
 		}
-		budget.recordHop(0, TraversalPhaseDiscovery, discovered.Resources, checks)
-		allowed := make([]protocol.ResourceHandle, 0, len(discovered.Resources))
-		for _, resource := range discovered.Resources {
+		budget.recordHop(0, TraversalPhaseDiscovery, allDiscovered, checks)
+		allowed := make([]protocol.ResourceHandle, 0, len(allDiscovered))
+		for _, resource := range allDiscovered {
 			if checks[resource.AuthorizationID].allowed {
 				allowed = append(allowed, resource)
 			}
@@ -401,8 +535,8 @@ func (s *Service) discoverAuthorizedResources(
 		return allowed, nil
 	}
 
-	candidates := make([]kag.CandidateHandle, len(discovered.Resources))
-	for index, resource := range discovered.Resources {
+	candidates := make([]kag.CandidateHandle, len(allDiscovered))
+	for index, resource := range allDiscovered {
 		candidates[index] = kag.CandidateHandle{Resource: resource}
 	}
 	allowed, err := s.filterAuthorizedCandidates(ctx, authorization, "pre-rank", candidates)
@@ -719,7 +853,8 @@ func (s *Service) OpenCitation(
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	resourceIDs := evidenceResourceIDs(bindings.handles, bindings.boundaries)
-	if s.cache != nil && s.cache.containsInvalidatedResource(resourceIDs) {
+	cacheEpoch := s.cache.currentEpoch()
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	if _, err := s.checkCachedDecisionBindings(ctx, current, "c", bindings, nil); err != nil {
@@ -736,7 +871,7 @@ func (s *Service) OpenCitation(
 	if _, err := s.checkCachedDecisionBindings(ctx, current, "c-final", bindings, nil); err != nil {
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
-	if s.cache != nil && s.cache.containsInvalidatedResource(resourceIDs) {
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	return selected, nil

@@ -14,12 +14,14 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/protocol"
+	"github.com/zzqDeco/knote/internal/telemetry"
 )
 
 const traversalTestProjection = "prj_11111111111111111111111111111111"
 
 type traversalTestBackend struct {
 	discover       *kag.DiscoverResult
+	discoverFunc   func(kag.DiscoverRequest) (kag.DiscoverResult, error)
 	retrieve       kag.RetrieveResult
 	expand         func(context.Context, int, kag.ExpandRequest) (kag.ExpandResult, error)
 	expandRequests []kag.ExpandRequest
@@ -38,6 +40,9 @@ func (backend *traversalTestBackend) Discover(
 ) (kag.DiscoverResult, error) {
 	backend.discoverCalls++
 	backend.lastDiscover = request
+	if backend.discoverFunc != nil {
+		return backend.discoverFunc(request)
+	}
 	if backend.discover != nil {
 		return *backend.discover, nil
 	}
@@ -47,6 +52,9 @@ func (backend *traversalTestBackend) Discover(
 		if !containsTestResourceType(request.ResourceTypes, candidate.Resource.Type) {
 			continue
 		}
+		if request.AfterResourceID != "" && candidate.Resource.ResourceID <= request.AfterResourceID {
+			continue
+		}
 		if _, duplicate := seen[candidate.Resource.ResourceID]; duplicate {
 			continue
 		}
@@ -54,7 +62,11 @@ func (backend *traversalTestBackend) Discover(
 		resources = append(resources, candidate.Resource)
 	}
 	sort.Slice(resources, func(i, j int) bool { return resources[i].ResourceID < resources[j].ResourceID })
-	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: true}, nil
+	complete := len(resources) <= request.Limit
+	if len(resources) > request.Limit {
+		resources = resources[:request.Limit]
+	}
+	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: complete}, nil
 }
 
 func (backend *traversalTestBackend) Retrieve(
@@ -133,6 +145,61 @@ func (authorizer *traversalTestAuthorizer) BatchCheck(
 		return authorizer.decide(ctx, call, request)
 	}
 	return queryTestDecisions(request, func(authz.BatchCheckItem) bool { return true }), nil
+}
+
+func TestTraversalPaginatesDiscoveryBeyond100Entities(t *testing.T) {
+	const totalEntities = 150
+	support := traversalTestResource(0x9000, protocol.ResourceDocument, "parent")
+	candidates := make([]kag.CandidateHandle, totalEntities)
+	items := make(map[protocol.ResourceID]protocol.EvidenceItem, totalEntities)
+	for index := 0; index < totalEntities; index++ {
+		entity := traversalTestResource(index+1, protocol.ResourceEntity, "a")
+		candidates[index] = kag.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
+		items[entity.ResourceID] = traversalTestEvidence(entity, support)
+	}
+	backend := &traversalTestBackend{
+		retrieve: kag.RetrieveResult{Mode: "fake", Candidates: candidates[:2]},
+	}
+	// Provide all 150 entities across paginated discovery while retrieve returns top 2.
+	allEntities := make([]protocol.ResourceHandle, totalEntities)
+	for index, candidate := range candidates {
+		allEntities[index] = candidate.Resource
+	}
+	sort.Slice(allEntities, func(i, j int) bool { return allEntities[i].ResourceID < allEntities[j].ResourceID })
+	backend.discoverFunc = func(request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+		page := make([]protocol.ResourceHandle, 0, len(allEntities))
+		for _, resource := range allEntities {
+			if request.AfterResourceID != "" && resource.ResourceID <= request.AfterResourceID {
+				continue
+			}
+			page = append(page, resource)
+		}
+		complete := len(page) <= request.Limit
+		if len(page) > request.Limit {
+			page = page[:request.Limit]
+		}
+		return kag.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
+	}
+	config := traversalTestConfig(0)
+	config.Limits.MaxTotalResources = 200
+	config.Limits.MaxBatchChecks = 16
+	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{items: items}, config)
+
+	result, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: queryTestAuthorization("alice", "request-traversal-150-entities"),
+	})
+	if err != nil {
+		t.Fatalf("traversal paginated discovery failed: %v", err)
+	}
+	if backend.discoverCalls != 2 {
+		t.Fatalf("discover calls = %d, want 2 pages for 150 entities", backend.discoverCalls)
+	}
+	if len(backend.lastRetrieve.AllowedResources) != totalEntities {
+		t.Fatalf("allowed entities = %d, want %d", len(backend.lastRetrieve.AllowedResources), totalEntities)
+	}
+	if len(result.Evidence.Items) != 2 {
+		t.Fatalf("evidence items = %d, want 2", len(result.Evidence.Items))
+	}
 }
 
 func TestTraversalZeroOneAndMultipleHops(t *testing.T) {
@@ -1474,6 +1541,88 @@ func TestTraversalUnsupportedProviderFailureIsSanitized(t *testing.T) {
 	if !errors.Is(err, errTraversalUnsupported) || strings.Contains(err.Error(), "ProtectedLabel") || strings.Contains(err.Error(), "MATCH") {
 		t.Fatalf("error = %v", err)
 	}
+}
+
+func TestTraversalRetrieveEvidenceReturnsAuthorizedPathsWithoutGenerate(t *testing.T) {
+	start := traversalTestResource(80, protocol.ResourceEntity, "a")
+	allowedClaim := traversalTestResource(81, protocol.ResourceClaim, "content")
+	deniedClaim := traversalTestResource(82, protocol.ResourceClaim, "content")
+	terminal := traversalTestResource(83, protocol.ResourceEntity, "b")
+	support := traversalTestResource(84, protocol.ResourceDocument, "parent")
+	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
+	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
+	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+		if request.Phase == kag.ExpandPhaseEntityToClaim {
+			return traversalTestExpansion(
+				[]kag.CandidateHandle{{Resource: allowedClaim, Score: 0.9}, {Resource: deniedClaim, Score: 0.95}},
+				[]kag.ExpansionHandle{
+					traversalTestEdge(start, allowedClaim, allowedClaim, predicate),
+					traversalTestEdge(start, deniedClaim, deniedClaim, predicate),
+				},
+			), nil
+		}
+		return traversalTestExpansion(
+			[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
+			[]kag.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, predicate)},
+		), nil
+	}
+	authorizer := &traversalTestAuthorizer{}
+	authorizer.decide = func(_ context.Context, _ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
+		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
+			return check.Object != deniedClaim.AuthorizationID
+		}), nil
+	}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+		terminal.ResourceID: traversalTestEvidence(terminal, support),
+	}}
+	sink := &recordingTelemetrySink{}
+	service, err := New(Options{
+		KAG: backend, Authorizer: authorizer, Loader: loader,
+		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(1),
+		Now:       func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
+		Telemetry: sink,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := queryTestAuthorization("alice", "req-traversal-evidence-only")
+
+	res, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: auth,
+	})
+	if err != nil {
+		t.Fatalf("traversal RetrieveEvidence: %v", err)
+	}
+	if backend.generateCalls != 0 {
+		t.Fatalf("traversal RetrieveEvidence called Generate %d times, want 0", backend.generateCalls)
+	}
+	if err := res.Evidence.ValidateFor(auth); err != nil {
+		t.Fatalf("evidence validation failed: %v", err)
+	}
+	if len(res.Evidence.Items) != 1 || res.Evidence.Items[0].Resource != terminal {
+		t.Fatalf("evidence items = %+v, want terminal", res.Evidence.Items)
+	}
+	if len(res.Paths) != 1 || !reflect.DeepEqual(
+		traversalGeneratePathResourceIDs(res.Paths[0]),
+		[]protocol.ResourceID{start.ResourceID, allowedClaim.ResourceID, terminal.ResourceID},
+	) {
+		t.Fatalf("paths = %+v, want [start, allowedClaim, terminal]", res.Paths)
+	}
+	if res.Traversal == nil || res.Traversal.CompletePathCount != 1 {
+		t.Fatalf("traversal report = %#v, want CompletePathCount=1", res.Traversal)
+	}
+	if len(sink.records) != 1 || sink.records[0].Outcome != telemetry.OutcomeAllowed {
+		t.Fatalf("telemetry records = %+v, want 1 allowed record", sink.records)
+	}
+}
+
+type recordingTelemetrySink struct {
+	records []telemetry.Record
+}
+
+func (s *recordingTelemetrySink) Emit(_ context.Context, record telemetry.Record) error {
+	s.records = append(s.records, record)
+	return nil
 }
 
 func traversalTestService(

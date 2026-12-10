@@ -68,8 +68,10 @@ type TraversalReport struct {
 	FinalFilterDroppedCount    int                `json:"final_filter_dropped_count"`
 	HopDrops                   []TraversalHopDrop `json:"hop_drops"`
 	BatchCheckRPCCount         int                `json:"batch_check_rpc_count"`
+	BatchCheckFailureCount     int                `json:"batch_check_failure_count,omitempty"`
 	BatchCheckLatency          time.Duration      `json:"batch_check_latency"`
 	QueryLatency               time.Duration      `json:"query_latency"`
+	policyDenied               bool
 }
 
 type traversalConfig struct {
@@ -243,8 +245,10 @@ type traversalBudget struct {
 	limits            protocol.TraversalLimits
 	now               func() time.Time
 	startedAt         time.Time
-	batchChecks       int
-	batchCheckLatency time.Duration
+	batchChecks        int
+	batchCheckFailures int
+	policyDenied       bool
+	batchCheckLatency  time.Duration
 	selectedPaths     int
 	completePaths     int
 	finalCandidates   int
@@ -271,6 +275,14 @@ func (b *traversalBudget) recordBatchCheckLatency(startedAt time.Time) {
 	if elapsed > 0 {
 		b.batchCheckLatency += elapsed
 	}
+}
+
+func (b *traversalBudget) recordBatchCheckFailure() {
+	b.batchCheckFailures++
+}
+
+func (b *traversalBudget) recordPolicyDenial() {
+	b.policyDenied = true
 }
 
 func (b *traversalBudget) recordHop(
@@ -322,8 +334,10 @@ func (b *traversalBudget) report() TraversalReport {
 		FinalFilterDroppedCount:    b.finalCandidates - b.finalAllowed,
 		HopDrops:                   append([]TraversalHopDrop(nil), b.hopDrops...),
 		BatchCheckRPCCount:         b.batchChecks,
+		BatchCheckFailureCount:     b.batchCheckFailures,
 		BatchCheckLatency:          b.batchCheckLatency,
 		QueryLatency:               latency,
+		policyDenied:               b.policyDenied,
 	}
 }
 
@@ -339,7 +353,9 @@ func traversalTelemetryRecord(report TraversalReport, result QueryResult, queryE
 	case queryErr == nil:
 	case errors.Is(queryErr, errNoEvidence):
 		outcome = telemetry.OutcomeNotFound
-		if traversalReportShowsAuthorizationDenial(report) {
+		if report.BatchCheckFailureCount > 0 && !report.policyDenied {
+			outcome = telemetry.OutcomeFailed
+		} else if traversalReportShowsAuthorizationDenial(report) {
 			outcome = telemetry.OutcomeDenied
 		}
 	case errors.Is(queryErr, errTraversalBudgetExceeded), errors.Is(queryErr, context.DeadlineExceeded):
@@ -1120,13 +1136,18 @@ func (s *Service) checkTraversalResources(
 			if errors.Is(callErr, authz.ErrInvalidRequest) || errors.Is(callErr, authz.ErrModelMismatch) {
 				return nil, errInvalidTraversalResponse
 			}
+			budget.recordBatchCheckFailure()
 			continue
 		}
 		chunk, ok := validateTraversalDecisions(decisions, expected, authorization.AuthorizationModelID)
 		if !ok {
+			budget.recordBatchCheckFailure()
 			continue
 		}
 		for object, checked := range chunk {
+			if !checked.allowed {
+				budget.recordPolicyDenial()
+			}
 			result[object] = checked
 		}
 	}

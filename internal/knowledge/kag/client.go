@@ -274,8 +274,11 @@ func (c Client) call(ctx context.Context, method string, params map[string]any) 
 }
 
 func pythonBin() string {
-	if value := os.Getenv("KNOTE_PYTHON"); value != "" {
+	if value := strings.TrimSpace(os.Getenv("KNOTE_PYTHON")); value != "" {
 		return value
+	}
+	if resolved, err := exec.LookPath("python3"); err == nil && resolved != "" {
+		return resolved
 	}
 	if _, err := os.Stat("/usr/bin/python3"); err == nil {
 		return "/usr/bin/python3"

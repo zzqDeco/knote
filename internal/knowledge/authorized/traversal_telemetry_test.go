@@ -35,6 +35,16 @@ func TestTraversalTelemetryDistinguishesNotFoundFromAuthorizationDenial(t *testi
 			},
 			want: telemetry.OutcomeDenied,
 		},
+		{
+			name: "authorization backend failure without policy denial",
+			report: TraversalReport{
+				HopDrops: []TraversalHopDrop{{
+					Phase: TraversalPhaseDiscovery, CandidateCount: 2, DroppedCount: 2,
+				}},
+				BatchCheckFailureCount: 1,
+			},
+			want: telemetry.OutcomeFailed,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

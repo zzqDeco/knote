@@ -67,7 +67,8 @@ func (s *Service) readDerivedArtifact(
 		return protocol.EvidenceItem{}, fmt.Errorf("derived artifact body kind is unsupported")
 	}
 	protectedIDs := derivedArtifactProtectedResourceIDs(metadata)
-	if s.cache != nil && s.cache.containsInvalidatedResource(protectedIDs) {
+	cacheEpoch := s.cache.currentEpoch()
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, protectedIDs) {
 		return protocol.EvidenceItem{}, fmt.Errorf("derived artifact resources were invalidated")
 	}
 
@@ -93,7 +94,7 @@ func (s *Service) readDerivedArtifact(
 	if !ok {
 		return protocol.EvidenceItem{}, fmt.Errorf("derived artifact sources are no longer authorized")
 	}
-	if s.cache != nil && s.cache.containsInvalidatedResource(protectedIDs) {
+	if s.cache != nil && s.cache.containsInvalidatedSince(cacheEpoch, protectedIDs) {
 		return protocol.EvidenceItem{}, fmt.Errorf("derived artifact resources were invalidated")
 	}
 	return selected, nil

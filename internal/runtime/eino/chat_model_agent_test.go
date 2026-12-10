@@ -43,6 +43,34 @@ func TestResolveOpenAIChatModelConfigUsesOverrides(t *testing.T) {
 	if cfg.ReasoningEffort != openai.ReasoningEffortLevelHigh {
 		t.Fatalf("unexpected reasoning effort %q", cfg.ReasoningEffort)
 	}
+	if cfg.Timeout != defaultChatModelTimeout {
+		t.Fatalf("default timeout = %v, want %v", cfg.Timeout, defaultChatModelTimeout)
+	}
+}
+
+func TestDefaultInstructionMatchesToolSet(t *testing.T) {
+	ctx := context.Background()
+	permInstruction := defaultInstructionForTools(ctx, []einotool.InvokableTool{
+		fakeTool{name: "knote_query", desc: "Query"},
+		fakeTool{name: "knote_explain", desc: "Explain"},
+	})
+	if permInstruction != defaultPermissionedAgentInstruction {
+		t.Fatalf("permissioned instruction = %q", permInstruction)
+	}
+	if strings.Contains(permInstruction, "without tool calls") || strings.Contains(permInstruction, "eval") {
+		t.Fatalf("permissioned instruction must not suggest skipping tools or eval: %q", permInstruction)
+	}
+
+	nonPermInstruction := defaultInstructionForTools(ctx, []einotool.InvokableTool{
+		fakeTool{name: "knote_diff", desc: "Diff"},
+		fakeTool{name: "knote_versions", desc: "Versions"},
+	})
+	if strings.Contains(nonPermInstruction, "knote_query") {
+		t.Fatalf("non-permissioned instruction mentioned unavailable knote_query: %q", nonPermInstruction)
+	}
+	if !strings.Contains(nonPermInstruction, "knote_diff") || !strings.Contains(nonPermInstruction, "knote_versions") {
+		t.Fatalf("non-permissioned instruction missing attached tools: %q", nonPermInstruction)
+	}
 }
 
 func TestNewChatModelAgentBuildsReadyAgent(t *testing.T) {

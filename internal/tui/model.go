@@ -90,6 +90,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.pendingConfirm != nil {
 			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
 			case "enter", "y", "Y":
 				events := m.runtime.Confirm(context.Background(), *m.pendingConfirm, true)
 				m.pendingConfirm = nil
@@ -100,6 +102,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.pendingConfirm = nil
 				m.applyEvents(events)
 				return m, nil
+			case "pgup", "pgdown", "ctrl+u", "ctrl+d", "up", "down":
+				var cmd tea.Cmd
+				m.overlayViewport, cmd = m.overlayViewport.Update(msg)
+				return m, cmd
 			default:
 				return m, nil
 			}
@@ -122,6 +128,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.overlayViewport, cmd = m.overlayViewport.Update(msg)
 				return m, cmd
 			}
+			var cmd tea.Cmd
+			m.viewport, cmd = m.viewport.Update(msg)
+			return m, cmd
 		case "up":
 			if m.overlayMode != overlayNone {
 				var cmd tea.Cmd
@@ -155,8 +164,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	var cmd tea.Cmd
-	m.viewport, cmd = m.viewport.Update(msg)
-	cmds = append(cmds, cmd)
+	if _, isKey := msg.(tea.KeyMsg); !isKey {
+		m.viewport, cmd = m.viewport.Update(msg)
+		cmds = append(cmds, cmd)
+	}
 	m.composer, cmd = m.composer.Update(msg)
 	cmds = append(cmds, cmd)
 	return m, tea.Batch(cmds...)

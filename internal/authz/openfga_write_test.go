@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestOpenFGAApplyTupleChangesPinsRevisionAndIgnoresRetryConflicts(t *testing.T) {
@@ -107,5 +108,34 @@ func TestOpenFGAApplyTupleChangesRejectsRevisionMismatchWithoutWrite(t *testing.
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("mismatched revision issued %d writes", calls.Load())
+	}
+}
+
+func TestOpenFGAApplyTupleChangesUsesPerBatchTimeout(t *testing.T) {
+	var calls atomic.Int32
+	authorizer := newTestOpenFGAWithTimeout(t, 120*time.Millisecond, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		// Sleep 70ms per batch (~58% of 120ms): 2 batches take 140ms > 120ms total,
+		// so a shared timeout would fail while a per-batch timeout succeeds cleanly.
+		time.Sleep(70 * time.Millisecond)
+		writeJSON(t, writer, `{}`)
+	}))
+	writes := make([]Tuple, MaxTupleOperationsPerWrite+1)
+	for index := range writes {
+		writes[index] = Tuple{
+			User: "entity:subject", Relation: RelationSubject,
+			Object: fmt.Sprintf("claim:item-%03d", index),
+		}
+	}
+	sort.Slice(writes, func(i, j int) bool { return tupleLess(writes[i], writes[j]) })
+
+	if err := authorizer.ApplyTupleChanges(context.Background(), TupleWriteRequest{
+		StoreID: openFGATestStoreID, AuthorizationModelID: openFGATestModelID,
+		Writes: writes,
+	}); err != nil {
+		t.Fatalf("multi-batch per-batch timeout write failed: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("transaction calls = %d, want 2", calls.Load())
 	}
 }

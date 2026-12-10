@@ -25,6 +25,7 @@ const (
 
 type queryTestKAG struct {
 	discoverResult *kag.DiscoverResult
+	discoverFunc   func(kag.DiscoverRequest) (kag.DiscoverResult, error)
 	discoverErr    error
 	retrieveResult kag.RetrieveResult
 	retrieveErr    error
@@ -46,6 +47,9 @@ func (f *queryTestKAG) Discover(_ context.Context, request kag.DiscoverRequest) 
 	f.discoverCalls++
 	f.lastDiscover = request
 	f.event("discover")
+	if f.discoverFunc != nil {
+		return f.discoverFunc(request)
+	}
 	if f.discoverResult != nil {
 		return *f.discoverResult, f.discoverErr
 	}
@@ -55,6 +59,9 @@ func (f *queryTestKAG) Discover(_ context.Context, request kag.DiscoverRequest) 
 		if !containsTestResourceType(request.ResourceTypes, candidate.Resource.Type) {
 			continue
 		}
+		if request.AfterResourceID != "" && candidate.Resource.ResourceID <= request.AfterResourceID {
+			continue
+		}
 		if _, duplicate := seen[candidate.Resource.ResourceID]; duplicate {
 			continue
 		}
@@ -62,7 +69,11 @@ func (f *queryTestKAG) Discover(_ context.Context, request kag.DiscoverRequest) 
 		resources = append(resources, candidate.Resource)
 	}
 	sort.Slice(resources, func(i, j int) bool { return resources[i].ResourceID < resources[j].ResourceID })
-	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: true}, f.discoverErr
+	complete := len(resources) <= request.Limit
+	if len(resources) > request.Limit {
+		resources = resources[:request.Limit]
+	}
+	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: complete}, f.discoverErr
 }
 
 func (f *queryTestKAG) Retrieve(_ context.Context, request kag.RetrieveRequest) (kag.RetrieveResult, error) {
@@ -249,6 +260,7 @@ func TestQueryFailsClosedBeforeRankingWhenDiscoveryIsIncomplete(t *testing.T) {
 	authorizer := &queryTestAuthorizer{}
 	loader := &queryTestLoader{}
 	service := queryTestService(t, backend, authorizer, loader, 0, 4)
+	service.maxDiscoveryResources = maxPrimitiveLimit
 
 	_, err := service.Query(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-incomplete-discovery"),
@@ -262,6 +274,133 @@ func TestQueryFailsClosedBeforeRankingWhenDiscoveryIsIncomplete(t *testing.T) {
 			len(authorizer.calls), backend.retrieveCalls, len(loader.calls), backend.generateCalls,
 		)
 	}
+}
+
+func TestQueryPaginatesDiscoveryBeyond100Resources(t *testing.T) {
+	const totalDocs = 250
+	const allowedDocs = 150
+	candidates := make([]kag.CandidateHandle, totalDocs)
+	items := make(map[protocol.ResourceID]protocol.EvidenceItem, totalDocs)
+	allowedSet := make(map[string]bool, allowedDocs)
+	for index := 0; index < totalDocs; index++ {
+		doc := queryTestDocument(
+			protocol.ResourceID(fmt.Sprintf("res_%032x", index+1)),
+			"content",
+			"projection-v1",
+		)
+		candidates[index] = kag.CandidateHandle{Resource: doc, Score: 1.0 - float64(index)/1000.0}
+		items[doc.ResourceID] = queryTestItem(doc)
+		if index < allowedDocs {
+			allowedSet[doc.AuthorizationID] = true
+		}
+	}
+	var cursors []protocol.ResourceID
+	backend := &queryTestKAG{
+		retrieveResult: kag.RetrieveResult{Mode: "fake", Candidates: candidates[:3]},
+	}
+	backend.discoverFunc = func(req kag.DiscoverRequest) (kag.DiscoverResult, error) {
+		cursors = append(cursors, req.AfterResourceID)
+		filtered := make([]protocol.ResourceHandle, 0, totalDocs)
+		for _, candidate := range candidates {
+			if req.AfterResourceID != "" && candidate.Resource.ResourceID <= req.AfterResourceID {
+				continue
+			}
+			filtered = append(filtered, candidate.Resource)
+		}
+		complete := len(filtered) <= req.Limit
+		if len(filtered) > req.Limit {
+			filtered = filtered[:req.Limit]
+		}
+		return kag.DiscoverResult{Mode: "fake", Resources: filtered, Complete: complete}, nil
+	}
+	authorizer := &queryTestAuthorizer{decide: func(_ int, batch authz.BatchCheckRequest) ([]authz.Decision, error) {
+		return queryTestDecisions(batch, func(check authz.BatchCheckItem) bool {
+			return allowedSet[check.Object]
+		}), nil
+	}}
+	service := queryTestService(t, backend, authorizer, &queryTestLoader{items: items}, 0, 3)
+
+	result, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: queryTestAuthorization("alice", "request-paginated-250"),
+	})
+	if err != nil {
+		t.Fatalf("paginated discovery failed: %v", err)
+	}
+	if backend.discoverCalls != 3 {
+		t.Fatalf("discover calls = %d, want 3 pages for 250 resources", backend.discoverCalls)
+	}
+	wantCursors := []protocol.ResourceID{
+		"",
+		protocol.ResourceID(fmt.Sprintf("res_%032x", 100)),
+		protocol.ResourceID(fmt.Sprintf("res_%032x", 200)),
+	}
+	if !reflect.DeepEqual(cursors, wantCursors) {
+		t.Fatalf("discover cursors = %v, want %v", cursors, wantCursors)
+	}
+	if len(backend.lastRetrieve.AllowedResources) != allowedDocs {
+		t.Fatalf("allowed resources sent to retrieve = %d, want %d", len(backend.lastRetrieve.AllowedResources), allowedDocs)
+	}
+	for _, resource := range backend.lastRetrieve.AllowedResources {
+		if !allowedSet[resource.AuthorizationID] {
+			t.Fatalf("denied resource leaked into retrieve scope: %s", resource.ResourceID)
+		}
+	}
+	if len(result.Evidence.Items) != 3 {
+		t.Fatalf("evidence items = %d, want 3", len(result.Evidence.Items))
+	}
+}
+
+func TestQueryFailsClosedOnCrossPageProjectionDriftAndStuckCursor(t *testing.T) {
+	pageOne := make([]protocol.ResourceHandle, maxPrimitiveLimit)
+	for index := range pageOne {
+		pageOne[index] = queryTestDocument(
+			protocol.ResourceID(fmt.Sprintf("res_%032x", index+1)),
+			"content",
+			"projection-v1",
+		)
+	}
+	driftedPageTwo := []protocol.ResourceHandle{
+		queryTestDocument(protocol.ResourceID(fmt.Sprintf("res_%032x", maxPrimitiveLimit+1)), "content", "projection-v2"),
+	}
+
+	t.Run("projection drift", func(t *testing.T) {
+		backend := &queryTestKAG{
+			discoverFunc: func(req kag.DiscoverRequest) (kag.DiscoverResult, error) {
+				if req.AfterResourceID == "" {
+					return kag.DiscoverResult{Mode: "fake", Resources: pageOne, Complete: false}, nil
+				}
+				return kag.DiscoverResult{Mode: "fake", Resources: driftedPageTwo, Complete: true}, nil
+			},
+		}
+		authorizer := &queryTestAuthorizer{}
+		service := queryTestService(t, backend, authorizer, &queryTestLoader{}, 0, 4)
+		_, err := service.Query(context.Background(), protocol.QueryRequest{
+			Question: "q", Authorization: queryTestAuthorization("alice", "request-page-drift"),
+		})
+		if err == nil || !strings.Contains(err.Error(), "projection drifted") {
+			t.Fatalf("projection drift error = %v", err)
+		}
+		if len(authorizer.calls) != 0 || backend.retrieveCalls != 0 {
+			t.Fatalf("projection drift crossed protected boundary: authz=%d retrieve=%d", len(authorizer.calls), backend.retrieveCalls)
+		}
+	})
+
+	t.Run("non-advancing cursor", func(t *testing.T) {
+		backend := &queryTestKAG{
+			discoverResult: &kag.DiscoverResult{Mode: "fake", Resources: pageOne, Complete: false},
+		}
+		authorizer := &queryTestAuthorizer{}
+		service := queryTestService(t, backend, authorizer, &queryTestLoader{}, 0, 4)
+		_, err := service.Query(context.Background(), protocol.QueryRequest{
+			Question: "q", Authorization: queryTestAuthorization("alice", "request-stuck-cursor"),
+		})
+		if err == nil || !strings.Contains(err.Error(), "strictly advance") {
+			t.Fatalf("stuck cursor error = %v", err)
+		}
+		if len(authorizer.calls) != 0 || backend.retrieveCalls != 0 {
+			t.Fatalf("stuck cursor crossed protected boundary: authz=%d retrieve=%d", len(authorizer.calls), backend.retrieveCalls)
+		}
+	})
 }
 
 func TestQueryHidesDeniedResourceExistence(t *testing.T) {
@@ -860,6 +999,59 @@ func TestOpenCitationRejectsTombstoneIntroducedDuringFinalCheck(t *testing.T) {
 	}
 	if len(authorizer.calls) != 2 || len(loader.calls) != 1 {
 		t.Fatalf("citation checks: authz=%d load=%d", len(authorizer.calls), len(loader.calls))
+	}
+}
+
+func TestRetrieveEvidenceSkipsGenerateAndEnforcesAuthorizationAndRevocation(t *testing.T) {
+	allowedDoc := queryTestDocument(queryTestModelID, "alice content", "projection-v1")
+	deniedDoc := queryTestDocument(queryTestOtherID, "bob content", "projection-v1")
+	backend := &queryTestKAG{
+		retrieveResult: queryTestRetrieve(deniedDoc, allowedDoc),
+	}
+	authorizer := &queryTestAuthorizer{decide: func(_ int, batch authz.BatchCheckRequest) ([]authz.Decision, error) {
+		return queryTestDecisions(batch, func(check authz.BatchCheckItem) bool {
+			return check.Object == allowedDoc.AuthorizationID
+		}), nil
+	}}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+		allowedDoc.ResourceID: queryTestItem(allowedDoc),
+		deniedDoc.ResourceID:  queryTestItem(deniedDoc),
+	}}
+	cache := mustQueryCache(t, 8)
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	auth := queryTestAuthorization("alice", "req-retrieve-evidence-1")
+
+	res, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: auth,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence: %v", err)
+	}
+	if backend.generateCalls != 0 {
+		t.Fatalf("RetrieveEvidence invoked Generate %d times, want 0", backend.generateCalls)
+	}
+	if len(res.Evidence.Items) != 1 || res.Evidence.Items[0].Resource != allowedDoc {
+		t.Fatalf("evidence items = %+v, want only allowedDoc", res.Evidence.Items)
+	}
+	if err := res.Evidence.ValidateFor(auth); err != nil {
+		t.Fatalf("RetrieveEvidence returned invalid evidence package: %v", err)
+	}
+	if got := backend.lastRetrieve.AllowedResources; !reflect.DeepEqual(got, []protocol.ResourceHandle{allowedDoc}) {
+		t.Fatalf("retrieval scope = %+v, want only allowedDoc", got)
+	}
+
+	// Revocation fails closed in RetrieveEvidence too.
+	if _, err := cache.InvalidateResource(allowedDoc.ResourceID, time.Now().UTC().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	auth.RequestID = "req-retrieve-evidence-revoked"
+	if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: auth,
+	}); !errors.Is(err, ErrProtectedContentUnavailable) {
+		t.Fatalf("revoked RetrieveEvidence error = %v, want ErrProtectedContentUnavailable", err)
+	}
+	if backend.generateCalls != 0 {
+		t.Fatalf("revoked RetrieveEvidence invoked Generate %d times", backend.generateCalls)
 	}
 }
 

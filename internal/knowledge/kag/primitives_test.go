@@ -649,6 +649,34 @@ func TestDiscoverContractRejectsPartialAndUnsortedSets(t *testing.T) {
 	if err := request.Validate(); err == nil || !strings.Contains(err.Error(), "full discovery scan limit") {
 		t.Fatalf("partial discovery request should fail, got %v", err)
 	}
+
+	pagedReq := testDiscoverRequest(authorization)
+	pagedReq.AfterResourceID = "not-a-resource-id"
+	if err := pagedReq.Validate(); err == nil || !strings.Contains(err.Error(), "after_resource_id") {
+		t.Fatalf("invalid after_resource_id should fail, got %v", err)
+	}
+
+	pagedReq.AfterResourceID = testResourceB
+	nonAdvancing := DiscoverResult{
+		Mode:      "fake",
+		Resources: []protocol.ResourceHandle{testPrimitiveResource(testResourceA)},
+		Complete:  true,
+	}
+	if err := nonAdvancing.ValidateFor(pagedReq); err == nil || !strings.Contains(err.Error(), "strictly advance") {
+		t.Fatalf("non-advancing discovery page should fail, got %v", err)
+	}
+	advancing := DiscoverResult{
+		Mode:      "fake",
+		Resources: []protocol.ResourceHandle{testPrimitiveResource(testResourceB)},
+		Complete:  true,
+	}
+	if err := advancing.ValidateFor(pagedReq); err == nil || !strings.Contains(err.Error(), "strictly advance") {
+		t.Fatalf("cursor equal to first resource should fail, got %v", err)
+	}
+	pagedReq.AfterResourceID = testResourceA
+	if err := advancing.ValidateFor(pagedReq); err != nil {
+		t.Fatalf("valid advancing discovery page failed: %v", err)
+	}
 }
 
 func TestRetrieveResultRejectsCandidateOutsideExactAllowedResources(t *testing.T) {
