@@ -1,0 +1,527 @@
+package gateway
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+
+	"github.com/zzqDeco/knote/internal/knowledge/authorized"
+	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/protocol"
+)
+
+const (
+	// MCPProtocolVersion is the Streamable HTTP / Stdio MCP revision implemented by knote.
+	MCPProtocolVersion = "2025-03-26"
+
+	jsonRPCParseError     = -32700
+	jsonRPCInvalidRequest = -32600
+	jsonRPCMethodNotFound = -32601
+	jsonRPCInvalidParams  = -32602
+	jsonRPCInternalError  = -32603
+
+	maxStdioMessageBytes = 1 << 20 // 1 MiB
+)
+
+// MCPHandler implements MCP JSON-RPC 2.0 over Streamable HTTP and stdio.
+type MCPHandler struct {
+	service       *authorized.Service
+	scope         *ScopeManager
+	serverVersion string
+}
+
+// NewMCPHandler constructs an MCP protocol handler backed by the Evidence-First
+// authorized service and server-side scope manager.
+func NewMCPHandler(service *authorized.Service, scope *ScopeManager, serverVersion string) (*MCPHandler, error) {
+	if service == nil || scope == nil {
+		return nil, fmt.Errorf("MCP handler requires authorized service and scope manager")
+	}
+	if strings.TrimSpace(serverVersion) == "" {
+		serverVersion = "dev"
+	}
+	return &MCPHandler{
+		service:       service,
+		scope:         scope,
+		serverVersion: serverVersion,
+	}, nil
+}
+
+type jsonRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type jsonRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *jsonRPCError   `json:"error,omitempty"`
+}
+
+type jsonRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type mcpToolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type mcpTextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpCallToolResult struct {
+	Content           []mcpTextContent `json:"content"`
+	StructuredContent any              `json:"structuredContent,omitempty"`
+	IsError           bool             `json:"isError"`
+}
+
+// RetrieveEvidenceOutput is the structured Evidence-First response returned by
+// knote_retrieve_evidence without inner LLM generation.
+type RetrieveEvidenceOutput struct {
+	Mode                  string                   `json:"mode"`
+	ProjectionVersion     string                   `json:"projection_version"`
+	VisibilityFingerprint string                   `json:"visibility_fingerprint"`
+	EvidencePackage       protocol.EvidencePackage `json:"evidence_package"`
+	Paths                 []kag.GeneratePath       `json:"paths,omitempty"`
+}
+
+type retrieveEvidenceArgs struct {
+	Query        string `json:"query"`
+	IncludePaths bool   `json:"include_paths,omitempty"`
+}
+
+type openCitationArgs struct {
+	EvidencePackage json.RawMessage `json:"evidence_package"`
+	CitationHandle  string          `json:"citation_handle"`
+}
+
+type readDerivedArtifactArgs struct {
+	Resource json.RawMessage `json:"resource"`
+}
+
+// ServeStdio runs newline-delimited MCP JSON-RPC 2.0 over stdin/stdout using
+// trusted process-level claims.
+func (h *MCPHandler) ServeStdio(
+	ctx context.Context,
+	r io.Reader,
+	w io.Writer,
+	claims PrincipalClaims,
+) error {
+	if h == nil || r == nil || w == nil || ctx == nil {
+		return fmt.Errorf("stdio server requires valid handler, streams, and context")
+	}
+	if err := claims.Validate(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64<<10), maxStdioMessageBytes)
+
+	var writeMu sync.Mutex
+	writeLine := func(resp jsonRPCResponse) error {
+		encoded, err := json.Marshal(resp)
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if _, err := w.Write(append(encoded, '\n')); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		resp, isNotification, _ := h.HandleRPC(ctx, line, claims)
+		if isNotification {
+			continue
+		}
+		if err := writeLine(resp); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// HandleRPC processes a single MCP JSON-RPC 2.0 request. It returns the response
+// object, whether the request was a notification (requiring no response), and
+// whether the payload itself failed JSON parsing/framing (suggesting HTTP 400).
+func (h *MCPHandler) HandleRPC(
+	ctx context.Context,
+	raw []byte,
+	claims PrincipalClaims,
+) (resp jsonRPCResponse, isNotification bool, malformedHTTP bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &jsonRPCError{Code: jsonRPCParseError, Message: "invalid JSON-RPC payload"},
+		}, false, true
+	}
+
+	var req jsonRPCRequest
+	if err := decodeStrictJSON(trimmed, &req); err != nil {
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &jsonRPCError{Code: jsonRPCParseError, Message: "invalid JSON-RPC request"},
+		}, false, true
+	}
+	id := normalizeRPCID(req.ID)
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &jsonRPCError{Code: jsonRPCInvalidRequest, Message: "invalid JSON-RPC 2.0 request"},
+		}, false, true
+	}
+	if len(bytes.TrimSpace(req.ID)) == 0 && strings.HasPrefix(req.Method, "notifications/") {
+		return jsonRPCResponse{}, true, false
+	}
+
+	switch req.Method {
+	case "initialize":
+		result, rpcErr := h.handleInitialize(req.Params)
+		return buildRPCResponse(id, result, rpcErr), false, false
+	case "notifications/initialized":
+		return jsonRPCResponse{}, true, false
+	case "ping":
+		return buildRPCResponse(id, struct{}{}, nil), false, false
+	case "tools/list":
+		return buildRPCResponse(id, map[string]any{"tools": mcpToolDefinitions()}, nil), false, false
+	case "tools/call":
+		result, rpcErr := h.handleToolCall(ctx, req.Params, claims)
+		return buildRPCResponse(id, result, rpcErr), false, false
+	default:
+		return buildRPCResponse(id, nil, &jsonRPCError{
+			Code:    jsonRPCMethodNotFound,
+			Message: "method not found",
+		}), false, false
+	}
+}
+
+func (h *MCPHandler) handleInitialize(rawParams json.RawMessage) (any, *jsonRPCError) {
+	if trimmed := bytes.TrimSpace(rawParams); len(trimmed) > 0 && string(trimmed) != "null" {
+		var params map[string]any
+		if err := json.Unmarshal(trimmed, &params); err != nil {
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid initialize params"}
+		}
+	}
+	return map[string]any{
+		"protocolVersion": MCPProtocolVersion,
+		"capabilities": map[string]any{
+			"tools": map[string]any{
+				"listChanged": false,
+			},
+		},
+		"serverInfo": map[string]any{
+			"name":    "knote",
+			"version": h.serverVersion,
+		},
+	}, nil
+}
+
+func (h *MCPHandler) handleToolCall(
+	ctx context.Context,
+	rawParams json.RawMessage,
+	claims PrincipalClaims,
+) (any, *jsonRPCError) {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments,omitempty"`
+	}
+	if err := decodeStrictJSON(rawParams, &params); err != nil {
+		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid tools/call params"}
+	}
+	if strings.TrimSpace(params.Name) == "" {
+		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "tool name is required"}
+	}
+
+	switch params.Name {
+	case "knote_retrieve_evidence":
+		var args retrieveEvidenceArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Query) == "" {
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_retrieve_evidence arguments"}
+		}
+		return h.callRetrieveEvidence(ctx, claims, args), nil
+
+	case "knote_open_citation":
+		var args openCitationArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.CitationHandle) == "" {
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_open_citation arguments"}
+		}
+		var pkg protocol.EvidencePackage
+		if err := decodeStrictJSON(args.EvidencePackage, &pkg); err != nil {
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid evidence_package argument"}
+		}
+		return h.callOpenCitation(ctx, claims, pkg, args.CitationHandle), nil
+
+	case "knote_read_derived_artifact":
+		var args readDerivedArtifactArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil {
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_read_derived_artifact arguments"}
+		}
+		var resource protocol.ResourceHandle
+		if err := decodeStrictJSON(args.Resource, &resource); err != nil {
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid resource argument"}
+		}
+		return h.callReadDerivedArtifact(ctx, claims, resource), nil
+
+	case "knote_scope_status":
+		var args struct{}
+		if trimmed := bytes.TrimSpace(params.Arguments); len(trimmed) > 0 && string(trimmed) != "null" {
+			if err := decodeStrictJSON(trimmed, &args); err != nil {
+				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_scope_status arguments"}
+			}
+		}
+		return h.callScopeStatus(ctx, claims), nil
+
+	default:
+		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+	}
+}
+
+func (h *MCPHandler) callRetrieveEvidence(
+	ctx context.Context,
+	claims PrincipalClaims,
+	args retrieveEvidenceArgs,
+) mcpCallToolResult {
+	authCtx, rev, err := h.scope.BeginRequest(ctx, claims)
+	if err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.service.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      args.Query,
+		Authorization: authCtx,
+	})
+	if err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	if err := h.scope.FinishRequest(ctx, rev, evidencePackageResourceIDs(res.Evidence, res.Paths)); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	out := RetrieveEvidenceOutput{
+		Mode:                  "evidence_only",
+		ProjectionVersion:     res.Evidence.ProjectionVersion,
+		VisibilityFingerprint: string(res.Evidence.VisibilityFingerprint),
+		EvidencePackage:       res.Evidence,
+	}
+	if args.IncludePaths {
+		out.Paths = res.Paths
+	}
+	return mcpToolSuccess(out)
+}
+
+func (h *MCPHandler) callOpenCitation(
+	ctx context.Context,
+	claims PrincipalClaims,
+	pkg protocol.EvidencePackage,
+	citationHandle string,
+) mcpCallToolResult {
+	authCtx, rev, err := h.scope.BeginRequest(ctx, claims)
+	if err != nil {
+		return mcpToolError(authorized.ErrCitationUnavailable.Error())
+	}
+	item, err := h.service.OpenCitation(ctx, authCtx, pkg, citationHandle)
+	if err != nil {
+		return mcpToolError(authorized.ErrCitationUnavailable.Error())
+	}
+	if err := h.scope.FinishRequest(ctx, rev, evidenceItemResourceIDs(item)); err != nil {
+		return mcpToolError(authorized.ErrCitationUnavailable.Error())
+	}
+	return mcpToolSuccess(item)
+}
+
+func (h *MCPHandler) callReadDerivedArtifact(
+	ctx context.Context,
+	claims PrincipalClaims,
+	resource protocol.ResourceHandle,
+) mcpCallToolResult {
+	authCtx, rev, err := h.scope.BeginRequest(ctx, claims)
+	if err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	item, err := h.service.ReadDerivedArtifact(ctx, authCtx, resource)
+	if err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	if err := h.scope.FinishRequest(ctx, rev, evidenceItemResourceIDs(item)); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	return mcpToolSuccess(item)
+}
+
+func (h *MCPHandler) callScopeStatus(ctx context.Context, claims PrincipalClaims) mcpCallToolResult {
+	if _, _, err := h.scope.BeginRequest(ctx, claims); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	status, err := h.scope.Status(ctx)
+	if err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	return mcpToolSuccess(status)
+}
+
+func mcpToolDefinitions() []mcpToolDefinition {
+	return []mcpToolDefinition{
+		{
+			Name:        "knote_retrieve_evidence",
+			Description: "Retrieve pre-authorized, digest-verified Knowledge Evidence without inner LLM synthesis.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":      "string",
+						"minLength": 1,
+					},
+					"include_paths": map[string]any{
+						"type": "boolean",
+					},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "knote_open_citation",
+			Description: "Open and verify a cited evidence item from an authorized EvidencePackage under live permissions.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"evidence_package": map[string]any{
+						"type": "object",
+					},
+					"citation_handle": map[string]any{
+						"type":      "string",
+						"minLength": 1,
+					},
+				},
+				"required": []string{"evidence_package", "citation_handle"},
+			},
+		},
+		{
+			Name:        "knote_read_derived_artifact",
+			Description: "Authorize and read a derived artifact bundle summary when all required support boundaries allow it.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"resource": map[string]any{
+						"type": "object",
+					},
+				},
+				"required": []string{"resource"},
+			},
+		},
+		{
+			Name:        "knote_scope_status",
+			Description: "Return content-free operational metadata for the active knowledge bundle and authorization epochs.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties":           map[string]any{},
+			},
+		},
+	}
+}
+
+func mcpToolSuccess(payload any) mcpCallToolResult {
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	return mcpCallToolResult{
+		Content:           []mcpTextContent{{Type: "text", Text: string(encoded)}},
+		StructuredContent: payload,
+		IsError:           false,
+	}
+}
+
+func mcpToolError(message string) mcpCallToolResult {
+	return mcpCallToolResult{
+		Content: []mcpTextContent{{Type: "text", Text: message}},
+		IsError: true,
+	}
+}
+
+func buildRPCResponse(id json.RawMessage, result any, rpcErr *jsonRPCError) jsonRPCResponse {
+	if rpcErr != nil {
+		return jsonRPCResponse{JSONRPC: "2.0", ID: id, Error: rpcErr}
+	}
+	return jsonRPCResponse{JSONRPC: "2.0", ID: id, Result: result}
+}
+
+func normalizeRPCID(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return json.RawMessage("null")
+	}
+	return trimmed
+}
+
+func decodeStrictJSON(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("empty JSON payload")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func evidencePackageResourceIDs(pkg protocol.EvidencePackage, paths []kag.GeneratePath) []protocol.ResourceID {
+	ids := make([]protocol.ResourceID, 0, len(pkg.Items)+len(pkg.Decisions)*2)
+	for _, item := range pkg.Items {
+		ids = append(ids, evidenceItemResourceIDs(item)...)
+	}
+	for _, decision := range pkg.Decisions {
+		ids = append(ids, decision.Resource.ResourceID, decision.AuthorizationResource.ResourceID)
+	}
+	for _, path := range paths {
+		for _, r := range path.Resources {
+			ids = append(ids, r.ResourceID, r.AuthorizationResourceID)
+		}
+	}
+	return canonicalResourceIDs(ids)
+}
+
+func evidenceItemResourceIDs(item protocol.EvidenceItem) []protocol.ResourceID {
+	ids := []protocol.ResourceID{item.Resource.ResourceID, item.Resource.AuthorizationResourceID}
+	for _, support := range item.Supports {
+		ids = append(ids, support.Resource.ResourceID, support.Resource.AuthorizationResourceID)
+		for _, ev := range support.Evidence {
+			ids = append(ids, ev.ResourceID, ev.AuthorizationResourceID)
+		}
+	}
+	return canonicalResourceIDs(ids)
+}

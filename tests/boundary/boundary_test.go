@@ -108,6 +108,25 @@ func TestHybridKnowledgePackageImportBoundary(t *testing.T) {
 	}
 }
 
+func TestGatewayPackageImportBoundary(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/gateway")
+	cmd.Dir = repoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list gateway imports: %v", err)
+	}
+	for _, forbidden := range []string{
+		"/internal/tui",
+		"/internal/runtime",
+		"/internal/eino",
+		"/internal/repository/" + "local",
+	} {
+		if strings.Contains(string(out), forbidden) {
+			t.Fatalf("gateway imports forbidden package %s:\n%s", forbidden, out)
+		}
+	}
+}
+
 func repoRoot() string {
 	return filepath.Clean(filepath.Join("..", ".."))
 }
