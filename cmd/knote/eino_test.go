@@ -126,7 +126,7 @@ func TestPermissionedFixturePrincipalUsesTrustedRuntimeEnvironment(t *testing.T)
 
 func TestPermissionedRuntimeConfigIsExplicitAndComplete(t *testing.T) {
 	for _, name := range []string{
-		permissionedEnabledEnv, permissionedPrincipalEnv, permissionedIdentityWatermarkEnv,
+		permissionedEnabledEnv, permissionedBackendEnv, permissionedPrincipalEnv, permissionedIdentityWatermarkEnv,
 		permissionedProviderEnv, openFGAEndpointEnv, openFGAStoreIDEnv, openFGAModelIDEnv,
 		openFGATimeoutEnv, openFGAConsistencyEnv, "KNOTE_OPENFGA_API_TOKEN",
 		permissionedTelemetryPathEnv,
@@ -167,6 +167,20 @@ func TestPermissionedRuntimeConfigIsExplicitAndComplete(t *testing.T) {
 	t.Setenv(permissionedTelemetryPathEnv, "relative/telemetry.jsonl")
 	if _, err := loadPermissionedRuntimeConfig(false); err == nil || !strings.Contains(err.Error(), permissionedTelemetryPathEnv) {
 		t.Fatalf("relative telemetry path should fail closed, got %v", err)
+	}
+	t.Setenv(permissionedTelemetryPathEnv, telemetryPath)
+
+	// Pure-Go hybrid backend does not require KNOTE_KAG_PERMISSIONED_PROVIDER.
+	t.Setenv(permissionedProviderEnv, "")
+	t.Setenv(permissionedBackendEnv, permissionedBackendHybrid)
+	hybridCfg, err := loadPermissionedRuntimeConfig(false)
+	if err != nil || !hybridCfg.Enabled || hybridCfg.Backend != permissionedBackendHybrid || hybridCfg.Provider != "" {
+		t.Fatalf("hybrid config = %+v, %v", hybridCfg, err)
+	}
+
+	t.Setenv(permissionedBackendEnv, "unknown")
+	if _, err := loadPermissionedRuntimeConfig(false); err == nil || !strings.Contains(err.Error(), permissionedBackendEnv) {
+		t.Fatalf("unsupported backend should fail closed, got %v", err)
 	}
 	t.Setenv(permissionedTelemetryPathEnv, telemetryPath)
 	if _, err := loadPermissionedRuntimeConfig(true); err == nil {
@@ -285,6 +299,17 @@ func TestPermissionedApplicationWiresRealSelectedBundleScope(t *testing.T) {
 		authorization.AuthorizationModelID != config.OpenFGA.AuthorizationModelID ||
 		authorization.TenantID != "local" || authorization.KnowledgeBaseID == "" || authorization.ACLWatermark == "" {
 		t.Fatalf("unexpected real authorization context: %+v", authorization)
+	}
+
+	// Verify pure-Go hybrid backend also wires cleanly with zero Python provider.
+	hybridConfig := config
+	hybridConfig.Backend = permissionedBackendHybrid
+	hybridApp, err := newPermissionedApplication(context.Background(), hybridConfig, nil, store)
+	if err != nil {
+		t.Fatalf("hybrid permissioned application failed: %v", err)
+	}
+	if hybridApp.service == nil || hybridApp.revisionState == nil {
+		t.Fatalf("hybrid permissioned application incomplete: %#v", hybridApp)
 	}
 }
 

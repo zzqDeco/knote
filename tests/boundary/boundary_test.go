@@ -90,6 +90,24 @@ func TestTUIPackageImportBoundary(t *testing.T) {
 	}
 }
 
+func TestHybridKnowledgePackageImportBoundary(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/knowledge/hybrid")
+	cmd.Dir = repoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list hybrid imports: %v", err)
+	}
+	for _, forbidden := range []string{
+		"/internal/tui",
+		"/internal/runtime",
+		"/internal/repository/" + "local",
+	} {
+		if strings.Contains(string(out), forbidden) {
+			t.Fatalf("hybrid knowledge imports forbidden package %s:\n%s", forbidden, out)
+		}
+	}
+}
+
 func repoRoot() string {
 	return filepath.Clean(filepath.Join("..", ".."))
 }
