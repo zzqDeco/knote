@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/zzqDeco/knote/internal/catalog"
@@ -153,6 +155,102 @@ func buildSelectedSnapshot(t *testing.T) repository.SelectedArtifactBundle {
 		t.Fatal(err)
 	}
 	return snapshot
+}
+
+func TestBundleEvidenceLoaderCachesVerifiedBundleAcrossLoadsAndInvalidatesOnPointerSwap(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "sources", "intro.md"), []byte("# Intro\n\nfirst version body.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := local.New(workspace)
+	service := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+	})
+	if _, err := service.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	firstSnapshot, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstChunk := selectedHandle(t, firstSnapshot, protocol.ResourceChunk)
+
+	bundleReads := 0
+	reader := &mutableSelectedReader{snapshot: firstSnapshot, bundleReads: &bundleReads}
+	loader, err := authorized.NewBundleEvidenceLoader(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := loader.Load(ctx, []protocol.ResourceHandle{firstChunk})
+	if err != nil {
+		t.Fatalf("first Load: %v", err)
+	}
+	if bundleReads != 1 || !strings.Contains(items[0].Content, "first version body") {
+		t.Fatalf("first Load bundleReads=%d content=%q", bundleReads, items[0].Content)
+	}
+	if _, err := loader.Load(ctx, []protocol.ResourceHandle{firstChunk}); err != nil {
+		t.Fatalf("second Load: %v", err)
+	}
+	if bundleReads != 1 {
+		t.Fatalf("second Load on unchanged manifest read bundle %d times, want 1", bundleReads)
+	}
+
+	// Rebuild with updated source content and swap serving pointer.
+	if err := os.WriteFile(filepath.Join(workspace, "sources", "intro.md"), []byte("# Intro\n\nsecond version body.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	secondSnapshot, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondChunk := selectedHandle(t, secondSnapshot, protocol.ResourceChunk)
+	reader.setSnapshot(secondSnapshot)
+
+	updated, err := loader.Load(ctx, []protocol.ResourceHandle{secondChunk})
+	if err != nil {
+		t.Fatalf("Load after pointer swap: %v", err)
+	}
+	if bundleReads != 2 || !strings.Contains(updated[0].Content, "second version body") {
+		t.Fatalf("post-swap Load bundleReads=%d content=%q", bundleReads, updated[0].Content)
+	}
+}
+
+type mutableSelectedReader struct {
+	mu          sync.Mutex
+	snapshot    repository.SelectedArtifactBundle
+	bundleReads *int
+}
+
+func (r *mutableSelectedReader) setSnapshot(snapshot repository.SelectedArtifactBundle) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.snapshot = snapshot
+}
+
+func (r *mutableSelectedReader) ReadCurrentArtifactMetadata(context.Context) (repository.SelectedArtifactMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return repository.SelectedArtifactMetadata{
+		Manifest:       r.snapshot.Manifest,
+		ProjectionJSON: append([]byte(nil), r.snapshot.Files["projection.json"]...),
+	}.Clone(), nil
+}
+
+func (r *mutableSelectedReader) ReadCurrentArtifactBundle(context.Context) (repository.SelectedArtifactBundle, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.bundleReads != nil {
+		(*r.bundleReads)++
+	}
+	return r.snapshot.Clone(), nil
 }
 
 type staticSelectedReader struct {

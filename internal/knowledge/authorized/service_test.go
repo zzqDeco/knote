@@ -1002,6 +1002,59 @@ func TestOpenCitationRejectsTombstoneIntroducedDuringFinalCheck(t *testing.T) {
 	}
 }
 
+func TestRetrieveEvidenceSkipsGenerateAndEnforcesAuthorizationAndRevocation(t *testing.T) {
+	allowedDoc := queryTestDocument(queryTestModelID, "alice content", "projection-v1")
+	deniedDoc := queryTestDocument(queryTestOtherID, "bob content", "projection-v1")
+	backend := &queryTestKAG{
+		retrieveResult: queryTestRetrieve(deniedDoc, allowedDoc),
+	}
+	authorizer := &queryTestAuthorizer{decide: func(_ int, batch authz.BatchCheckRequest) ([]authz.Decision, error) {
+		return queryTestDecisions(batch, func(check authz.BatchCheckItem) bool {
+			return check.Object == allowedDoc.AuthorizationID
+		}), nil
+	}}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+		allowedDoc.ResourceID: queryTestItem(allowedDoc),
+		deniedDoc.ResourceID:  queryTestItem(deniedDoc),
+	}}
+	cache := mustQueryCache(t, 8)
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	auth := queryTestAuthorization("alice", "req-retrieve-evidence-1")
+
+	res, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: auth,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence: %v", err)
+	}
+	if backend.generateCalls != 0 {
+		t.Fatalf("RetrieveEvidence invoked Generate %d times, want 0", backend.generateCalls)
+	}
+	if len(res.Evidence.Items) != 1 || res.Evidence.Items[0].Resource != allowedDoc {
+		t.Fatalf("evidence items = %+v, want only allowedDoc", res.Evidence.Items)
+	}
+	if err := res.Evidence.ValidateFor(auth); err != nil {
+		t.Fatalf("RetrieveEvidence returned invalid evidence package: %v", err)
+	}
+	if got := backend.lastRetrieve.AllowedResources; !reflect.DeepEqual(got, []protocol.ResourceHandle{allowedDoc}) {
+		t.Fatalf("retrieval scope = %+v, want only allowedDoc", got)
+	}
+
+	// Revocation fails closed in RetrieveEvidence too.
+	if _, err := cache.InvalidateResource(allowedDoc.ResourceID, time.Now().UTC().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	auth.RequestID = "req-retrieve-evidence-revoked"
+	if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: auth,
+	}); !errors.Is(err, ErrProtectedContentUnavailable) {
+		t.Fatalf("revoked RetrieveEvidence error = %v, want ErrProtectedContentUnavailable", err)
+	}
+	if backend.generateCalls != 0 {
+		t.Fatalf("revoked RetrieveEvidence invoked Generate %d times", backend.generateCalls)
+	}
+}
+
 func TestServiceRejectsNilContextAndMissingDependencies(t *testing.T) {
 	if _, err := New(Options{}); err == nil {
 		t.Fatal("missing dependencies should fail")

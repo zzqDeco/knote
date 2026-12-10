@@ -3,11 +3,13 @@ package authorized
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/zzqDeco/knote/internal/catalog"
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -25,9 +27,14 @@ type ArtifactAuthorizationScope struct {
 
 // BundleEvidenceLoader materializes evidence only from a verified selected
 // artifact bundle. It intentionally supports only resource kinds whose exact
-// content is present in the bundle.
+// content is present in the bundle, and caches the verified immutable index
+// keyed by the selected manifest fingerprint.
 type BundleEvidenceLoader struct {
-	reader repository.SelectedArtifactReader
+	reader      repository.SelectedArtifactReader
+	mu          sync.RWMutex
+	cachedKey   [sha256.Size]byte
+	cachedValid bool
+	cachedIndex selectedBundleIndex
 }
 
 func NewBundleEvidenceLoader(reader repository.SelectedArtifactReader) (*BundleEvidenceLoader, error) {
@@ -108,16 +115,50 @@ type selectedBundleIndex struct {
 	claims     map[protocol.ResourceID]protocol.Claim
 }
 
+func manifestFingerprint(manifest protocol.ArtifactBundleManifest) ([sha256.Size]byte, error) {
+	encoded, err := json.Marshal(manifest)
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("fingerprint artifact manifest: %w", err)
+	}
+	return sha256.Sum256(encoded), nil
+}
+
 func (l *BundleEvidenceLoader) loadIndex(ctx context.Context) (selectedBundleIndex, error) {
 	if l == nil || l.reader == nil {
 		return selectedBundleIndex{}, fmt.Errorf("bundle evidence loader is unavailable")
 	}
+	metadata, err := l.reader.ReadCurrentArtifactMetadata(ctx)
+	if err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("read selected artifact metadata: %w", err)
+	}
+	if err := metadata.Validate(); err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("validate selected artifact metadata: %w", err)
+	}
+	key, err := manifestFingerprint(metadata.Manifest)
+	if err != nil {
+		return selectedBundleIndex{}, err
+	}
+	l.mu.RLock()
+	if l.cachedValid && l.cachedKey == key {
+		cached := l.cachedIndex
+		l.mu.RUnlock()
+		return cached, nil
+	}
+	l.mu.RUnlock()
+
 	snapshot, err := l.reader.ReadCurrentArtifactBundle(ctx)
 	if err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("read selected artifact bundle: %w", err)
 	}
 	if err := snapshot.Validate(); err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("validate selected artifact bundle: %w", err)
+	}
+	bundleKey, err := manifestFingerprint(snapshot.Manifest)
+	if err != nil {
+		return selectedBundleIndex{}, err
+	}
+	if bundleKey != key {
+		return selectedBundleIndex{}, fmt.Errorf("selected artifact bundle changed during verification")
 	}
 	projection, err := selectedProjection(snapshot.Manifest, snapshot.Files["projection.json"])
 	if err != nil {
@@ -152,6 +193,11 @@ func (l *BundleEvidenceLoader) loadIndex(ctx context.Context) (selectedBundleInd
 	if index.claims, err = decodeResourceJSONL[protocol.Claim](snapshot.Files["claims.jsonl"], func(item protocol.Claim) string { return item.ClaimID }); err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("decode selected artifact claims: %w", err)
 	}
+	l.mu.Lock()
+	l.cachedKey = key
+	l.cachedIndex = index
+	l.cachedValid = true
+	l.mu.Unlock()
 	return index, nil
 }
 

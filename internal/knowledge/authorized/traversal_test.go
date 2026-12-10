@@ -14,6 +14,7 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/protocol"
+	"github.com/zzqDeco/knote/internal/telemetry"
 )
 
 const traversalTestProjection = "prj_11111111111111111111111111111111"
@@ -1540,6 +1541,88 @@ func TestTraversalUnsupportedProviderFailureIsSanitized(t *testing.T) {
 	if !errors.Is(err, errTraversalUnsupported) || strings.Contains(err.Error(), "ProtectedLabel") || strings.Contains(err.Error(), "MATCH") {
 		t.Fatalf("error = %v", err)
 	}
+}
+
+func TestTraversalRetrieveEvidenceReturnsAuthorizedPathsWithoutGenerate(t *testing.T) {
+	start := traversalTestResource(80, protocol.ResourceEntity, "a")
+	allowedClaim := traversalTestResource(81, protocol.ResourceClaim, "content")
+	deniedClaim := traversalTestResource(82, protocol.ResourceClaim, "content")
+	terminal := traversalTestResource(83, protocol.ResourceEntity, "b")
+	support := traversalTestResource(84, protocol.ResourceDocument, "parent")
+	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
+	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
+	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+		if request.Phase == kag.ExpandPhaseEntityToClaim {
+			return traversalTestExpansion(
+				[]kag.CandidateHandle{{Resource: allowedClaim, Score: 0.9}, {Resource: deniedClaim, Score: 0.95}},
+				[]kag.ExpansionHandle{
+					traversalTestEdge(start, allowedClaim, allowedClaim, predicate),
+					traversalTestEdge(start, deniedClaim, deniedClaim, predicate),
+				},
+			), nil
+		}
+		return traversalTestExpansion(
+			[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
+			[]kag.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, predicate)},
+		), nil
+	}
+	authorizer := &traversalTestAuthorizer{}
+	authorizer.decide = func(_ context.Context, _ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
+		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
+			return check.Object != deniedClaim.AuthorizationID
+		}), nil
+	}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+		terminal.ResourceID: traversalTestEvidence(terminal, support),
+	}}
+	sink := &recordingTelemetrySink{}
+	service, err := New(Options{
+		KAG: backend, Authorizer: authorizer, Loader: loader,
+		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(1),
+		Now:       func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
+		Telemetry: sink,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := queryTestAuthorization("alice", "req-traversal-evidence-only")
+
+	res, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: auth,
+	})
+	if err != nil {
+		t.Fatalf("traversal RetrieveEvidence: %v", err)
+	}
+	if backend.generateCalls != 0 {
+		t.Fatalf("traversal RetrieveEvidence called Generate %d times, want 0", backend.generateCalls)
+	}
+	if err := res.Evidence.ValidateFor(auth); err != nil {
+		t.Fatalf("evidence validation failed: %v", err)
+	}
+	if len(res.Evidence.Items) != 1 || res.Evidence.Items[0].Resource != terminal {
+		t.Fatalf("evidence items = %+v, want terminal", res.Evidence.Items)
+	}
+	if len(res.Paths) != 1 || !reflect.DeepEqual(
+		traversalGeneratePathResourceIDs(res.Paths[0]),
+		[]protocol.ResourceID{start.ResourceID, allowedClaim.ResourceID, terminal.ResourceID},
+	) {
+		t.Fatalf("paths = %+v, want [start, allowedClaim, terminal]", res.Paths)
+	}
+	if res.Traversal == nil || res.Traversal.CompletePathCount != 1 {
+		t.Fatalf("traversal report = %#v, want CompletePathCount=1", res.Traversal)
+	}
+	if len(sink.records) != 1 || sink.records[0].Outcome != telemetry.OutcomeAllowed {
+		t.Fatalf("telemetry records = %+v, want 1 allowed record", sink.records)
+	}
+}
+
+type recordingTelemetrySink struct {
+	records []telemetry.Record
+}
+
+func (s *recordingTelemetrySink) Emit(_ context.Context, record telemetry.Record) error {
+	s.records = append(s.records, record)
+	return nil
 }
 
 func traversalTestService(
