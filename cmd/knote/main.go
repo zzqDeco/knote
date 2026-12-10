@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,27 +29,100 @@ var (
 )
 
 func main() {
-	workspace := flag.String("workspace", ".", "workspace path")
-	resume := flag.String("resume", "", "session id to resume")
-	showVersion := flag.Bool("version", false, "print version")
-	flag.Parse()
+	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
 
+func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return runLegacyRoot(args, stdout, stderr)
+	}
+	switch args[0] {
+	case "serve":
+		return runServeCommand(args[1:], stdin, stdout, stderr)
+	case "build":
+		return runBuildCommand(args[1:], stdout, stderr)
+	case "retrieve":
+		return runRetrieveCommand(args[1:], stdout, stderr)
+	case "reconcile":
+		return runReconcileCommand(args[1:], stdout, stderr)
+	case "revoke":
+		return runRevokeCommand(args[1:], stdout, stderr)
+	case "status":
+		return runStatusCommand(args[1:], stdout, stderr)
+	case "tui":
+		return runTUICommand(args[1:], stdout, stderr)
+	case "version":
+		fmt.Fprintf(stdout, "version=%s commit=%s date=%s\n", version, commit, date)
+		return 0
+	case "help":
+		printCLIUsage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
+		printCLIUsage(stderr)
+		return 2
+	}
+}
+
+func runLegacyRoot(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("knote", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	workspace := fs.String("workspace", ".", "workspace path")
+	resume := fs.String("resume", "", "session id to resume")
+	showVersion := fs.Bool("version", false, "print version")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	if *showVersion {
-		fmt.Printf("version=%s commit=%s date=%s\n", version, commit, date)
-		return
+		fmt.Fprintf(stdout, "version=%s commit=%s date=%s\n", version, commit, date)
+		return 0
 	}
+	return runTUI(*workspace, *resume, stderr)
+}
 
-	rt, events, err := newRuntime(context.Background(), *workspace, *resume)
+func runTUICommand(args []string, _ io.Writer, stderr io.Writer) int {
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	workspace := fs.String("workspace", ".", "workspace path")
+	resume := fs.String("resume", "", "session id to resume")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	return runTUI(*workspace, *resume, stderr)
+}
+
+func runTUI(workspace, resume string, stderr io.Writer) int {
+	rt, events, err := newRuntime(context.Background(), workspace, resume)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
-
 	program := tea.NewProgram(tui.New(rt, events), tea.WithAltScreen())
 	if _, err := program.Run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
+	return 0
+}
+
+func printCLIUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage:
+  knote [flags]                    Launch interactive TUI (legacy default)
+  knote serve [flags]              Run online Streamable HTTP / stdio MCP gateway
+  knote build [flags]              Build immutable knowledge bundle
+  knote retrieve [flags]           Retrieve pre-authorized evidence without inner LLM
+  knote reconcile [flags]          Project and reconcile structural OpenFGA tuples
+  knote revoke [flags]             Revoke resources or refresh bundle on running server
+  knote status [flags]             Show workspace bundle and git status
+  knote tui [flags]                Launch optional maintenance TUI
+  knote version                    Print version metadata
+`)
 }
 
 func newRuntime(ctx context.Context, workspacePath string, resumeID string) (runtime.Runtime, []protocol.Event, error) {
