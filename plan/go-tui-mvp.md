@@ -63,12 +63,13 @@ The MVP is a single Go CLI/TUI binary with a Python KAG subprocess adapter. Bubb
 - `python3 tests/smoke/permissioned_graph_real_smoke.py --self-test` validates the credential-free deterministic half of the permissioned graph smoke.
 - `KNOTE_PERMISSIONED_GRAPH_REAL_SMOKE=1 KNOTE_PYTHON=/path/to/openspg-kag-0.8-python scripts/smoke_permissioned_graph_real.sh` validates the pinned disposable OpenFGA/OpenSPG/KAG path and its cleanup.
 
-## Release Candidate Checklist
+## Release Checklist (Trunk-Based)
 
-1. Keep all refactor/docs PRs flowing through `dev`.
-2. Run the acceptance commands above locally, including real KAG smoke for release candidates.
-3. Promote release branches to `main` only after explicit confirmation.
-4. Create release tags only after explicit confirmation.
+> Branch management follows the `teamie` Trunk-Based model (see `CONTRIBUTING.md`): `main` is the only ongoing development branch, and `release/vMAJOR.MINOR.PATCH` branches are immutable archives cut directly from verified `main`.
+
+1. Merge all `feat/*`, `fix/*`, `refactor/*`, and `docs/*` PRs directly into `main` after CI passes.
+2. Run the acceptance commands above locally (plus disposable real OpenFGA/OpenSPG smoke for major releases) on `main`.
+3. Cut a release by pushing a new `release/vMAJOR.MINOR.PATCH` branch from the exact verified `main` commit (`git push origin main:refs/heads/release/vX.Y.Z`). Never rewrite or append to published `release/v*` branches or `v*` tags.
 
 ## v0.1.1 Release
 

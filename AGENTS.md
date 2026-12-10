@@ -21,6 +21,7 @@
 
 ## Rules
 
+- **Trunk-Based Branch Management**: `main` is the only ongoing development branch (no `dev` branch or GitFlow). Develop in focused `feat/*`, `fix/*`, `refactor/*`, or `docs/*` branches targeting `main`. Cut releases by pushing a new `release/vMAJOR.MINOR.PATCH` branch from the exact verified `main` commit. Published `release/v*` branches and `v*` tags are permanent immutable archives — never delete, force-push, or append commits to them; fixes always merge to `main` first and cut a new version.
 - Keep the CLI/service usable as a single Go binary and preserve package boundaries enforced by `tests/boundary/boundary_test.go`.
 - Keep KAG internals behind the adapter; public knote artifacts and security contracts must stay stable and fail closed.
 - Keep generated artifacts deterministic and sorted so Git diffs stay readable.
