@@ -35,6 +35,31 @@ func TestValidateRuntimeModeRejectsDirect(t *testing.T) {
 	}
 }
 
+func TestNewRuntimeFakeEnvDoesNotPersistFakeToConfig(t *testing.T) {
+	clearEinoEnv(t)
+	workspace := t.TempDir()
+	t.Setenv("KNOTE_KAG_FAKE", "1")
+	t.Setenv("KNOTE_EINO_PROVIDER", "openai-compatible")
+	t.Setenv("KNOTE_EINO_MODEL", "gpt-test")
+	t.Setenv("KNOTE_EINO_API_KEY", "test-key")
+	t.Setenv("KNOTE_EINO_BASE_URL", "https://example.invalid/v1")
+
+	rt, _, err := newRuntime(context.Background(), workspace, "")
+	if err != nil {
+		t.Fatalf("newRuntime with KNOTE_KAG_FAKE=1: %v", err)
+	}
+	if rt == nil {
+		t.Fatal("expected runtime")
+	}
+	persisted, err := local.New(workspace).Config(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.KAG.Fake {
+		t.Fatal("KNOTE_KAG_FAKE=1 must not persist kag.fake=true into .knote/config.yaml")
+	}
+}
+
 func TestNewRuntimeRejectsRuntimeModeBeforeWritingConfig(t *testing.T) {
 	clearEinoEnv(t)
 	t.Setenv("KNOTE_RUNTIME_MODE", "direct")

@@ -32,20 +32,11 @@ func (c gitClient) Branch(ctx context.Context) string {
 }
 
 func (c gitClient) Dirty(ctx context.Context) bool {
-	out, err := c.git(ctx, "status", "--porcelain")
+	out, err := c.git(ctx, "status", "--porcelain=v1", "-z")
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if runtimeOnlyStatusLine(line) {
-			continue
-		}
-		return true
-	}
-	return false
+	return porcelainZHasNonRuntimeChanges(out)
 }
 
 func (c gitClient) Status(ctx context.Context) (string, error) {
@@ -414,13 +405,41 @@ func tagsFromDecoration(decoration string) []string {
 	return tags
 }
 
-func runtimeOnlyStatusLine(line string) bool {
-	if len(line) < 4 {
+func porcelainZHasNonRuntimeChanges(out string) bool {
+	if out == "" {
 		return false
 	}
-	path := strings.TrimSpace(line[3:])
+	entries := strings.Split(out, "\x00")
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if entry == "" {
+			continue
+		}
+		if len(entry) < 4 || entry[2] != ' ' {
+			return true
+		}
+		path := entry[3:]
+		if !isRuntimeOnlyPath(path) {
+			return true
+		}
+		isRenameOrCopy := entry[0] == 'R' || entry[0] == 'C' || entry[1] == 'R' || entry[1] == 'C'
+		if isRenameOrCopy {
+			i++
+			if i >= len(entries) || entries[i] == "" || !isRuntimeOnlyPath(entries[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isRuntimeOnlyPath(path string) bool {
+	normalized := strings.TrimRight(filepath.ToSlash(path), "/")
+	if normalized == "" {
+		return false
+	}
 	for _, prefix := range runtimeOnlyPaths {
-		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+		if normalized == prefix || strings.HasPrefix(normalized, prefix+"/") {
 			return true
 		}
 	}

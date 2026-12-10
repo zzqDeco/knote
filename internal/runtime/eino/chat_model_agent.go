@@ -12,11 +12,50 @@ import (
 	"github.com/cloudwego/eino/compose"
 )
 
-const defaultChatModelAgentInstruction = `You are knote's knowledge agent.
-For questions about the current workspace knowledge base, artifacts, versions, diffs, or eval results, call the appropriate knote tool before answering.
-Use knote_query for knowledge-base questions and knote_explain when evidence or reasoning is requested.
-Do not call mutating tools unless the user explicitly requested that operation.
-If the user explicitly asks not to use tools, answer without tool calls.`
+const (
+	defaultChatModelTimeout = 60 * time.Second
+
+	defaultPermissionedAgentInstruction = `You are knote's authorized knowledge agent.
+For every question about the knowledge base, you MUST call knote_query or knote_explain before answering so your response is grounded in authorized evidence.
+Do not answer workspace knowledge questions without calling an authorized tool.
+Do not mention or attempt tools that are not provided in this session.`
+)
+
+func defaultInstructionForTools(ctx context.Context, tools []einotool.InvokableTool) string {
+	names := make([]string, 0, len(tools))
+	hasQuery := false
+	hasExplain := false
+	hasNonQuery := false
+	for _, candidate := range tools {
+		if candidate == nil {
+			continue
+		}
+		info, err := candidate.Info(ctx)
+		if err != nil || info == nil || strings.TrimSpace(info.Name) == "" {
+			continue
+		}
+		name := strings.TrimSpace(info.Name)
+		names = append(names, name)
+		switch name {
+		case "knote_query":
+			hasQuery = true
+		case "knote_explain":
+			hasExplain = true
+		default:
+			hasNonQuery = true
+		}
+	}
+	if (hasQuery || hasExplain) && !hasNonQuery {
+		return defaultPermissionedAgentInstruction
+	}
+	if len(names) == 0 {
+		return "You are knote's knowledge agent. Answer concisely and do not claim to have executed workspace tools."
+	}
+	return fmt.Sprintf(
+		"You are knote's knowledge agent.\nAvailable tools in this session: %s.\nUse only the provided tools when workspace operations are requested, and do not call mutating tools unless the user explicitly requested that operation.",
+		strings.Join(names, ", "),
+	)
+}
 
 type ChatModelProfile struct {
 	Provider string
@@ -62,7 +101,7 @@ func NewChatModelAgent(ctx context.Context, opts ChatModelAgentOptions) (adk.Age
 	}
 	instruction := strings.TrimSpace(opts.Instruction)
 	if instruction == "" {
-		instruction = defaultChatModelAgentInstruction
+		instruction = defaultInstructionForTools(ctx, opts.Tools)
 	}
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:        "knote",
@@ -101,13 +140,17 @@ func ResolveOpenAIChatModelConfig(opts ChatModelAgentOptions) (OpenAIChatModelCo
 	if err != nil {
 		return OpenAIChatModelConfig{}, err
 	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultChatModelTimeout
+	}
 	return OpenAIChatModelConfig{
 		Provider:        provider,
 		Model:           model,
 		BaseURL:         strings.TrimSpace(firstNonEmpty(opts.BaseURLOverride, opts.Profile.BaseURL)),
 		APIKey:          apiKey,
 		ReasoningEffort: effort,
-		Timeout:         opts.Timeout,
+		Timeout:         timeout,
 	}, nil
 }
 

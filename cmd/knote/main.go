@@ -63,31 +63,34 @@ func newRuntime(ctx context.Context, workspacePath string, resumeID string) (run
 	if err != nil {
 		return nil, nil, err
 	}
+	effectiveFake := repoCfg.KAG.Fake
 	if os.Getenv("KNOTE_KAG_FAKE") == "1" {
-		repoCfg.KAG.Fake = true
+		effectiveFake = true
 	}
 	repoCfg.Workspace = workspace
 	if err := repo.SaveConfig(ctx, repoCfg); err != nil {
 		return nil, nil, err
 	}
+	runtimeCfg := repoCfg
+	runtimeCfg.KAG.Fake = effectiveFake
 	knowledgeMode := versioned.ModeReal
-	if repoCfg.KAG.Fake {
+	if effectiveFake {
 		knowledgeMode = versioned.ModeFake
 	}
-	permissionedConfig, err := loadPermissionedRuntimeConfig(repoCfg.KAG.Fake)
+	permissionedConfig, err := loadPermissionedRuntimeConfig(effectiveFake)
 	if err != nil {
 		return nil, nil, err
 	}
 	kagClient := kag.Client{
-		AdapterPath:          repoCfg.KAG.AdapterPath,
+		AdapterPath:          runtimeCfg.KAG.AdapterPath,
 		Workspace:            workspace,
-		Host:                 repoCfg.KAG.Host,
-		Fake:                 repoCfg.KAG.Fake,
-		ConfigPath:           repoCfg.KAG.ConfigPath,
-		ProjectID:            repoCfg.KAG.ProjectID,
-		Namespace:            repoCfg.KAG.Namespace,
-		Language:             repoCfg.KAG.Language,
-		RuntimeDir:           repoCfg.KAG.RuntimeDir,
+		Host:                 runtimeCfg.KAG.Host,
+		Fake:                 effectiveFake,
+		ConfigPath:           runtimeCfg.KAG.ConfigPath,
+		ProjectID:            runtimeCfg.KAG.ProjectID,
+		Namespace:            runtimeCfg.KAG.Namespace,
+		Language:             runtimeCfg.KAG.Language,
+		RuntimeDir:           runtimeCfg.KAG.RuntimeDir,
 		PermissionedProvider: permissionedConfig.Provider,
 	}
 	knowledgeService := versioned.New(versioned.Options{Workspace: workspace, Repo: repo, Versions: repo, Backend: kagClient, Mode: knowledgeMode})
@@ -149,7 +152,7 @@ func newRuntime(ctx context.Context, workspacePath string, resumeID string) (run
 	slashTools := permissionedSlashTools(allEinoTools, permissionedConfig.Enabled)
 	modelTools := permissionedModelTools(allEinoTools, permissionedConfig.Enabled)
 	toolExecutor := runtimeeino.NewToolExecutor(slashTools)
-	einoRunner, err := newEinoRunner(ctx, repoCfg, modelTools)
+	einoRunner, err := newEinoRunner(ctx, runtimeCfg, modelTools)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -159,7 +162,7 @@ func newRuntime(ctx context.Context, workspacePath string, resumeID string) (run
 	}
 	rt = runtime.New(runtime.Dependencies{
 		Workspace:                    workspace,
-		Config:                       repoCfg,
+		Config:                       runtimeCfg,
 		Sessions:                     repo,
 		Versions:                     repo,
 		WorkspaceRepo:                repo,

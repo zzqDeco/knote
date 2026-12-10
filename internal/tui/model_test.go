@@ -176,6 +176,44 @@ func TestResumeDoesNotReviveStaleConfirmation(t *testing.T) {
 	}
 }
 
+func TestComposerTypingDoesNotScrollTranscriptAndConfirmAllowsCtrlC(t *testing.T) {
+	model := newTestModel(t)
+	var lines []protocol.Event
+	for i := 0; i < 60; i++ {
+		lines = append(lines, protocol.Event{
+			Type:    protocol.EventAssistantDone,
+			Message: fmt.Sprintf("line %02d", i),
+		})
+	}
+	model.events = append(model.events, lines...)
+	model.refreshViewport()
+	model.viewport.GotoTop()
+	initialOffset := model.viewport.YOffset
+
+	for _, r := range []rune{'j', 'd', 'f', ' '} {
+		updateModel(t, &model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if model.viewport.YOffset != initialOffset {
+		t.Fatalf("typing in composer scrolled transcript: yoffset=%d want=%d", model.viewport.YOffset, initialOffset)
+	}
+	if got := model.composer.Value(); got != "jdf " {
+		t.Fatalf("composer value = %q, want %q", got, "jdf ")
+	}
+
+	model.composer.SetValue("/build")
+	updateModel(t, &model, tea.KeyMsg{Type: tea.KeyEnter})
+	if model.pendingConfirm == nil {
+		t.Fatal("/build did not enter confirm modal")
+	}
+	_, cmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("ctrl+c during confirmation modal must return quit command")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("ctrl+c command returned %T, want tea.QuitMsg", cmd())
+	}
+}
+
 func newTestModel(t *testing.T) Model {
 	t.Helper()
 	return newTestModelWithAuthorizationProvider(t, nil)
