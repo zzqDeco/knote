@@ -20,6 +20,7 @@ const traversalTestProjection = "prj_11111111111111111111111111111111"
 
 type traversalTestBackend struct {
 	discover       *kag.DiscoverResult
+	discoverFunc   func(kag.DiscoverRequest) (kag.DiscoverResult, error)
 	retrieve       kag.RetrieveResult
 	expand         func(context.Context, int, kag.ExpandRequest) (kag.ExpandResult, error)
 	expandRequests []kag.ExpandRequest
@@ -38,6 +39,9 @@ func (backend *traversalTestBackend) Discover(
 ) (kag.DiscoverResult, error) {
 	backend.discoverCalls++
 	backend.lastDiscover = request
+	if backend.discoverFunc != nil {
+		return backend.discoverFunc(request)
+	}
 	if backend.discover != nil {
 		return *backend.discover, nil
 	}
@@ -47,6 +51,9 @@ func (backend *traversalTestBackend) Discover(
 		if !containsTestResourceType(request.ResourceTypes, candidate.Resource.Type) {
 			continue
 		}
+		if request.AfterResourceID != "" && candidate.Resource.ResourceID <= request.AfterResourceID {
+			continue
+		}
 		if _, duplicate := seen[candidate.Resource.ResourceID]; duplicate {
 			continue
 		}
@@ -54,7 +61,11 @@ func (backend *traversalTestBackend) Discover(
 		resources = append(resources, candidate.Resource)
 	}
 	sort.Slice(resources, func(i, j int) bool { return resources[i].ResourceID < resources[j].ResourceID })
-	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: true}, nil
+	complete := len(resources) <= request.Limit
+	if len(resources) > request.Limit {
+		resources = resources[:request.Limit]
+	}
+	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: complete}, nil
 }
 
 func (backend *traversalTestBackend) Retrieve(
@@ -133,6 +144,61 @@ func (authorizer *traversalTestAuthorizer) BatchCheck(
 		return authorizer.decide(ctx, call, request)
 	}
 	return queryTestDecisions(request, func(authz.BatchCheckItem) bool { return true }), nil
+}
+
+func TestTraversalPaginatesDiscoveryBeyond100Entities(t *testing.T) {
+	const totalEntities = 150
+	support := traversalTestResource(0x9000, protocol.ResourceDocument, "parent")
+	candidates := make([]kag.CandidateHandle, totalEntities)
+	items := make(map[protocol.ResourceID]protocol.EvidenceItem, totalEntities)
+	for index := 0; index < totalEntities; index++ {
+		entity := traversalTestResource(index+1, protocol.ResourceEntity, "a")
+		candidates[index] = kag.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
+		items[entity.ResourceID] = traversalTestEvidence(entity, support)
+	}
+	backend := &traversalTestBackend{
+		retrieve: kag.RetrieveResult{Mode: "fake", Candidates: candidates[:2]},
+	}
+	// Provide all 150 entities across paginated discovery while retrieve returns top 2.
+	allEntities := make([]protocol.ResourceHandle, totalEntities)
+	for index, candidate := range candidates {
+		allEntities[index] = candidate.Resource
+	}
+	sort.Slice(allEntities, func(i, j int) bool { return allEntities[i].ResourceID < allEntities[j].ResourceID })
+	backend.discoverFunc = func(request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+		page := make([]protocol.ResourceHandle, 0, len(allEntities))
+		for _, resource := range allEntities {
+			if request.AfterResourceID != "" && resource.ResourceID <= request.AfterResourceID {
+				continue
+			}
+			page = append(page, resource)
+		}
+		complete := len(page) <= request.Limit
+		if len(page) > request.Limit {
+			page = page[:request.Limit]
+		}
+		return kag.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
+	}
+	config := traversalTestConfig(0)
+	config.Limits.MaxTotalResources = 200
+	config.Limits.MaxBatchChecks = 16
+	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{items: items}, config)
+
+	result, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question: "q", Authorization: queryTestAuthorization("alice", "request-traversal-150-entities"),
+	})
+	if err != nil {
+		t.Fatalf("traversal paginated discovery failed: %v", err)
+	}
+	if backend.discoverCalls != 2 {
+		t.Fatalf("discover calls = %d, want 2 pages for 150 entities", backend.discoverCalls)
+	}
+	if len(backend.lastRetrieve.AllowedResources) != totalEntities {
+		t.Fatalf("allowed entities = %d, want %d", len(backend.lastRetrieve.AllowedResources), totalEntities)
+	}
+	if len(result.Evidence.Items) != 2 {
+		t.Fatalf("evidence items = %d, want 2", len(result.Evidence.Items))
+	}
 }
 
 func TestTraversalZeroOneAndMultipleHops(t *testing.T) {

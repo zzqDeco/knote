@@ -604,6 +604,68 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(lines[-1]["code"], "invalid_request")
         self.assertIn("full discovery scan limit", lines[-1]["error"])
 
+    def test_discover_keyset_pagination_and_large_allowed_resources(self) -> None:
+        authorization = adapter.validate_authorization(real_graph_authorization())
+        total = 250
+        resources = {
+            f"kg_{index:032x}": graph_contract_resource(
+                "prj_" + "a" * 32, f"res_{index:032x}"
+            )
+            for index in range(total)
+        }
+        collected: list[dict[str, Any]] = []
+        cursor = ""
+        pages = 0
+        while True:
+            params: dict[str, Any] = {
+                "authorization": real_graph_authorization(),
+                "resource_types": ["document"],
+                "limit": adapter.MAX_PRIMITIVE_ITEMS,
+            }
+            if cursor:
+                params["after_resource_id"] = cursor
+            page = adapter.discover_resources(params, authorization, resources, "real")
+            pages += 1
+            collected.extend(page["resources"])
+            if page["complete"]:
+                break
+            cursor = page["resources"][-1]["resource_id"]
+        self.assertEqual(pages, 3)
+        self.assertEqual(
+            [item["resource_id"] for item in collected],
+            [f"res_{index:032x}" for index in range(total)],
+        )
+
+        # Invalid cursor fails closed
+        with self.assertRaises(adapter.AdapterRequestError):
+            adapter.discover_resources(
+                {
+                    "authorization": real_graph_authorization(),
+                    "resource_types": ["document"],
+                    "limit": adapter.MAX_PRIMITIVE_ITEMS,
+                    "after_resource_id": "invalid-cursor",
+                },
+                authorization,
+                resources,
+                "real",
+            )
+
+        # Retrieve accepts >100 allowed resources (up to MAX_RETRIEVE_ALLOWED_RESOURCES)
+        retrieve_params = {
+            "authorization": real_graph_authorization(),
+            "query": "large workspace query",
+            "limit": 10,
+            "allowed_resources": collected[:150],
+        }
+        query, limit, allowed = adapter.validate_retrieve_request(
+            retrieve_params,
+            authorization,
+            require_resource=lambda resource, _field: resource["resource_id"].replace("res_", "kg_", 1),
+        )
+        self.assertEqual(query, "large workspace query")
+        self.assertEqual(limit, 10)
+        self.assertEqual(len(allowed), 150)
+
     def test_fake_retrieve_contract_is_deterministic_and_body_free(self) -> None:
         request = {
             "id": "retrieve-1",

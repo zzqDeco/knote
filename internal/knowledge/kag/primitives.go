@@ -19,6 +19,7 @@ const (
 	ErrorCodePrimitiveUnavailable     = "primitive_unavailable"
 	ErrorCodeInvalidPrimitiveResponse = "invalid_primitive_response"
 	maxPrimitiveItems                 = 100
+	MaxRetrieveAllowedResources       = 10_000
 	maxPrimitiveTextBytes             = 1 << 20
 )
 
@@ -59,9 +60,10 @@ func (h CandidateHandle) Validate() error {
 // DiscoverRequest asks the trusted adapter for a complete, body-free catalog
 // of graph handles before any relevance provider is invoked.
 type DiscoverRequest struct {
-	Authorization protocol.AuthorizationContext `json:"authorization"`
-	ResourceTypes []protocol.ResourceType       `json:"resource_types"`
-	Limit         int                           `json:"limit"`
+	Authorization   protocol.AuthorizationContext `json:"authorization"`
+	ResourceTypes   []protocol.ResourceType       `json:"resource_types"`
+	Limit           int                           `json:"limit"`
+	AfterResourceID protocol.ResourceID           `json:"after_resource_id,omitempty"`
 }
 
 func (r DiscoverRequest) Validate() error {
@@ -70,6 +72,11 @@ func (r DiscoverRequest) Validate() error {
 	}
 	if r.Limit != maxPrimitiveItems {
 		return fmt.Errorf("limit must equal the full discovery scan limit of %d", maxPrimitiveItems)
+	}
+	if r.AfterResourceID != "" {
+		if err := r.AfterResourceID.Validate(); err != nil {
+			return fmt.Errorf("after_resource_id: %w", err)
+		}
 	}
 	if len(r.ResourceTypes) == 0 || len(r.ResourceTypes) > 5 {
 		return fmt.Errorf("resource_types must contain between 1 and 5 values")
@@ -120,6 +127,9 @@ func (r DiscoverResult) ValidateFor(req DiscoverRequest) error {
 		} else if resource.Versions.Projection != projection {
 			return fmt.Errorf("resource %d projection does not match the discovered resource set", index)
 		}
+		if index == 0 && req.AfterResourceID != "" && resource.ResourceID <= req.AfterResourceID {
+			return fmt.Errorf("discovered resources must strictly advance past after_resource_id")
+		}
 		if index > 0 && resource.ResourceID <= r.Resources[index-1].ResourceID {
 			return fmt.Errorf("discovered resources must be strictly sorted and unique")
 		}
@@ -147,8 +157,8 @@ func (r RetrieveRequest) Validate() error {
 	if err := validatePrimitiveLimit(r.Limit); err != nil {
 		return err
 	}
-	if len(r.AllowedResources) == 0 || len(r.AllowedResources) > maxPrimitiveItems {
-		return fmt.Errorf("allowed_resources must contain between 1 and %d handles", maxPrimitiveItems)
+	if len(r.AllowedResources) == 0 || len(r.AllowedResources) > MaxRetrieveAllowedResources {
+		return fmt.Errorf("allowed_resources must contain between 1 and %d handles", MaxRetrieveAllowedResources)
 	}
 	projection := ""
 	for index, resource := range r.AllowedResources {

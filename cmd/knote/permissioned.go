@@ -306,7 +306,7 @@ func productionTraversalConfig() authorized.TraversalConfig {
 		Direction: protocol.TraversalOutbound,
 		Limits: protocol.TraversalLimits{
 			MaxDepth: 3, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
-			MaxTotalResources: 128, MaxBatchChecks: 32, MaxWallClockMillis: 5_000,
+			MaxTotalResources: 1024, MaxBatchChecks: 128, MaxWallClockMillis: 5_000,
 		},
 	}
 }

@@ -21,9 +21,10 @@ var (
 )
 
 const (
-	defaultRetrieveLimit = 20
-	defaultEvidenceLimit = 8
-	maxPrimitiveLimit    = 100
+	defaultRetrieveLimit         = 20
+	defaultEvidenceLimit         = 8
+	maxPrimitiveLimit            = 100
+	defaultMaxDiscoveryResources = kag.MaxRetrieveAllowedResources
 )
 
 type EvidenceLoader interface {
@@ -38,26 +39,28 @@ type Options struct {
 	Traversal        TraversalConfig
 	RetrieverVersion string
 	PromptVersion    string
-	RetrieveLimit    int
-	EvidenceLimit    int
-	ExpandLimit      int
-	Now              func() time.Time
-	Telemetry        telemetry.Sink
+	RetrieveLimit         int
+	EvidenceLimit         int
+	ExpandLimit           int
+	MaxDiscoveryResources int
+	Now                   func() time.Time
+	Telemetry             telemetry.Sink
 }
 
 type Service struct {
-	kag              kag.PrimitiveBackend
-	authorizer       authz.BatchChecker
-	loader           EvidenceLoader
-	cache            *QueryCache
-	retrieverVersion string
-	promptVersion    string
-	retrieveLimit    int
-	evidenceLimit    int
-	traversal        traversalConfig
-	traversalDigest  traversalPlanDigest
-	now              func() time.Time
-	telemetry        telemetry.Sink
+	kag                   kag.PrimitiveBackend
+	authorizer            authz.BatchChecker
+	loader                EvidenceLoader
+	cache                 *QueryCache
+	retrieverVersion      string
+	promptVersion         string
+	retrieveLimit         int
+	evidenceLimit         int
+	maxDiscoveryResources int
+	traversal             traversalConfig
+	traversalDigest       traversalPlanDigest
+	now                   func() time.Time
+	telemetry             telemetry.Sink
 }
 
 type QueryResult struct {
@@ -102,6 +105,13 @@ func New(options Options) (*Service, error) {
 	if options.ExpandLimit != 0 {
 		return nil, fmt.Errorf("legacy untyped expand_limit is not supported; configure a typed traversal plan")
 	}
+	maxDiscovery := options.MaxDiscoveryResources
+	if maxDiscovery == 0 {
+		maxDiscovery = defaultMaxDiscoveryResources
+	}
+	if maxDiscovery < 1 || maxDiscovery > kag.MaxRetrieveAllowedResources {
+		return nil, fmt.Errorf("max_discovery_resources must be between 1 and %d", kag.MaxRetrieveAllowedResources)
+	}
 	traversal, traversalDigest, err := normalizeTraversalConfig(options.Traversal)
 	if err != nil {
 		return nil, err
@@ -116,7 +126,8 @@ func New(options Options) (*Service, error) {
 		kag: options.KAG, authorizer: options.Authorizer, loader: options.Loader, cache: options.Cache,
 		retrieverVersion: options.RetrieverVersion, promptVersion: options.PromptVersion,
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
-		traversal: traversal, traversalDigest: traversalDigest,
+		maxDiscoveryResources: maxDiscovery,
+		traversal:             traversal, traversalDigest: traversalDigest,
 		now: options.Now, telemetry: options.Telemetry,
 	}, nil
 }
@@ -340,57 +351,93 @@ func (s *Service) discoverAuthorizedResources(
 	if s.traversal.enabled {
 		resourceTypes = []protocol.ResourceType{protocol.ResourceEntity}
 	}
-	request := kag.DiscoverRequest{
-		Authorization: authorization,
-		ResourceTypes: resourceTypes,
-		Limit:         maxPrimitiveLimit,
+	maxDiscovery := s.maxDiscoveryResources
+	if maxDiscovery <= 0 {
+		maxDiscovery = defaultMaxDiscoveryResources
 	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return nil, err
+	if budget != nil && budget.limits.MaxTotalResources < maxDiscovery {
+		maxDiscovery = budget.limits.MaxTotalResources
+	}
+	var (
+		cursor             protocol.ResourceID
+		allDiscovered      []protocol.ResourceHandle
+		expectedProjection string
+	)
+	for {
+		request := kag.DiscoverRequest{
+			Authorization:   authorization,
+			ResourceTypes:   resourceTypes,
+			Limit:           maxPrimitiveLimit,
+			AfterResourceID: cursor,
 		}
-	}
-	discovered, err := s.kag.Discover(ctx, request)
-	if err != nil {
 		if budget != nil {
-			return nil, traversalExternalCallError(budget, err)
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
 		}
-		return nil, fmt.Errorf("authorized query discover: %w", err)
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return nil, err
+		discovered, err := s.kag.Discover(ctx, request)
+		if err != nil {
+			if budget != nil {
+				return nil, traversalExternalCallError(budget, err)
+			}
+			return nil, fmt.Errorf("authorized query discover: %w", err)
 		}
-	}
-	if err := discovered.ValidateFor(request); err != nil {
 		if budget != nil {
-			return nil, errInvalidTraversalResponse
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
 		}
-		return nil, fmt.Errorf("authorized query discover result: %w", err)
-	}
-	if !discovered.Complete {
-		if budget != nil {
-			return nil, errTraversalBudgetExceeded
+		if err := discovered.ValidateFor(request); err != nil {
+			if budget != nil {
+				return nil, errInvalidTraversalResponse
+			}
+			return nil, fmt.Errorf("authorized query discover result: %w", err)
 		}
-		return nil, errIncompleteCandidateDiscovery
+		for _, resource := range discovered.Resources {
+			if expectedProjection == "" {
+				expectedProjection = resource.Versions.Projection
+			} else if resource.Versions.Projection != expectedProjection {
+				if budget != nil {
+					return nil, errInvalidTraversalResponse
+				}
+				return nil, fmt.Errorf("authorized query discover projection drifted across pages")
+			}
+		}
+		allDiscovered = append(allDiscovered, discovered.Resources...)
+		if len(allDiscovered) > maxDiscovery {
+			if budget != nil {
+				return nil, errTraversalBudgetExceeded
+			}
+			return nil, errIncompleteCandidateDiscovery
+		}
+		if discovered.Complete {
+			break
+		}
+		if len(allDiscovered) >= maxDiscovery {
+			if budget != nil {
+				return nil, errTraversalBudgetExceeded
+			}
+			return nil, errIncompleteCandidateDiscovery
+		}
+		cursor = discovered.Resources[len(discovered.Resources)-1].ResourceID
 	}
-	if len(discovered.Resources) == 0 {
+	if len(allDiscovered) == 0 {
 		return nil, errNoEvidence
 	}
 
 	if budget != nil {
-		if err := budget.addResources(discovered.Resources); err != nil {
+		if err := budget.addResources(allDiscovered); err != nil {
 			return nil, err
 		}
 		checks, err := s.checkTraversalResources(
-			ctx, authorization, "tr-discover", discovered.Resources, budget,
+			ctx, authorization, "tr-discover", allDiscovered, budget,
 		)
 		if err != nil {
 			return nil, err
 		}
-		budget.recordHop(0, TraversalPhaseDiscovery, discovered.Resources, checks)
-		allowed := make([]protocol.ResourceHandle, 0, len(discovered.Resources))
-		for _, resource := range discovered.Resources {
+		budget.recordHop(0, TraversalPhaseDiscovery, allDiscovered, checks)
+		allowed := make([]protocol.ResourceHandle, 0, len(allDiscovered))
+		for _, resource := range allDiscovered {
 			if checks[resource.AuthorizationID].allowed {
 				allowed = append(allowed, resource)
 			}
@@ -401,8 +448,8 @@ func (s *Service) discoverAuthorizedResources(
 		return allowed, nil
 	}
 
-	candidates := make([]kag.CandidateHandle, len(discovered.Resources))
-	for index, resource := range discovered.Resources {
+	candidates := make([]kag.CandidateHandle, len(allDiscovered))
+	for index, resource := range allDiscovered {
 		candidates[index] = kag.CandidateHandle{Resource: resource}
 	}
 	allowed, err := s.filterAuthorizedCandidates(ctx, authorization, "pre-rank", candidates)

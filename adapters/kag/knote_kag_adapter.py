@@ -219,6 +219,7 @@ MAX_PRIMITIVE_TEXT_BYTES = 1 << 20
 MAX_PROVIDER_RESPONSE_BYTES = 2 << 20
 PROVIDER_RUNNER_TIMEOUT_SECONDS = 30
 MAX_PRIMITIVE_ITEMS = 100
+MAX_RETRIEVE_ALLOWED_RESOURCES = 10_000
 
 PRIMITIVE_TRANSPORT_FIELDS = frozenset(
     {
@@ -3243,11 +3244,11 @@ def call_permissioned_provider(
 
 def validate_discover_request(
     params: dict[str, Any], authorization: dict[str, Any]
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, str]:
     validate_allowed_fields(
         params,
         frozenset({"authorization", "resource_types", "limit"}),
-        PRIMITIVE_TRANSPORT_FIELDS,
+        PRIMITIVE_TRANSPORT_FIELDS | {"after_resource_id"},
         "discover params",
     )
     resource_types = validate_sorted_unique_strings(
@@ -3259,7 +3260,16 @@ def validate_discover_request(
     for index, resource_type in enumerate(resource_types):
         if resource_type not in RESOURCE_TYPES:
             raise AdapterRequestError(f"resource_types[{index}] is unsupported")
-    return resource_types, full_discovery_scan_limit(params)
+    after_resource_id = ""
+    if "after_resource_id" in params and params["after_resource_id"] is not None:
+        raw_after = params["after_resource_id"]
+        if type(raw_after) is not str:
+            raise AdapterRequestError("after_resource_id must be a string")
+        if raw_after != "":
+            if not RESOURCE_ID_RE.fullmatch(raw_after):
+                raise AdapterRequestError("after_resource_id must be a valid resource_id")
+            after_resource_id = raw_after
+    return resource_types, full_discovery_scan_limit(params), after_resource_id
 
 
 def discover_resources(
@@ -3268,12 +3278,15 @@ def discover_resources(
     resources: dict[str, dict[str, Any]],
     mode: str,
 ) -> dict[str, Any]:
-    resource_types, limit = validate_discover_request(params, authorization)
+    resource_types, limit, after_resource_id = validate_discover_request(
+        params, authorization
+    )
     selected = sorted(
         (
             deepcopy(resource)
             for resource in resources.values()
             if resource["type"] in resource_types
+            and (not after_resource_id or resource["resource_id"] > after_resource_id)
         ),
         key=lambda resource: resource["resource_id"],
     )
@@ -3304,9 +3317,9 @@ def validate_retrieve_request(
     if not query:
         raise AdapterRequestError("query must be a non-empty string")
     values = params.get("allowed_resources")
-    if not isinstance(values, list) or not 1 <= len(values) <= MAX_PRIMITIVE_ITEMS:
+    if not isinstance(values, list) or not 1 <= len(values) <= MAX_RETRIEVE_ALLOWED_RESOURCES:
         raise AdapterRequestError(
-            f"allowed_resources must contain between 1 and {MAX_PRIMITIVE_ITEMS} handles"
+            f"allowed_resources must contain between 1 and {MAX_RETRIEVE_ALLOWED_RESOURCES} handles"
         )
     allowed: list[tuple[dict[str, Any], Any]] = []
     projection = ""
