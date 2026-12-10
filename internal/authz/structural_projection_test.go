@@ -1,0 +1,275 @@
+package authz
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/zzqDeco/knote/internal/catalog"
+	"github.com/zzqDeco/knote/internal/protocol"
+)
+
+func TestProjectCatalogStructuralTuplesCoversAllHierarchyAndEvaluatesLocalReBAC(t *testing.T) {
+	projection := testStructuralProjectionWithDerivedAndChunkEntities(t, "projection-v2")
+
+	first, err := ProjectCatalogStructuralTuples(projection, "acme")
+	if err != nil {
+		t.Fatalf("ProjectCatalogStructuralTuples: %v", err)
+	}
+	second, err := ProjectCatalogStructuralTuples(projection, "acme")
+	if err != nil {
+		t.Fatalf("ProjectCatalogStructuralTuples second run: %v", err)
+	}
+	firstJSON, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstJSON, secondJSON) {
+		t.Fatalf("non-deterministic structural projection:\n%s\n%s", firstJSON, secondJSON)
+	}
+	if err := first.Validate(); err != nil {
+		t.Fatalf("Validate structural projection: %v", err)
+	}
+
+	wantPresent := map[Tuple]struct{}{
+		{User: "organization:acme", Relation: RelationOrganization, Object: "knowledge_base:kb-authz"}: {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "document:source"}:        {},
+		{User: "knowledge_base:kb-authz", Relation: RelationParent, Object: "document:source"}:         {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:alpha-subject"}:  {},
+		{User: "document:source", Relation: RelationSourceDocument, Object: "entity:alpha-subject"}:  {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:alpha-object"}:   {},
+		{User: "document:source", Relation: RelationSourceDocument, Object: "entity:alpha-object"}:   {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "claim:alpha"}:           {},
+		{User: "document:source", Relation: RelationSourceDocument, Object: "claim:alpha"}:           {},
+		{User: "entity:alpha-subject", Relation: RelationSubject, Object: "claim:alpha"}:             {},
+		{User: "entity:alpha-object", Relation: RelationObject, Object: "claim:alpha"}:               {},
+	}
+	for _, tuple := range first.Tuples {
+		if tuple.Relation == RelationViewer || tuple.Relation == RelationEditor || tuple.Relation == RelationRestricted || tuple.Relation == RelationMember {
+			t.Fatalf("structural projection emitted human/IdP ACL tuple: %+v", tuple)
+		}
+		delete(wantPresent, tuple)
+	}
+	if len(wantPresent) != 0 {
+		t.Fatalf("missing structural tuples: %#v", wantPresent)
+	}
+
+	// Combine projected structural tuples with separate human/IdP ACL grants and
+	// evaluate through LocalAuthorizer end-to-end.
+	allTuples := append([]Tuple{}, first.Tuples...)
+	allTuples = append(allTuples,
+		Tuple{User: "user:alice", Relation: RelationMember, Object: "organization:acme"},
+		Tuple{User: "user:alice", Relation: RelationViewer, Object: "knowledge_base:kb-authz"},
+	)
+	authorizer, err := NewLocalAuthorizer(openFGATestModelID, allTuples)
+	if err != nil {
+		t.Fatalf("NewLocalAuthorizer: %v", err)
+	}
+	ctx := context.Background()
+	for _, obj := range []string{"document:source", "entity:alpha-subject", "entity:alpha-object", "claim:alpha"} {
+		dec, err := authorizer.Check(ctx, CheckRequest{
+			User: "user:alice", Relation: RelationCanView, Object: obj,
+			AuthorizationModelID: openFGATestModelID, Consistency: ConsistencyHigherConsistency,
+		})
+		if err != nil || !dec.Allowed {
+			t.Fatalf("alice Check(%s) = allowed:%v err:%v, want allow", obj, dec.Allowed, err)
+		}
+	}
+
+	// Restricting document:source blocks inherited view across document, chunk-backed entity, and claim.
+	if err := authorizer.AddTuple(Tuple{User: "user:*", Relation: RelationRestricted, Object: "document:source"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []string{"document:source", "entity:alpha-subject", "claim:alpha"} {
+		dec, err := authorizer.Check(ctx, CheckRequest{
+			User: "user:alice", Relation: RelationCanView, Object: obj,
+			AuthorizationModelID: openFGATestModelID, Consistency: ConsistencyHigherConsistency,
+		})
+		if err != nil || dec.Allowed {
+			t.Fatalf("restricted Check(%s) = allowed:%v err:%v, want deny", obj, dec.Allowed, err)
+		}
+	}
+}
+
+func TestPlanStructuralTupleDeltaBootstrapDiffAndIdempotency(t *testing.T) {
+	v1 := testStructuralProjectionWithDerivedAndChunkEntities(t, "projection-v1")
+	p1, err := ProjectCatalogStructuralTuples(v1, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bootstrap from zero-value current.
+	bootstrapReq, err := PlanStructuralTupleDelta(openFGATestStoreID, openFGATestModelID, StructuralTupleProjection{}, p1)
+	if err != nil {
+		t.Fatalf("bootstrap delta: %v", err)
+	}
+	if len(bootstrapReq.Writes) != len(p1.Tuples) || len(bootstrapReq.Deletes) != 0 {
+		t.Fatalf("bootstrap writes=%d deletes=%d, want %d/0", len(bootstrapReq.Writes), len(bootstrapReq.Deletes), len(p1.Tuples))
+	}
+
+	// Idempotent no-op when unchanged.
+	noopReq, err := PlanStructuralTupleDelta(openFGATestStoreID, openFGATestModelID, p1, p1)
+	if err != nil {
+		t.Fatalf("noop delta: %v", err)
+	}
+	if len(noopReq.Writes) != 0 || len(noopReq.Deletes) != 0 {
+		t.Fatalf("expected noop delta, got %+v", noopReq)
+	}
+
+	// Org rename changes organization edges cleanly via Writes + Deletes.
+	p2, err := ProjectCatalogStructuralTuples(v1, "globex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffReq, err := PlanStructuralTupleDelta(openFGATestStoreID, openFGATestModelID, p1, p2)
+	if err != nil {
+		t.Fatalf("org change delta: %v", err)
+	}
+	if len(diffReq.Writes) == 0 || len(diffReq.Deletes) == 0 {
+		t.Fatalf("expected non-empty org change writes and deletes: %+v", diffReq)
+	}
+}
+
+func TestProjectCatalogStructuralTuplesFailClosed(t *testing.T) {
+	projection := testStructuralProjectionWithDerivedAndChunkEntities(t, "projection-v2")
+
+	// Reject invalid organization ID.
+	if _, err := ProjectCatalogStructuralTuples(projection, "bad org"); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("invalid org error = %v", err)
+	}
+
+	// Reject non-published projection.
+	stagedResources := make([]catalog.ResourceMetadata, len(projection.Resources))
+	for i, r := range projection.Resources {
+		r.ServingState = catalog.StateStaged
+		r.ProjectionStatus = catalog.PendingProjectionStatus()
+		stagedResources[i] = r
+	}
+	unpublished, err := catalog.NewProjection(projection.Scope, projection.Version, projection.SourceSnapshot, catalog.StateStaged, stagedResources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectCatalogStructuralTuples(unpublished, "acme"); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("unpublished projection error = %v", err)
+	}
+
+	// Reject unsupported entity dependency type (e.g. claim instead of document/chunk).
+	broken := testStructuralProjectionWithDerivedAndChunkEntities(t, "projection-v2")
+	var claimID protocol.ResourceID
+	for _, r := range broken.Resources {
+		if r.Type == protocol.ResourceClaim && r.IsServing() {
+			claimID = r.ResourceID
+			break
+		}
+	}
+	for i := range broken.Resources {
+		if broken.Resources[i].AuthorizationObject == "entity:alpha-subject" {
+			broken.Resources[i].Dependencies = []protocol.ResourceID{claimID}
+		}
+	}
+	if _, err := ProjectCatalogStructuralTuples(broken, "acme"); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("unsupported entity dependency error = %v", err)
+	}
+
+	// Reject human ACL relation tucked into StructuralTupleProjection.Validate().
+	tampered, err := ProjectCatalogStructuralTuples(projection, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered.Tuples = append(tampered.Tuples, Tuple{User: "user:alice", Relation: RelationViewer, Object: "document:source"})
+	if err := tampered.Validate(); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("non-structural relation validate error = %v", err)
+	}
+}
+
+func testStructuralProjectionWithDerivedAndChunkEntities(t *testing.T, projectionVersion string) catalog.Projection {
+	t.Helper()
+	base := testCatalogProjection(t, projectionVersion)
+
+	// Wire entity:alpha-subject to depend on the chunk rather than directly on the document
+	// to verify chunk -> AuthorizationResourceID resolution matches production build output.
+	var chunkID protocol.ResourceID
+	var docResource catalog.ResourceMetadata
+	for _, r := range base.Resources {
+		switch r.Type {
+		case protocol.ResourceChunk:
+			chunkID = r.ResourceID
+		case protocol.ResourceDocument:
+			docResource = r
+		}
+	}
+	resources := append([]catalog.ResourceMetadata(nil), base.Resources...)
+	for i := range resources {
+		if resources[i].AuthorizationObject == "entity:alpha-subject" {
+			resources[i].Dependencies = []protocol.ResourceID{chunkID}
+		}
+	}
+
+	// Add a published ResourceDerivedArtifact whose artifact: object is not an OpenFGA type;
+	// ProjectCatalogStructuralTuples must safely ignore it.
+	artifactID, err := protocol.NewStableResourceID(base.Scope.TenantID, base.Scope.KnowledgeBaseID, protocol.ResourceDerivedArtifact, "artifacts/bundle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := docResource.Versions
+	artifactDigest := protocol.NewContentDigest("bundle-summary")
+	artifactMeta, err := catalog.NewResourceMetadata(
+		base.Scope, protocol.ResourceDerivedArtifact, "artifacts/bundle",
+		"artifact:"+string(artifactID), artifactID, artifactDigest, versions,
+		catalog.SensitivityInternal, "security-authz",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifactMeta.Dependencies = []protocol.ResourceID{docResource.ResourceID}
+	secRec, err := protocol.NewDerivedArtifactSecurityRecord(
+		string(protocol.DerivedArtifactSummary),
+		"",
+		protocol.DerivedArtifactResourceIdentity{
+			ResourceID:              artifactMeta.ResourceID,
+			Type:                    artifactMeta.Type,
+			AuthorizationID:         artifactMeta.AuthorizationObject,
+			AuthorizationResourceID: artifactMeta.AuthorizationResourceID,
+			ContentDigest:           artifactMeta.ContentDigest,
+			Versions:                artifactMeta.Versions,
+		},
+		[]protocol.DerivedArtifactSupportGroup{{
+			SupportID: "support-all-documents",
+			Resources: []protocol.DerivedArtifactResourceIdentity{{
+				ResourceID:              docResource.ResourceID,
+				Type:                    docResource.Type,
+				AuthorizationID:         docResource.AuthorizationObject,
+				AuthorizationResourceID: docResource.AuthorizationResourceID,
+				ContentDigest:           docResource.ContentDigest,
+				Versions:                docResource.Versions,
+			}},
+			Complete: true,
+		}},
+		"security-authz",
+		protocol.AuthorizationContext{
+			Version: protocol.SecurityContractVersion, TenantID: base.Scope.TenantID, KnowledgeBaseID: base.Scope.KnowledgeBaseID,
+			PrincipalID: "local", SessionID: "materialize", RequestID: "req-1",
+			AuthorizationModelID: openFGATestModelID, IdentityWatermark: "id-v1", ACLWatermark: versions.ACL,
+			Consistency: protocol.ConsistencyHigherConsistency,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifactMeta.DerivedArtifactSecurity = &secRec
+	artifactMeta.ServingState = catalog.StatePublished
+	artifactMeta.ProjectionStatus = catalog.SucceededProjectionStatus()
+	resources = append(resources, artifactMeta)
+
+	p, err := catalog.NewProjection(base.Scope, projectionVersion, base.SourceSnapshot, catalog.StatePublished, resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}

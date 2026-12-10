@@ -43,14 +43,21 @@ func (a *OpenFGAAuthorizer) ApplyTupleChanges(ctx context.Context, request Tuple
 	if err != nil {
 		return err
 	}
-	callContext, cancel := context.WithTimeout(ctx, a.config.Timeout)
-	defer cancel()
 	for _, batch := range batches {
-		if err := a.applyOpenFGABatch(callContext, batch); err != nil {
+		if err := a.applyOpenFGABatchWithTimeout(ctx, batch); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (a *OpenFGAAuthorizer) applyOpenFGABatchWithTimeout(ctx context.Context, request TupleWriteRequest) error {
+	if err := ctx.Err(); err != nil {
+		return contextFailure(err)
+	}
+	callContext, cancel := context.WithTimeout(ctx, a.config.Timeout)
+	defer cancel()
+	return a.applyOpenFGABatch(callContext, request)
 }
 
 func (a *OpenFGAAuthorizer) applyOpenFGABatch(ctx context.Context, request TupleWriteRequest) error {
