@@ -370,6 +370,9 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	for _, item := range res.Evidence.Items {
 		fmt.Fprintf(stdout, "[%s] (%s) %s\n", item.Citation.Handle, item.Resource.ResourceID, item.Content)
 	}
+	for _, item := range res.Evidence.SupportingEvidence {
+		fmt.Fprintf(stdout, "supporting [%s] (%s) %s\n", item.Citation.Handle, item.Resource.ResourceID, item.Content)
+	}
 	return 0
 }
 

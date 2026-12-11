@@ -480,6 +480,7 @@ type EvidencePackage struct {
 	ProjectionVersion     string                  `json:"projection_version"`
 	VisibilityFingerprint VisibilityFingerprint   `json:"visibility_fingerprint"`
 	Items                 []EvidenceItem          `json:"items"`
+	SupportingEvidence    []EvidenceItem          `json:"supporting_evidence,omitempty"`
 	Decisions             []AuthorizationDecision `json:"decisions"`
 }
 
@@ -560,80 +561,118 @@ func (p EvidencePackage) ValidateFor(auth AuthorizationContext) error {
 		}
 		allowed[decision.Resource.ResourceID] = decision
 	}
-	resources := make(map[ResourceID]struct{}, len(p.Items))
-	citations := make(map[string]struct{}, len(p.Items))
+	resources := make(map[ResourceID]struct{}, len(p.Items)+len(p.SupportingEvidence))
+	citations := make(map[string]struct{}, len(p.Items)+len(p.SupportingEvidence))
+	referencedChunks := make(map[ResourceID]ResourceHandle)
 	for _, item := range p.Items {
-		if err := item.Resource.ValidateFor(auth); err != nil {
-			return err
-		}
-		if _, duplicate := resources[item.Resource.ResourceID]; duplicate {
-			return fmt.Errorf("duplicate evidence resource %s", item.Resource.ResourceID)
-		}
-		resources[item.Resource.ResourceID] = struct{}{}
-		if item.Resource.TenantID != p.TenantID || item.Resource.KnowledgeBaseID != p.KnowledgeBaseID {
-			return fmt.Errorf("evidence resource crosses the authorization scope")
-		}
-		if item.Resource.Versions.Projection != p.ProjectionVersion {
-			return fmt.Errorf("evidence resource projection does not match package")
-		}
-		decision, ok := allowed[item.Resource.ResourceID]
-		if !ok {
-			return fmt.Errorf("evidence resource %s has no allow decision", item.Resource.ResourceID)
-		}
-		if decision.Resource != item.Resource {
-			return fmt.Errorf("evidence resource %s does not match the authorized resource handle", item.Resource.ResourceID)
-		}
-		if strings.TrimSpace(item.Content) == "" {
-			return fmt.Errorf("evidence resource %s has empty content", item.Resource.ResourceID)
-		}
-		if NewContentDigest(item.Content) != item.Resource.ContentDigest {
-			return fmt.Errorf("evidence resource %s content does not match the authorized resource handle", item.Resource.ResourceID)
-		}
-		derivation := item.Derivation
-		if item.Resource.Type == ResourceDerivedArtifact && derivation == "" {
-			derivation = DerivationAllRequired
-		}
-		if err := ValidateProvenance(derivation, item.Supports); err != nil {
+		if err := validateEvidenceItemForPackage(p, auth, item, allowed, resources, citations); err != nil {
 			return err
 		}
 		for _, support := range item.Supports {
-			if err := validateAuthorizedHandle(allowed, support.Resource, "provenance support"); err != nil {
+			for _, evidence := range support.Evidence {
+				if evidence.Type != ResourceChunk {
+					continue
+				}
+				if existing, ok := referencedChunks[evidence.ResourceID]; ok && existing != evidence {
+					return fmt.Errorf("conflicting referenced supporting chunk handle %s", evidence.ResourceID)
+				}
+				referencedChunks[evidence.ResourceID] = evidence
+			}
+		}
+	}
+	for _, supportItem := range p.SupportingEvidence {
+		if supportItem.Resource.Type != ResourceChunk {
+			return fmt.Errorf("supporting evidence resource %s must have type %q", supportItem.Resource.ResourceID, ResourceChunk)
+		}
+		expectedRef, ok := referencedChunks[supportItem.Resource.ResourceID]
+		if !ok || expectedRef != supportItem.Resource {
+			return fmt.Errorf("supporting evidence resource %s is not referenced by an item support", supportItem.Resource.ResourceID)
+		}
+		if err := validateEvidenceItemForPackage(p, auth, supportItem, allowed, resources, citations); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateEvidenceItemForPackage(
+	p EvidencePackage,
+	auth AuthorizationContext,
+	item EvidenceItem,
+	allowed map[ResourceID]AuthorizationDecision,
+	resources map[ResourceID]struct{},
+	citations map[string]struct{},
+) error {
+	if err := item.Resource.ValidateFor(auth); err != nil {
+		return err
+	}
+	if _, duplicate := resources[item.Resource.ResourceID]; duplicate {
+		return fmt.Errorf("duplicate evidence resource %s", item.Resource.ResourceID)
+	}
+	resources[item.Resource.ResourceID] = struct{}{}
+	if item.Resource.TenantID != p.TenantID || item.Resource.KnowledgeBaseID != p.KnowledgeBaseID {
+		return fmt.Errorf("evidence resource crosses the authorization scope")
+	}
+	if item.Resource.Versions.Projection != p.ProjectionVersion {
+		return fmt.Errorf("evidence resource projection does not match package")
+	}
+	decision, ok := allowed[item.Resource.ResourceID]
+	if !ok {
+		return fmt.Errorf("evidence resource %s has no allow decision", item.Resource.ResourceID)
+	}
+	if decision.Resource != item.Resource {
+		return fmt.Errorf("evidence resource %s does not match the authorized resource handle", item.Resource.ResourceID)
+	}
+	if strings.TrimSpace(item.Content) == "" {
+		return fmt.Errorf("evidence resource %s has empty content", item.Resource.ResourceID)
+	}
+	if NewContentDigest(item.Content) != item.Resource.ContentDigest {
+		return fmt.Errorf("evidence resource %s content does not match the authorized resource handle", item.Resource.ResourceID)
+	}
+	derivation := item.Derivation
+	if item.Resource.Type == ResourceDerivedArtifact && derivation == "" {
+		derivation = DerivationAllRequired
+	}
+	if err := ValidateProvenance(derivation, item.Supports); err != nil {
+		return err
+	}
+	for _, support := range item.Supports {
+		if err := validateAuthorizedHandle(allowed, support.Resource, "provenance support"); err != nil {
+			return err
+		}
+		hasSource := isSourceSupport(support.Resource)
+		entityID := ResourceID("")
+		if item.Resource.Type == ResourceEntity {
+			entityID = item.Resource.ResourceID
+		}
+		if support.Resource.Type == ResourceEntity {
+			entityID = support.Resource.ResourceID
+		}
+		for _, evidence := range support.Evidence {
+			if err := validateAuthorizedHandle(allowed, evidence, "provenance evidence"); err != nil {
 				return err
 			}
-			hasSource := isSourceSupport(support.Resource)
-			entityID := ResourceID("")
-			if item.Resource.Type == ResourceEntity {
-				entityID = item.Resource.ResourceID
-			}
-			if support.Resource.Type == ResourceEntity {
-				entityID = support.Resource.ResourceID
-			}
-			for _, evidence := range support.Evidence {
-				if err := validateAuthorizedHandle(allowed, evidence, "provenance evidence"); err != nil {
-					return err
-				}
-				hasSource = hasSource || isSourceSupport(evidence)
-				if evidence.Type == ResourceEntity {
-					entityID = evidence.ResourceID
-				}
-			}
-			if entityID != "" && !hasSource {
-				return fmt.Errorf("entity evidence %s requires an authorized document or chunk support", entityID)
+			hasSource = hasSource || isSourceSupport(evidence)
+			if evidence.Type == ResourceEntity {
+				entityID = evidence.ResourceID
 			}
 		}
-		if err := validateToken("citation_handle", item.Citation.Handle); err != nil {
-			return err
+		if entityID != "" && !hasSource {
+			return fmt.Errorf("entity evidence %s requires an authorized document or chunk support", entityID)
 		}
-		if _, duplicate := citations[item.Citation.Handle]; duplicate {
-			return fmt.Errorf("duplicate citation handle %q", item.Citation.Handle)
-		}
-		citations[item.Citation.Handle] = struct{}{}
-		if err := item.Citation.Resource.Validate(); err != nil {
-			return err
-		}
-		if item.Citation.Resource != item.Resource {
-			return fmt.Errorf("citation resource does not match evidence item")
-		}
+	}
+	if err := validateToken("citation_handle", item.Citation.Handle); err != nil {
+		return err
+	}
+	if _, duplicate := citations[item.Citation.Handle]; duplicate {
+		return fmt.Errorf("duplicate citation handle %q", item.Citation.Handle)
+	}
+	citations[item.Citation.Handle] = struct{}{}
+	if err := item.Citation.Resource.Validate(); err != nil {
+		return err
+	}
+	if item.Citation.Resource != item.Resource {
+		return fmt.Errorf("citation resource does not match evidence item")
 	}
 	return nil
 }

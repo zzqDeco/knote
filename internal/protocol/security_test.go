@@ -747,3 +747,178 @@ func testDecision(t *testing.T, id ResourceID) AuthorizationDecision {
 	}
 	return decision
 }
+
+func TestEvidencePackageSupportingEvidenceValidation(t *testing.T) {
+	auth := testAuthorizationContext()
+	docID, err := NewStableResourceID("local", "default", ResourceDocument, "sources/doc.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entityID, err := NewStableResourceID("local", "default", ResourceEntity, "sources/doc.md#entity:document")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkID, err := NewStableResourceID("local", "default", ResourceChunk, "sources/doc.md#chunk:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraChunkID, err := NewStableResourceID("local", "default", ResourceChunk, "sources/doc.md#chunk:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doc := testResourceHandle(t, docID)
+	entity := ResourceHandle{
+		ResourceID: entityID, Type: ResourceEntity, TenantID: "local", KnowledgeBaseID: "default",
+		AuthorizationID: "entity:" + string(entityID), AuthorizationResourceID: entityID, ServingState: ServingActive,
+		ContentDigest: NewContentDigest("Document Title"),
+		Versions:      doc.Versions,
+	}
+	chunk := ResourceHandle{
+		ResourceID: chunkID, Type: ResourceChunk, TenantID: "local", KnowledgeBaseID: "default",
+		AuthorizationID: doc.AuthorizationID, AuthorizationResourceID: doc.ResourceID, ServingState: ServingActive,
+		ContentDigest: NewContentDigest("chunk body text"),
+		Versions:      doc.Versions,
+	}
+	extraChunk := ResourceHandle{
+		ResourceID: extraChunkID, Type: ResourceChunk, TenantID: "local", KnowledgeBaseID: "default",
+		AuthorizationID: doc.AuthorizationID, AuthorizationResourceID: doc.ResourceID, ServingState: ServingActive,
+		ContentDigest: NewContentDigest("extra chunk body"),
+		Versions:      doc.Versions,
+	}
+
+	makeDecision := func(idx string, resource, boundary ResourceHandle) AuthorizationDecision {
+		d := AuthorizationDecision{
+			CorrelationID: "dec-" + idx, RequestID: auth.RequestID, SessionID: auth.SessionID, PrincipalID: auth.PrincipalID,
+			AgentID: auth.AgentID, TaskID: auth.TaskID,
+			Relation: EvidenceReadRelation, Resource: resource, AuthorizationResource: boundary,
+			Outcome: DecisionAllow, AuthorizationModelID: auth.AuthorizationModelID, IdentityWatermark: auth.IdentityWatermark,
+			ACLWatermark: auth.ACLWatermark, Consistency: auth.Consistency, CheckedAt: time.Unix(1, 0).UTC(),
+		}
+		if err := d.Validate(); err != nil {
+			t.Fatalf("decision %s: %v", idx, err)
+		}
+		return d
+	}
+
+	fingerprint, err := NewVisibilityFingerprint(auth, doc.Versions.Projection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validSupportChunk := EvidenceItem{
+		Resource:   chunk,
+		Content:    "chunk body text",
+		Derivation: DerivationAnySupport,
+		Supports: []ProvenanceSupport{{
+			SupportID: "chunk-" + string(docID), Resource: doc, Evidence: []ResourceHandle{doc}, Complete: true,
+		}},
+		Citation: Citation{Handle: "artifact-" + string(chunkID), Resource: chunk},
+	}
+
+	basePkg := func() EvidencePackage {
+		return EvidencePackage{
+			Version:               SecurityContractVersion,
+			TenantID:              auth.TenantID,
+			KnowledgeBaseID:       auth.KnowledgeBaseID,
+			PrincipalID:           auth.PrincipalID,
+			SessionID:             auth.SessionID,
+			RequestID:             auth.RequestID,
+			AgentID:               auth.AgentID,
+			TaskID:                auth.TaskID,
+			AuthorizationModelID:  auth.AuthorizationModelID,
+			IdentityWatermark:     auth.IdentityWatermark,
+			ACLWatermark:          auth.ACLWatermark,
+			Consistency:           auth.Consistency,
+			ProjectionVersion:     doc.Versions.Projection,
+			VisibilityFingerprint: fingerprint,
+			Items: []EvidenceItem{{
+				Resource:   entity,
+				Content:    "Document Title",
+				Derivation: DerivationAnySupport,
+				Supports: []ProvenanceSupport{{
+					SupportID: "entity-" + string(chunkID), Resource: doc, Evidence: []ResourceHandle{chunk}, Complete: true,
+				}},
+				Citation: Citation{Handle: "artifact-" + string(entityID), Resource: entity},
+			}},
+			SupportingEvidence: []EvidenceItem{validSupportChunk},
+			Decisions: []AuthorizationDecision{
+				makeDecision("entity", entity, entity),
+				makeDecision("doc", doc, doc),
+				makeDecision("chunk", chunk, doc),
+			},
+		}
+	}
+
+	pkg := basePkg()
+	if err := pkg.ValidateFor(auth); err != nil {
+		t.Fatalf("valid supporting evidence package: %v", err)
+	}
+	binding, err := NewProtectedContentBinding(auth, pkg)
+	if err != nil {
+		t.Fatalf("protected content binding with supporting chunk: %v", err)
+	}
+	if len(binding.EvidenceRoots) != 2 {
+		t.Fatalf("expected 2 evidence roots (item + supporting chunk), got %d", len(binding.EvidenceRoots))
+	}
+
+	t.Run("rejects unreferenced chunk", func(t *testing.T) {
+		p := basePkg()
+		unreferenced := validSupportChunk
+		unreferenced.Resource = extraChunk
+		unreferenced.Content = "extra chunk body"
+		unreferenced.Citation = Citation{Handle: "artifact-" + string(extraChunkID), Resource: extraChunk}
+		p.SupportingEvidence = []EvidenceItem{unreferenced}
+		p.Decisions = append(p.Decisions, makeDecision("extra", extraChunk, doc))
+		if err := p.ValidateFor(auth); err == nil {
+			t.Fatal("unreferenced supporting chunk should fail")
+		}
+	})
+
+	t.Run("rejects non-chunk type", func(t *testing.T) {
+		p := basePkg()
+		nonChunk := validSupportChunk
+		nonChunk.Resource = doc
+		nonChunk.Content = "authorized content"
+		nonChunk.Citation = Citation{Handle: "artifact-" + string(docID), Resource: doc}
+		p.SupportingEvidence = []EvidenceItem{nonChunk}
+		if err := p.ValidateFor(auth); err == nil {
+			t.Fatal("non-chunk supporting evidence should fail")
+		}
+	})
+
+	t.Run("rejects duplicate resource ID across items and supporting evidence", func(t *testing.T) {
+		p := basePkg()
+		p.SupportingEvidence = append(p.SupportingEvidence, validSupportChunk)
+		if err := p.ValidateFor(auth); err == nil {
+			t.Fatal("duplicate supporting chunk resource ID should fail")
+		}
+	})
+
+	t.Run("rejects duplicate citation handle", func(t *testing.T) {
+		p := basePkg()
+		dup := validSupportChunk
+		dup.Citation.Handle = p.Items[0].Citation.Handle
+		p.SupportingEvidence = []EvidenceItem{dup}
+		if err := p.ValidateFor(auth); err == nil {
+			t.Fatal("duplicate supporting citation handle should fail")
+		}
+	})
+
+	t.Run("rejects missing allow decision", func(t *testing.T) {
+		p := basePkg()
+		p.Decisions = p.Decisions[:2] // drop chunk allow decision
+		if err := p.ValidateFor(auth); err == nil {
+			t.Fatal("supporting chunk without allow decision should fail")
+		}
+	})
+
+	t.Run("rejects mismatched content digest", func(t *testing.T) {
+		p := basePkg()
+		tampered := validSupportChunk
+		tampered.Content = "tampered chunk text"
+		p.SupportingEvidence = []EvidenceItem{tampered}
+		if err := p.ValidateFor(auth); err == nil {
+			t.Fatal("supporting chunk with mismatched content digest should fail")
+		}
+	})
+}

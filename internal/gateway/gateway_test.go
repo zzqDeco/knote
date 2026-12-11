@@ -742,3 +742,56 @@ func mustWriteFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestGatewayBodyOnlyQueryDeliversSupportingEvidenceAndProtectsChunkCitation(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	aliceToken := h.signToken("alice", "wm_alice")
+	bobToken := h.signToken("bob", "wm_bob")
+
+	res, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{
+		"query":         "OpenFGA strict enforcement",
+		"include_paths": true,
+	})
+	if rpcErr != nil || res["isError"] == true {
+		t.Fatalf("alice retrieve failed: res=%+v err=%+v", res, rpcErr)
+	}
+	sc := res["structuredContent"].(map[string]any)
+	pkg := sc["evidence_package"].(map[string]any)
+	items := pkg["items"].([]any)
+	if len(items) == 0 || items[0].(map[string]any)["content"] != "Alice Secret Plan" {
+		t.Fatalf("unexpected primary items: %+v", items)
+	}
+	supportingRaw, ok := pkg["supporting_evidence"].([]any)
+	if !ok || len(supportingRaw) != 1 {
+		t.Fatalf("expected 1 supporting chunk in supporting_evidence, got %+v", pkg["supporting_evidence"])
+	}
+	supportItem := supportingRaw[0].(map[string]any)
+	if !strings.Contains(supportItem["content"].(string), "OpenFGA strict enforcement") {
+		t.Fatalf("supporting_evidence item omitted body text: %+v", supportItem)
+	}
+	citHandle := supportItem["citation"].(map[string]any)["handle"].(string)
+
+	aliceOpenRes, rpcErr := h.callTool(aliceToken, "knote_open_citation", map[string]any{
+		"evidence_package": pkg,
+		"citation_handle":  citHandle,
+	})
+	if rpcErr != nil || aliceOpenRes["isError"] == true {
+		t.Fatalf("alice open supporting citation failed: res=%+v err=%+v", aliceOpenRes, rpcErr)
+	}
+	citSC := aliceOpenRes["structuredContent"].(map[string]any)
+	if !strings.Contains(citSC["content"].(string), "OpenFGA strict enforcement") {
+		t.Fatalf("alice supporting citation content = %v", citSC["content"])
+	}
+
+	bobOpenRes, rpcErr := h.callTool(bobToken, "knote_open_citation", map[string]any{
+		"evidence_package": pkg,
+		"citation_handle":  citHandle,
+	})
+	if rpcErr != nil || bobOpenRes["isError"] != true {
+		t.Fatalf("bob opening alice supporting citation should fail closed: res=%+v err=%+v", bobOpenRes, rpcErr)
+	}
+	bobErrText := bobOpenRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if bobErrText != authorized.ErrCitationUnavailable.Error() {
+		t.Fatalf("bob supporting citation error = %q, want %q", bobErrText, authorized.ErrCitationUnavailable.Error())
+	}
+}

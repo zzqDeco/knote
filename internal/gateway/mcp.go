@@ -388,7 +388,7 @@ func mcpToolDefinitions() []mcpToolDefinition {
 	return []mcpToolDefinition{
 		{
 			Name:        "knote_retrieve_evidence",
-			Description: "Retrieve pre-authorized, digest-verified Knowledge Evidence without inner LLM synthesis.",
+			Description: "Retrieve pre-authorized, digest-verified Knowledge Evidence without inner LLM synthesis; authorized backing chunk excerpts are included in evidence_package.supporting_evidence.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -406,7 +406,7 @@ func mcpToolDefinitions() []mcpToolDefinition {
 		},
 		{
 			Name:        "knote_open_citation",
-			Description: "Open and verify a cited evidence item from an authorized EvidencePackage under live permissions.",
+			Description: "Open and verify a cited evidence item from evidence_package.items or evidence_package.supporting_evidence under live permissions.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -500,8 +500,11 @@ func decodeStrictJSON(raw json.RawMessage, dst any) error {
 }
 
 func evidencePackageResourceIDs(pkg protocol.EvidencePackage, paths []kag.GeneratePath) []protocol.ResourceID {
-	ids := make([]protocol.ResourceID, 0, len(pkg.Items)+len(pkg.Decisions)*2)
+	ids := make([]protocol.ResourceID, 0, len(pkg.Items)+len(pkg.SupportingEvidence)+len(pkg.Decisions)*2)
 	for _, item := range pkg.Items {
+		ids = append(ids, evidenceItemResourceIDs(item)...)
+	}
+	for _, item := range pkg.SupportingEvidence {
 		ids = append(ids, evidenceItemResourceIDs(item)...)
 	}
 	for _, decision := range pkg.Decisions {

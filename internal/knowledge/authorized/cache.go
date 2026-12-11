@@ -355,6 +355,7 @@ func cloneQueryResult(source QueryResult) QueryResult {
 	clone.Traversal = nil
 	clone.Generation = cloneGeneration(source.Generation)
 	clone.Evidence.Items = cloneEvidenceItems(source.Evidence.Items)
+	clone.Evidence.SupportingEvidence = cloneEvidenceItems(source.Evidence.SupportingEvidence)
 	if source.Evidence.Decisions != nil {
 		clone.Evidence.Decisions = append([]protocol.AuthorizationDecision(nil), source.Evidence.Decisions...)
 	}
@@ -405,16 +406,20 @@ func queryResultResourceIDs(result QueryResult) map[protocol.ResourceID]struct{}
 			resourceIDs[resourceID] = struct{}{}
 		}
 	}
-	for _, item := range result.Evidence.Items {
-		add(item.Resource.ResourceID)
-		add(item.Citation.Resource.ResourceID)
-		for _, support := range item.Supports {
-			add(support.Resource.ResourceID)
-			for _, evidence := range support.Evidence {
-				add(evidence.ResourceID)
+	addEvidenceItems := func(items []protocol.EvidenceItem) {
+		for _, item := range items {
+			add(item.Resource.ResourceID)
+			add(item.Citation.Resource.ResourceID)
+			for _, support := range item.Supports {
+				add(support.Resource.ResourceID)
+				for _, evidence := range support.Evidence {
+					add(evidence.ResourceID)
+				}
 			}
 		}
 	}
+	addEvidenceItems(result.Evidence.Items)
+	addEvidenceItems(result.Evidence.SupportingEvidence)
 	for _, decision := range result.Evidence.Decisions {
 		add(decision.Resource.ResourceID)
 		add(decision.AuthorizationResource.ResourceID)

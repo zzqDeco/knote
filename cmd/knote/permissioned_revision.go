@@ -193,16 +193,20 @@ func (s *permissionedRevisionState) finish(
 }
 
 func permissionedEvidenceResourceIDs(evidence protocol.EvidencePackage) []protocol.ResourceID {
-	resourceIDs := make([]protocol.ResourceID, 0, len(evidence.Items)+len(evidence.Decisions)*2)
-	for _, item := range evidence.Items {
-		resourceIDs = append(resourceIDs, item.Resource.ResourceID)
-		for _, support := range item.Supports {
-			resourceIDs = append(resourceIDs, support.Resource.ResourceID)
-			for _, resource := range support.Evidence {
-				resourceIDs = append(resourceIDs, resource.ResourceID)
+	resourceIDs := make([]protocol.ResourceID, 0, len(evidence.Items)+len(evidence.SupportingEvidence)+len(evidence.Decisions)*2)
+	appendItems := func(items []protocol.EvidenceItem) {
+		for _, item := range items {
+			resourceIDs = append(resourceIDs, item.Resource.ResourceID)
+			for _, support := range item.Supports {
+				resourceIDs = append(resourceIDs, support.Resource.ResourceID)
+				for _, resource := range support.Evidence {
+					resourceIDs = append(resourceIDs, resource.ResourceID)
+				}
 			}
 		}
 	}
+	appendItems(evidence.Items)
+	appendItems(evidence.SupportingEvidence)
 	for _, decision := range evidence.Decisions {
 		resourceIDs = append(resourceIDs, decision.Resource.ResourceID, decision.AuthorizationResource.ResourceID)
 	}

@@ -594,3 +594,194 @@ func (b noopBuildBackend) QueryInNamespace(ctx context.Context, _ string, query 
 func (b noopBuildBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
 	return b.Explain(ctx, query)
 }
+
+func setupHybridAuthorizedTestService(
+	t *testing.T,
+	files map[string]string,
+	docAccess map[string]bool,
+	withCache bool,
+) (*authorized.Service, *authz.LocalAuthorizer, protocol.AuthorizationContext, protocol.ArtifactManifest, *int) {
+	t.Helper()
+	ctx := context.Background()
+	workspace := t.TempDir()
+	for name, content := range files {
+		mustWriteSource(t, workspace, name, content)
+	}
+	store := local.New(workspace)
+	versionedSvc := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+	})
+	buildRes, err := versionedSvc.Build(ctx)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	scope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorizer, authModelID := newLocalAuthorizerFromBuild(t, ctx, store, docAccess)
+	loader, err := authorized.NewBundleEvidenceLoader(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cache *authorized.QueryCache
+	if withCache {
+		cache, err = authorized.NewQueryCache(8)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	synthCalls := 0
+	engine, err := hybrid.New(hybrid.Options{
+		Reader: store,
+		Synthesizer: func(_ context.Context, req kag.GenerateRequest) (string, error) {
+			synthCalls++
+			return "synthesized: " + req.Evidence[0].Content, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := authorized.New(authorized.Options{
+		KAG:              engine,
+		Authorizer:       authorizer,
+		Loader:           loader,
+		Cache:            cache,
+		RetrieverVersion: "hybrid-v1",
+		PromptVersion:    "prompt-v1",
+		RetrieveLimit:    20,
+		EvidenceLimit:    8,
+		Traversal: authorized.TraversalConfig{
+			Enabled:          true,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicatePartOf},
+			ResourceKinds:    []protocol.GraphResourceKind{protocol.GraphResourceClaim, protocol.GraphResourceEntity},
+			Direction:        protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 3, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
+				MaxTotalResources: 256, MaxBatchChecks: 50, MaxWallClockMillis: 5_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := protocol.AuthorizationContext{
+		Version:              protocol.SecurityContractVersion,
+		TenantID:             scope.TenantID,
+		KnowledgeBaseID:      scope.KnowledgeBaseID,
+		PrincipalID:          "alice",
+		SessionID:            "sess_hybrid_supporting",
+		RequestID:            "req_hybrid_supporting_1",
+		AuthorizationModelID: authModelID,
+		IdentityWatermark:    "id_v1",
+		ACLWatermark:         buildRes.BundleManifest.AuthorizationVersion,
+		Consistency:          protocol.ConsistencyHigherConsistency,
+	}
+	return svc, authorizer, auth, buildRes.Manifest, &synthCalls
+}
+
+func TestHybridBodyOnlyQueryReturnsSupportingChunkAndCitationReauthorization(t *testing.T) {
+	svc, authorizer, auth, _, synthCalls := setupHybridAuthorizedTestService(
+		t,
+		map[string]string{
+			"doc-077.md": "# Knowledge Document 077\n\nSCALE_NEEDLE_TARGET_9421 defines zero-Python Evidence-First enforcement.\n",
+		},
+		map[string]bool{"sources/doc-077.md": true},
+		true,
+	)
+	ctx := context.Background()
+
+	evRes, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      "SCALE_NEEDLE_TARGET_9421",
+		Authorization: auth,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence failed: %v", err)
+	}
+	if len(evRes.Evidence.Items) != 1 || evRes.Evidence.Items[0].Content != "Knowledge Document 077" {
+		t.Fatalf("unexpected primary items: %+v", evRes.Evidence.Items)
+	}
+	if len(evRes.Paths) != len(evRes.Evidence.Items) {
+		t.Fatalf("paths=%d items=%d, want equal length", len(evRes.Paths), len(evRes.Evidence.Items))
+	}
+	if len(evRes.Evidence.SupportingEvidence) != 1 {
+		t.Fatalf("supporting_evidence len=%d, want 1", len(evRes.Evidence.SupportingEvidence))
+	}
+	chunkItem := evRes.Evidence.SupportingEvidence[0]
+	if !strings.Contains(chunkItem.Content, "SCALE_NEEDLE_TARGET_9421") {
+		t.Fatalf("supporting chunk omitted needle content: %+v", chunkItem)
+	}
+
+	opened, err := svc.OpenCitation(ctx, auth, evRes.Evidence, chunkItem.Citation.Handle)
+	if err != nil {
+		t.Fatalf("OpenCitation on supporting chunk failed: %v", err)
+	}
+	if !strings.Contains(opened.Content, "SCALE_NEEDLE_TARGET_9421") {
+		t.Fatalf("opened supporting citation content = %q", opened.Content)
+	}
+
+	auth.RequestID = "req_hybrid_supporting_query_1"
+	q1, err := svc.Query(ctx, protocol.QueryRequest{Question: "SCALE_NEEDLE_TARGET_9421", Authorization: auth})
+	if err != nil {
+		t.Fatalf("cold Query failed: %v", err)
+	}
+	auth.RequestID = "req_hybrid_supporting_query_2"
+	q2, err := svc.Query(ctx, protocol.QueryRequest{Question: "SCALE_NEEDLE_TARGET_9421", Authorization: auth})
+	if err != nil {
+		t.Fatalf("warm cached Query failed: %v", err)
+	}
+	if *synthCalls != 1 || len(q1.Evidence.SupportingEvidence) != 1 || len(q2.Evidence.SupportingEvidence) != 1 {
+		t.Fatalf("unexpected query cache supporting state: synth=%d q1=%d q2=%d",
+			*synthCalls, len(q1.Evidence.SupportingEvidence), len(q2.Evidence.SupportingEvidence))
+	}
+	if !strings.Contains(q2.Evidence.SupportingEvidence[0].Content, "SCALE_NEEDLE_TARGET_9421") {
+		t.Fatalf("cached Query lost supporting chunk text: %+v", q2.Evidence.SupportingEvidence[0])
+	}
+
+	docObj := evRes.Evidence.Items[0].Supports[0].Resource.AuthorizationID
+	if err := authorizer.RemoveTuple(authz.Tuple{
+		User: "user:alice", Relation: "viewer", Object: docObj,
+	}); err != nil {
+		t.Fatalf("RemoveTuple: %v", err)
+	}
+	if _, err := svc.OpenCitation(ctx, auth, evRes.Evidence, chunkItem.Citation.Handle); !errors.Is(err, authorized.ErrCitationUnavailable) {
+		t.Fatalf("expected ErrCitationUnavailable after doc revocation, got %v", err)
+	}
+}
+
+func TestHybridMultiChunkDocumentNarrowsSupportingChunkToMatchedSeed(t *testing.T) {
+	multiChunkDoc := "# System Operations Manual\n\n" +
+		"CHUNK_ONE_MARKER_1111 " + strings.Repeat("alpha baseline segment zero ", 38) + "\n" +
+		"CHUNK_TWO_MARKER_2222 " + strings.Repeat("bravo baseline segment one ", 38) + "\n" +
+		"NEEDLE_CHUNK_THREE_8821 tail operational procedure.\n"
+	svc, _, auth, manifest, _ := setupHybridAuthorizedTestService(
+		t,
+		map[string]string{"manual.md": multiChunkDoc},
+		map[string]bool{"sources/manual.md": true},
+		false,
+	)
+	if manifest.ChunkCount < 3 {
+		t.Fatalf("ChunkCount=%d, want >= 3", manifest.ChunkCount)
+	}
+
+	evRes, err := svc.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question:      "NEEDLE_CHUNK_THREE_8821",
+		Authorization: auth,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence failed: %v", err)
+	}
+	if len(evRes.Evidence.Items) != 1 || evRes.Evidence.Items[0].Content != "System Operations Manual" {
+		t.Fatalf("unexpected primary items: %+v", evRes.Evidence.Items)
+	}
+	if len(evRes.Evidence.SupportingEvidence) != 1 {
+		t.Fatalf("expected seed narrowing to 1 supporting chunk, got %d (%+v)",
+			len(evRes.Evidence.SupportingEvidence), evRes.Evidence.SupportingEvidence)
+	}
+	got := evRes.Evidence.SupportingEvidence[0].Content
+	if !strings.Contains(got, "NEEDLE_CHUNK_THREE_8821") ||
+		strings.Contains(got, "CHUNK_ONE_MARKER_1111") ||
+		strings.Contains(got, "CHUNK_TWO_MARKER_2222") {
+		t.Fatalf("supporting chunk did not narrow exclusively to matched chunk 3: %q", got)
+	}
+}
