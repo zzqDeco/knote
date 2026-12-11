@@ -343,8 +343,9 @@ func permissionedHybridSynthesizer(_ context.Context, req kag.GenerateRequest) (
 
 func productionTraversalConfig() authorized.TraversalConfig {
 	return authorized.TraversalConfig{
-		Enabled:          true,
-		PredicateSources: []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicatePartOf},
+		Enabled:               true,
+		BatchCheckConcurrency: 4,
+		PredicateSources:      []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicatePartOf},
 		ResourceKinds: []protocol.GraphResourceKind{
 			protocol.GraphResourceClaim,
 			protocol.GraphResourceEntity,
@@ -352,7 +353,7 @@ func productionTraversalConfig() authorized.TraversalConfig {
 		Direction: protocol.TraversalOutbound,
 		Limits: protocol.TraversalLimits{
 			MaxDepth: 3, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
-			MaxTotalResources: 1024, MaxBatchChecks: 128, MaxWallClockMillis: 5_000,
+			MaxTotalResources: 10_000, MaxBatchChecks: 512, MaxWallClockMillis: 15_000,
 		},
 	}
 }

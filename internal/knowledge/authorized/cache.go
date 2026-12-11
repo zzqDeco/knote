@@ -29,6 +29,7 @@ type QueryCache struct {
 	epoch            uint64
 	nextRevision     uint64
 	entries          map[queryCacheKey]queryCacheEntry
+	evidenceEntries  map[queryCacheKey]evidenceCacheEntry
 	invalidated      map[protocol.ResourceID]struct{}
 }
 
@@ -61,6 +62,18 @@ type queryCacheEntry struct {
 type queryCacheSnapshot struct {
 	revision uint64
 	result   QueryResult
+}
+
+type evidenceCacheEntry struct {
+	revision    uint64
+	expiresAt   time.Time
+	result      EvidenceResult
+	resourceIDs map[protocol.ResourceID]struct{}
+}
+
+type evidenceCacheSnapshot struct {
+	revision uint64
+	result   EvidenceResult
 }
 
 // CacheInvalidationResult contains operational metadata only. It deliberately
@@ -99,6 +112,7 @@ func newQueryCacheWithLimits(capacity int, maxInvalidations int, now func() time
 		now:              now,
 		epoch:            1,
 		entries:          make(map[queryCacheKey]queryCacheEntry, capacity),
+		evidenceEntries:  make(map[queryCacheKey]evidenceCacheEntry, capacity),
 		invalidated:      make(map[protocol.ResourceID]struct{}),
 	}, nil
 }
@@ -135,7 +149,7 @@ func newQueryCacheKey(
 }
 
 func (c *QueryCache) initialized() bool {
-	return c != nil && c.capacity > 0 && c.maxInvalidations > 0 && c.epoch > 0 && c.now != nil && c.entries != nil && c.invalidated != nil
+	return c != nil && c.capacity > 0 && c.maxInvalidations > 0 && c.epoch > 0 && c.now != nil && c.entries != nil && c.evidenceEntries != nil && c.invalidated != nil
 }
 
 // Epoch returns the current monotonic cache generation epoch, or 0 if nil.
@@ -219,6 +233,88 @@ func (c *QueryCache) containsRevision(key queryCacheKey, revision uint64) bool {
 	return ok && entry.revision == revision
 }
 
+func (c *QueryCache) getEvidence(key queryCacheKey, now time.Time) (evidenceCacheSnapshot, bool) {
+	if c == nil || now.IsZero() {
+		return evidenceCacheSnapshot{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.evidenceEntries[key]
+	if !ok {
+		return evidenceCacheSnapshot{}, false
+	}
+	if now.UTC().After(entry.expiresAt) {
+		delete(c.evidenceEntries, key)
+		return evidenceCacheSnapshot{}, false
+	}
+	return evidenceCacheSnapshot{revision: entry.revision, result: cloneEvidenceResult(entry.result)}, true
+}
+
+func (c *QueryCache) putEvidenceAtEpoch(startEpoch uint64, key queryCacheKey, result EvidenceResult, ttl time.Duration) bool {
+	if c == nil || !c.initialized() || ttl <= 0 {
+		return false
+	}
+	return c.putEvidenceAtEpochAt(startEpoch, key, result, c.now().UTC(), ttl)
+}
+
+func (c *QueryCache) putEvidenceAtEpochAt(
+	startEpoch uint64,
+	key queryCacheKey,
+	result EvidenceResult,
+	now time.Time,
+	ttl time.Duration,
+) bool {
+	if c == nil || !c.initialized() || ttl <= 0 || now.IsZero() {
+		return false
+	}
+	cloned := cloneEvidenceResult(result)
+	resourceIDs := queryEvidenceResourceIDs(cloned)
+	expiresAt := now.UTC().Add(ttl)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if startEpoch != 0 && c.epoch != startEpoch {
+		return false
+	}
+	for resourceID := range resourceIDs {
+		if _, revoked := c.invalidated[resourceID]; revoked {
+			return false
+		}
+	}
+	c.nextRevision++
+	if _, exists := c.evidenceEntries[key]; !exists && len(c.evidenceEntries) >= c.capacity {
+		c.evictOldestEvidenceLocked()
+	}
+	c.evidenceEntries[key] = evidenceCacheEntry{
+		revision:    c.nextRevision,
+		expiresAt:   expiresAt,
+		result:      cloned,
+		resourceIDs: resourceIDs,
+	}
+	return true
+}
+
+func (c *QueryCache) deleteEvidenceIfRevision(key queryCacheKey, revision uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.evidenceEntries[key]; ok && entry.revision == revision {
+		delete(c.evidenceEntries, key)
+	}
+}
+
+func (c *QueryCache) containsEvidenceRevision(key queryCacheKey, revision uint64) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.evidenceEntries[key]
+	return ok && entry.revision == revision
+}
+
 func (c *QueryCache) containsInvalidatedResource(resourceIDs []protocol.ResourceID) bool {
 	return c.containsInvalidatedSince(0, resourceIDs)
 }
@@ -256,9 +352,10 @@ func (c *QueryCache) RotateEpoch(revokedAt time.Time) (CacheInvalidationResult, 
 	if observedAt.IsZero() {
 		return CacheInvalidationResult{}, fmt.Errorf("authorized query cache clock returned a zero timestamp")
 	}
-	removed := len(c.entries)
+	removed := len(c.entries) + len(c.evidenceEntries)
 	c.epoch++
 	clear(c.entries)
+	clear(c.evidenceEntries)
 	clear(c.invalidated)
 	latency := observedAt.Sub(revokedAt.UTC())
 	if latency < 0 {
@@ -296,9 +393,10 @@ func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedA
 		return CacheInvalidationResult{}, fmt.Errorf("authorized query cache clock returned a zero timestamp")
 	}
 	if _, exists := c.invalidated[resourceID]; !exists && len(c.invalidated) >= c.maxInvalidations {
-		removed := len(c.entries)
+		removed := len(c.entries) + len(c.evidenceEntries)
 		c.epoch++
 		clear(c.entries)
+		clear(c.evidenceEntries)
 		clear(c.invalidated)
 		c.invalidated[resourceID] = struct{}{}
 		latency := observedAt.Sub(revokedAt.UTC())
@@ -320,6 +418,13 @@ func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedA
 			continue
 		}
 		delete(c.entries, key)
+		removed++
+	}
+	for key, entry := range c.evidenceEntries {
+		if _, contains := entry.resourceIDs[resourceID]; !contains {
+			continue
+		}
+		delete(c.evidenceEntries, key)
 		removed++
 	}
 	latency := observedAt.Sub(revokedAt.UTC())
@@ -350,14 +455,49 @@ func (c *QueryCache) evictOldestLocked() {
 	}
 }
 
+func (c *QueryCache) evictOldestEvidenceLocked() {
+	var oldestKey queryCacheKey
+	var oldestRevision uint64
+	found := false
+	for key, entry := range c.evidenceEntries {
+		if !found || entry.revision < oldestRevision {
+			oldestKey = key
+			oldestRevision = entry.revision
+			found = true
+		}
+	}
+	if found {
+		delete(c.evidenceEntries, oldestKey)
+	}
+}
+
 func cloneQueryResult(source QueryResult) QueryResult {
 	clone := source
 	clone.Traversal = nil
 	clone.Generation = cloneGeneration(source.Generation)
-	clone.Evidence.Items = cloneEvidenceItems(source.Evidence.Items)
-	clone.Evidence.SupportingEvidence = cloneEvidenceItems(source.Evidence.SupportingEvidence)
-	if source.Evidence.Decisions != nil {
-		clone.Evidence.Decisions = append([]protocol.AuthorizationDecision(nil), source.Evidence.Decisions...)
+	clone.Evidence = cloneEvidencePackage(source.Evidence)
+	return clone
+}
+
+func cloneEvidenceResult(source EvidenceResult) EvidenceResult {
+	clone := source
+	clone.Traversal = nil
+	clone.Evidence = cloneEvidencePackage(source.Evidence)
+	if source.Paths != nil {
+		clone.Paths = make([]kag.GeneratePath, len(source.Paths))
+		for index, path := range source.Paths {
+			clone.Paths[index] = path.Clone()
+		}
+	}
+	return clone
+}
+
+func cloneEvidencePackage(source protocol.EvidencePackage) protocol.EvidencePackage {
+	clone := source
+	clone.Items = cloneEvidenceItems(source.Items)
+	clone.SupportingEvidence = cloneEvidenceItems(source.SupportingEvidence)
+	if source.Decisions != nil {
+		clone.Decisions = append([]protocol.AuthorizationDecision(nil), source.Decisions...)
 	}
 	return clone
 }
@@ -401,6 +541,39 @@ func cloneEvidenceItems(source []protocol.EvidenceItem) []protocol.EvidenceItem 
 
 func queryResultResourceIDs(result QueryResult) map[protocol.ResourceID]struct{} {
 	resourceIDs := make(map[protocol.ResourceID]struct{})
+	addEvidencePackageResourceIDs(resourceIDs, result.Evidence)
+	for _, citation := range result.Generation.Citations {
+		if citation.ResourceID != "" {
+			resourceIDs[citation.ResourceID] = struct{}{}
+		}
+	}
+	for _, resourceID := range result.Generation.EvidenceResourceIDs {
+		if resourceID != "" {
+			resourceIDs[resourceID] = struct{}{}
+		}
+	}
+	for _, resourceID := range result.Generation.Trace.ResourceIDs {
+		if resourceID != "" {
+			resourceIDs[resourceID] = struct{}{}
+		}
+	}
+	return resourceIDs
+}
+
+func queryEvidenceResourceIDs(result EvidenceResult) map[protocol.ResourceID]struct{} {
+	resourceIDs := make(map[protocol.ResourceID]struct{})
+	addEvidencePackageResourceIDs(resourceIDs, result.Evidence)
+	for _, path := range result.Paths {
+		for _, resource := range path.Resources {
+			if resource.ResourceID != "" {
+				resourceIDs[resource.ResourceID] = struct{}{}
+			}
+		}
+	}
+	return resourceIDs
+}
+
+func addEvidencePackageResourceIDs(resourceIDs map[protocol.ResourceID]struct{}, pkg protocol.EvidencePackage) {
 	add := func(resourceID protocol.ResourceID) {
 		if resourceID != "" {
 			resourceIDs[resourceID] = struct{}{}
@@ -418,20 +591,10 @@ func queryResultResourceIDs(result QueryResult) map[protocol.ResourceID]struct{}
 			}
 		}
 	}
-	addEvidenceItems(result.Evidence.Items)
-	addEvidenceItems(result.Evidence.SupportingEvidence)
-	for _, decision := range result.Evidence.Decisions {
+	addEvidenceItems(pkg.Items)
+	addEvidenceItems(pkg.SupportingEvidence)
+	for _, decision := range pkg.Decisions {
 		add(decision.Resource.ResourceID)
 		add(decision.AuthorizationResource.ResourceID)
 	}
-	for _, citation := range result.Generation.Citations {
-		add(citation.ResourceID)
-	}
-	for _, resourceID := range result.Generation.EvidenceResourceIDs {
-		add(resourceID)
-	}
-	for _, resourceID := range result.Generation.Trace.ResourceIDs {
-		add(resourceID)
-	}
-	return resourceIDs
 }

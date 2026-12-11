@@ -1055,6 +1055,236 @@ func TestRetrieveEvidenceSkipsGenerateAndEnforcesAuthorizationAndRevocation(t *t
 	}
 }
 
+func TestRetrieveEvidenceCacheTTLExpirationAndDisabledTTL(t *testing.T) {
+	document := queryTestDocument(queryTestModelID, "alice content", "projection-v1")
+	items := map[protocol.ResourceID]protocol.EvidenceItem{
+		document.ResourceID: queryTestItem(document),
+	}
+
+	t.Run("default 15s TTL and expiration refresh", func(t *testing.T) {
+		now := time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC)
+		backend := &queryTestKAG{retrieveResult: queryTestRetrieve(document)}
+		authorizer := &queryTestAuthorizer{}
+		loader := &queryTestLoader{items: items}
+		cache, err := newQueryCache(8, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, err := New(Options{
+			KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+			RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
+			RetrieveLimit: 10, EvidenceLimit: 4,
+			Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if service.evidenceCacheTTL != defaultEvidenceCacheTTL {
+			t.Fatalf("default evidenceCacheTTL = %s, want %s", service.evidenceCacheTTL, defaultEvidenceCacheTTL)
+		}
+
+		req := protocol.QueryRequest{
+			Question: "ttl question", Authorization: queryTestAuthorization("alice", "req-ttl-1"),
+		}
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(14 * time.Second)
+		req.Authorization.RequestID = "req-ttl-2"
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if backend.discoverCalls != 1 || backend.retrieveCalls != 1 {
+			t.Fatalf("expected cache hit within 15s TTL: discover=%d retrieve=%d", backend.discoverCalls, backend.retrieveCalls)
+		}
+
+		now = now.Add(2 * time.Second)
+		req.Authorization.RequestID = "req-ttl-3"
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if backend.discoverCalls != 2 || backend.retrieveCalls != 2 {
+			t.Fatalf("expected cache miss after 15s TTL expiration: discover=%d retrieve=%d", backend.discoverCalls, backend.retrieveCalls)
+		}
+	})
+
+	t.Run("negative TTL disables caching while enforcing tombstones", func(t *testing.T) {
+		now := time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC)
+		backend := &queryTestKAG{retrieveResult: queryTestRetrieve(document)}
+		authorizer := &queryTestAuthorizer{}
+		loader := &queryTestLoader{items: items}
+		cache, err := newQueryCache(8, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, err := New(Options{
+			KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+			RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
+			RetrieveLimit: 10, EvidenceLimit: 4, EvidenceCacheTTL: -1,
+			Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := protocol.QueryRequest{
+			Question: "no-cache question", Authorization: queryTestAuthorization("alice", "req-nocache-1"),
+		}
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		req.Authorization.RequestID = "req-nocache-2"
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if backend.discoverCalls != 2 || backend.retrieveCalls != 2 || len(cache.evidenceEntries) != 0 {
+			t.Fatalf("negative TTL should disable evidence caching: discover=%d retrieve=%d entries=%d",
+				backend.discoverCalls, backend.retrieveCalls, len(cache.evidenceEntries))
+		}
+
+		if _, err := cache.InvalidateResource(document.ResourceID, now.Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		req.Authorization.RequestID = "req-nocache-3"
+		if _, err := service.RetrieveEvidence(context.Background(), req); !errors.Is(err, ErrProtectedContentUnavailable) {
+			t.Fatalf("tombstoned RetrieveEvidence with negative TTL error = %v, want ErrProtectedContentUnavailable", err)
+		}
+	})
+}
+
+func TestRetrieveEvidenceCacheFailsClosedOnACLRevocationAndInvalidateResource(t *testing.T) {
+	t.Run("local tuple revocation denies cached hit and never loads content", func(t *testing.T) {
+		document := queryTestDocument(queryTestModelID, "alice content", "projection-v1")
+		backend := &queryTestKAG{retrieveResult: queryTestRetrieve(document)}
+		revokeTuple := authz.Tuple{
+			User: "user:alice", Relation: authz.RelationViewer, Object: document.AuthorizationID,
+		}
+		local, err := authz.NewLocalAuthorizer(queryTestAuthModel, []authz.Tuple{
+			{User: "user:alice", Relation: authz.RelationMember, Object: "organization:acme"},
+			{User: "organization:acme", Relation: authz.RelationOrganization, Object: document.AuthorizationID},
+			revokeTuple,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+			document.ResourceID: queryTestItem(document),
+		}}
+		cache := mustQueryCache(t, 8)
+		service := cacheTestService(t, backend, local, loader, cache, "retriever-v1", "prompt-v1")
+
+		req := protocol.QueryRequest{
+			Question: "revoked evidence", Authorization: queryTestAuthorization("alice", "req-ev-local-1"),
+		}
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		req.Authorization.RequestID = "req-ev-local-2"
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if backend.discoverCalls != 1 || backend.retrieveCalls != 1 || len(loader.calls) != 2 {
+			t.Fatalf("unexpected pre-revoke calls: discover=%d retrieve=%d load=%d",
+				backend.discoverCalls, backend.retrieveCalls, len(loader.calls))
+		}
+
+		if err := local.RemoveTuple(revokeTuple); err != nil {
+			t.Fatal(err)
+		}
+		req.Authorization.RequestID = "req-ev-local-3"
+		if _, err := service.RetrieveEvidence(context.Background(), req); !errors.Is(err, errNoEvidence) {
+			t.Fatalf("revoked RetrieveEvidence error = %v, want errNoEvidence", err)
+		}
+		if backend.retrieveCalls != 1 || len(loader.calls) != 2 {
+			t.Fatalf("revoked RetrieveEvidence reached retrieve or loader: retrieve=%d load=%d",
+				backend.retrieveCalls, len(loader.calls))
+		}
+	})
+
+	t.Run("ACL change falls back to newly authorized evidence", func(t *testing.T) {
+		revokedDoc := queryTestDocument(queryTestModelID, "a", "projection-v1")
+		altDoc := queryTestDocument(queryTestOtherID, "b", "projection-v1")
+		backend := &queryTestKAG{retrieveResult: queryTestRetrieve(revokedDoc)}
+		allowedObject := revokedDoc.AuthorizationID
+		authorizer := &queryTestAuthorizer{decide: func(_ int, req authz.BatchCheckRequest) ([]authz.Decision, error) {
+			return queryTestDecisions(req, func(item authz.BatchCheckItem) bool {
+				return item.Object == allowedObject
+			}), nil
+		}}
+		loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+			revokedDoc.ResourceID: queryTestItem(revokedDoc),
+			altDoc.ResourceID:     queryTestItem(altDoc),
+		}}
+		cache := mustQueryCache(t, 8)
+		service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+
+		req := protocol.QueryRequest{
+			Question: "fallback evidence", Authorization: queryTestAuthorization("alice", "req-ev-fb-1"),
+		}
+		req.Authorization.Consistency = protocol.ConsistencyMinimizeLatency
+		first, err := service.RetrieveEvidence(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(first.Evidence.Items) != 1 || first.Evidence.Items[0].Resource != revokedDoc {
+			t.Fatalf("first evidence = %+v, want revokedDoc", first.Evidence.Items)
+		}
+
+		allowedObject = altDoc.AuthorizationID
+		backend.retrieveResult = queryTestRetrieve(revokedDoc, altDoc)
+		req.Authorization.RequestID = "req-ev-fb-2"
+		second, err := service.RetrieveEvidence(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(second.Evidence.Items) != 1 || second.Evidence.Items[0].Resource != altDoc {
+			t.Fatalf("fallback evidence = %+v, want altDoc", second.Evidence.Items)
+		}
+		if backend.discoverCalls != 2 || backend.retrieveCalls != 2 {
+			t.Fatalf("expected fresh resolution after ACL swap: discover=%d retrieve=%d",
+				backend.discoverCalls, backend.retrieveCalls)
+		}
+	})
+
+	t.Run("in-flight InvalidateResource during revalidation fails closed without fallback", func(t *testing.T) {
+		doc := queryTestDocument(queryTestModelID, "alice content", "projection-v1")
+		backend := &queryTestKAG{retrieveResult: queryTestRetrieve(doc)}
+		cache := mustQueryCache(t, 8)
+		var invErr error
+		triggerInvalidate := false
+		authorizer := &queryTestAuthorizer{decide: func(_ int, req authz.BatchCheckRequest) ([]authz.Decision, error) {
+			if triggerInvalidate && len(req.Checks) > 0 && strings.HasPrefix(req.Checks[0].CorrelationID, "cache-") {
+				_, invErr = cache.InvalidateResource(doc.ResourceID, time.Now().UTC().Add(-time.Second))
+			}
+			return queryTestDecisions(req, func(authz.BatchCheckItem) bool { return true }), nil
+		}}
+		loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+			doc.ResourceID: queryTestItem(doc),
+		}}
+		service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+
+		req := protocol.QueryRequest{
+			Question: "inflight tombstone", Authorization: queryTestAuthorization("alice", "req-ev-inv-1"),
+		}
+		if _, err := service.RetrieveEvidence(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		triggerInvalidate = true
+		req.Authorization.RequestID = "req-ev-inv-2"
+		_, err := service.RetrieveEvidence(context.Background(), req)
+		if invErr != nil {
+			t.Fatal(invErr)
+		}
+		if !errors.Is(err, ErrProtectedContentUnavailable) {
+			t.Fatalf("in-flight invalidated RetrieveEvidence error = %v, want ErrProtectedContentUnavailable", err)
+		}
+		if backend.discoverCalls != 1 || backend.retrieveCalls != 1 {
+			t.Fatalf("in-flight tombstone should fail closed without falling back: discover=%d retrieve=%d",
+				backend.discoverCalls, backend.retrieveCalls)
+		}
+	})
+}
+
 func TestServiceRejectsNilContextAndMissingDependencies(t *testing.T) {
 	if _, err := New(Options{}); err == nil {
 		t.Fatal("missing dependencies should fail")
