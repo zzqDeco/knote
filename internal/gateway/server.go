@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,13 +27,17 @@ const (
 
 // ServerConfig wires the Streamable HTTP MCP endpoint and optional admin routes.
 type ServerConfig struct {
-	Service        *authorized.Service
-	Scope          *ScopeManager
-	Authenticator  Authenticator
-	AdminToken     string
-	AllowedOrigins []string
-	ServerVersion  string
-	MaxBodyBytes   int64
+	Service               *authorized.Service
+	Scope                 *ScopeManager
+	Authenticator         Authenticator
+	AdminToken            string
+	AllowedOrigins        []string
+	ServerVersion         string
+	MaxBodyBytes          int64
+	RateLimitPerMinute    int
+	MaxConcurrentRequests int
+	AdminAuditWriter      io.Writer
+	AdminAuditNow         func() time.Time
 }
 
 // NewHTTPHandler builds the authenticated Streamable HTTP MCP mux.
@@ -43,6 +49,19 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	var limiter *PrincipalRateLimiter
+	if cfg.RateLimitPerMinute > 0 {
+		limiter, err = NewPrincipalRateLimiter(cfg.RateLimitPerMinute)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var sem chan struct{}
+	if cfg.MaxConcurrentRequests > 0 {
+		sem = make(chan struct{}, cfg.MaxConcurrentRequests)
+	}
+	audit := newAdminAuditEmitter(cfg.AdminAuditWriter, cfg.AdminAuditNow)
+
 	maxBody := cfg.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = defaultMaxBodyBytes
@@ -87,11 +106,31 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			writeJSONError(w, http.StatusForbidden, "forbidden_origin")
 			return
 		}
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			default:
+				writeJSONError(w, http.StatusServiceUnavailable, "server_busy")
+				return
+			}
+		}
 		claims, err := cfg.Authenticator.Authenticate(r.Context(), r)
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
+		}
+		if limiter != nil {
+			if allowed, retryAfter := limiter.Allow(claims.PrincipalID, time.Now()); !allowed {
+				retrySecs := int(math.Ceil(retryAfter.Seconds()))
+				if retrySecs < 1 {
+					retrySecs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
+				writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
+				return
+			}
 		}
 		if !isJSONContentType(r.Header.Get("Content-Type")) {
 			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
@@ -132,9 +171,19 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			}
 			status, err := cfg.Scope.RefreshScope(r.Context())
 			if err != nil {
+				audit.emit(AdminAuditEvent{
+					Action: "refresh",
+					Status: "error",
+				})
 				writeJSONError(w, http.StatusInternalServerError, "refresh_failed")
 				return
 			}
+			audit.emit(AdminAuditEvent{
+				Action:        "refresh",
+				Status:        "ok",
+				RevisionEpoch: status.RevisionEpoch,
+				CacheEpoch:    status.CacheEpoch,
+			})
 			writeJSONResponse(w, http.StatusOK, status)
 		})
 
@@ -154,11 +203,19 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				return
 			}
 			if !isJSONContentType(r.Header.Get("Content-Type")) {
+				audit.emit(AdminAuditEvent{
+					Action: "revoke",
+					Status: "error",
+				})
 				writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 				return
 			}
 			body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
 			if status != 0 {
+				audit.emit(AdminAuditEvent{
+					Action: "revoke",
+					Status: "error",
+				})
 				writeJSONError(w, status, errMsg)
 				return
 			}
@@ -167,14 +224,30 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				Retire      bool                  `json:"retire,omitempty"`
 			}
 			if err := decodeStrictJSON(body, &req); err != nil {
+				audit.emit(AdminAuditEvent{
+					Action: "revoke",
+					Status: "error",
+				})
 				writeJSONError(w, http.StatusBadRequest, "invalid_request")
 				return
 			}
 			result, err := cfg.Scope.Revoke(r.Context(), req.ResourceIDs, req.Retire)
 			if err != nil {
+				audit.emit(AdminAuditEvent{
+					Action: "revoke",
+					Status: "error",
+				})
 				writeJSONError(w, http.StatusBadRequest, "invalid_revocation")
 				return
 			}
+			audit.emit(AdminAuditEvent{
+				Action:        "revoke",
+				Status:        "ok",
+				RevisionEpoch: result.RevisionEpoch,
+				CacheEpoch:    result.CacheEpoch,
+				RevokedCount:  result.RevokedCount,
+				Retired:       result.Retired,
+			})
 			writeJSONResponse(w, http.StatusOK, result)
 		})
 	}

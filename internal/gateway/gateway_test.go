@@ -3,6 +3,10 @@ package gateway_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -70,6 +74,7 @@ type gatewayTestHarness struct {
 	workspace   string
 	store       local.Store
 	authorizer  *authz.LocalAuthorizer
+	service     *authorized.Service
 	scope       *gateway.ScopeManager
 	server      *httptest.Server
 	mcpHandler  *gateway.MCPHandler
@@ -226,6 +231,7 @@ func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 		workspace:   workspace,
 		store:       store,
 		authorizer:  authorizer,
+		service:     authSvc,
 		scope:       scopeMgr,
 		server:      server,
 		mcpHandler:  mcpHandler,
@@ -793,5 +799,94 @@ func TestGatewayBodyOnlyQueryDeliversSupportingEvidenceAndProtectsChunkCitation(
 	bobErrText := bobOpenRes["content"].([]any)[0].(map[string]any)["text"].(string)
 	if bobErrText != authorized.ErrCitationUnavailable.Error() {
 		t.Fatalf("bob supporting citation error = %q, want %q", bobErrText, authorized.ErrCitationUnavailable.Error())
+	}
+}
+
+func TestGatewayJWKSAuthEndToEndIsolation(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{
+				rsaPublicJWK("rsa-gw", "RS256", &rsaKey.PublicKey),
+				ecPublicJWK("ec-gw", "ES256", &ecKey.PublicKey),
+			},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	jwksAuth, err := gateway.NewJWKSJWTAuthenticator(gateway.JWKSConfig{
+		JWKSURL:  jwksSrv.URL,
+		Issuer:   "https://oidc.example.internal",
+		Audience: "knote-mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
+		Service:       h.service,
+		Scope:         h.scope,
+		Authenticator: jwksAuth,
+		ServerVersion: "test-jwks-1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	aliceToken := signRS256JWT(t, rsaKey, map[string]any{"alg": "RS256", "typ": "JWT", "kid": "rsa-gw"}, gateway.JWTClaims{
+		Subject: "alice", IdentityWatermark: "wm_alice",
+		Issuer: "https://oidc.example.internal", Audience: gateway.Audience{"knote-mcp"},
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	bobToken := signES256JWT(t, ecKey, map[string]any{"alg": "ES256", "typ": "JWT", "kid": "ec-gw"}, gateway.JWTClaims{
+		Subject: "bob", IdentityWatermark: "wm_bob",
+		Issuer: "https://oidc.example.internal", Audience: gateway.Audience{"knote-mcp"},
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+
+	call := func(tok, query string) []byte {
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "knote_retrieve_evidence",
+				"arguments": map[string]any{"query": query},
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+		var out bytes.Buffer
+		_, _ = out.ReadFrom(resp.Body)
+		return out.Bytes()
+	}
+
+	aliceRaw := call(aliceToken, aliceCanaryText)
+	if !strings.Contains(string(aliceRaw), aliceCanaryText) {
+		t.Fatalf("alice via JWKS RS256 did not receive authorized content: %s", aliceRaw)
+	}
+	bobRaw := call(bobToken, aliceCanaryText)
+	if strings.Contains(string(bobRaw), aliceCanaryText) {
+		t.Fatalf("bob via JWKS ES256 leaked alice canary: %s", bobRaw)
 	}
 }

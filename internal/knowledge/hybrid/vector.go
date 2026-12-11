@@ -10,7 +10,10 @@ import (
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
-const rrfK = 60.0
+const (
+	rrfK                    = 60.0
+	defaultMaxCachedVectors = 10_000
+)
 
 // Embedder produces dense vector embeddings for queries and authorized resource
 // texts. Implementations must remain stateless with respect to authorization.
@@ -30,22 +33,107 @@ type VectorScorer interface {
 }
 
 // EmbeddingVectorScorer wraps an Embedder and caches unit-normalized resource
-// vectors by exact content digest. It only embeds and scores pre-authorized
-// resources passed to Score.
+// vectors by exact content digest with bounded FIFO eviction. It only embeds
+// and scores pre-authorized resources passed to Score.
 type EmbeddingVectorScorer struct {
-	embedder Embedder
-	mu       sync.RWMutex
-	vectors  map[protocol.ContentDigest][]float64
+	embedder   Embedder
+	maxEntries int
+	mu         sync.RWMutex
+	vectors    map[protocol.ContentDigest][]float64
+	order      []protocol.ContentDigest
+	orderHead  int
 }
 
+// NewEmbeddingVectorScorer constructs an EmbeddingVectorScorer with defaultMaxCachedVectors capacity.
 func NewEmbeddingVectorScorer(embedder Embedder) (*EmbeddingVectorScorer, error) {
+	return NewEmbeddingVectorScorerWithCapacity(embedder, defaultMaxCachedVectors)
+}
+
+// NewEmbeddingVectorScorerWithCapacity constructs an EmbeddingVectorScorer bounded to maxEntries cached digests.
+func NewEmbeddingVectorScorerWithCapacity(embedder Embedder, maxEntries int) (*EmbeddingVectorScorer, error) {
 	if embedder == nil {
 		return nil, fmt.Errorf("embedding vector scorer requires an embedder")
 	}
+	if maxEntries < 1 {
+		return nil, fmt.Errorf("embedding vector scorer capacity must be at least 1")
+	}
 	return &EmbeddingVectorScorer{
-		embedder: embedder,
-		vectors:  make(map[protocol.ContentDigest][]float64),
+		embedder:   embedder,
+		maxEntries: maxEntries,
+		vectors:    make(map[protocol.ContentDigest][]float64),
 	}, nil
+}
+
+// Precompute populates cached unit vectors for unique non-empty texts not yet cached.
+func (s *EmbeddingVectorScorer) Precompute(ctx context.Context, texts []string) error {
+	if s == nil || s.embedder == nil || s.maxEntries < 1 {
+		return fmt.Errorf("embedding vector scorer is not initialized")
+	}
+	if ctx == nil {
+		return fmt.Errorf("vector precomputation requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(texts) == 0 {
+		return nil
+	}
+
+	type pendingDoc struct {
+		digest protocol.ContentDigest
+		text   string
+	}
+	missing := make([]pendingDoc, 0)
+	missingSeen := make(map[protocol.ContentDigest]struct{})
+
+	s.mu.RLock()
+	for _, text := range texts {
+		if text == "" {
+			continue
+		}
+		digest := protocol.NewContentDigest(text)
+		if _, cached := s.vectors[digest]; cached {
+			continue
+		}
+		if _, queued := missingSeen[digest]; queued {
+			continue
+		}
+		missingSeen[digest] = struct{}{}
+		missing = append(missing, pendingDoc{digest: digest, text: text})
+	}
+	s.mu.RUnlock()
+
+	if len(missing) == 0 {
+		return nil
+	}
+
+	batch := make([]string, len(missing))
+	for i, doc := range missing {
+		batch[i] = doc.text
+	}
+	embeddings, err := s.embedder.Embed(ctx, batch)
+	if err != nil {
+		return err
+	}
+	if len(embeddings) != len(batch) {
+		return fmt.Errorf("embedder returned %d vectors for %d inputs", len(embeddings), len(batch))
+	}
+
+	units := make([][]float64, len(missing))
+	for i := range missing {
+		unit, ok := normalizeVector(embeddings[i])
+		if !ok {
+			return fmt.Errorf("resource embedding must be non-zero and finite")
+		}
+		units[i] = unit
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, doc := range missing {
+		s.putVectorLocked(doc.digest, units[i])
+	}
+	return nil
 }
 
 func (s *EmbeddingVectorScorer) Score(
@@ -54,7 +142,7 @@ func (s *EmbeddingVectorScorer) Score(
 	allowed []protocol.ResourceHandle,
 	textByID map[protocol.ResourceID]string,
 ) (map[protocol.ResourceID]float64, error) {
-	if s == nil || s.embedder == nil {
+	if s == nil || s.embedder == nil || s.maxEntries < 1 {
 		return nil, fmt.Errorf("embedding vector scorer is not initialized")
 	}
 	if ctx == nil {
@@ -74,6 +162,7 @@ func (s *EmbeddingVectorScorer) Score(
 	missing := make([]pendingDoc, 0)
 	missingSeen := make(map[protocol.ContentDigest]struct{})
 	docDigests := make(map[protocol.ResourceID]protocol.ContentDigest, len(allowed))
+	docVecs := make(map[protocol.ContentDigest][]float64, len(allowed))
 
 	s.mu.RLock()
 	for _, handle := range allowed {
@@ -83,11 +172,13 @@ func (s *EmbeddingVectorScorer) Score(
 		}
 		digest := protocol.NewContentDigest(text)
 		docDigests[handle.ResourceID] = digest
-		if _, cached := s.vectors[digest]; !cached {
-			if _, queued := missingSeen[digest]; !queued {
-				missingSeen[digest] = struct{}{}
-				missing = append(missing, pendingDoc{digest: digest, text: text})
-			}
+		if vec, cached := s.vectors[digest]; cached {
+			docVecs[digest] = vec
+			continue
+		}
+		if _, queued := missingSeen[digest]; !queued {
+			missingSeen[digest] = struct{}{}
+			missing = append(missing, pendingDoc{digest: digest, text: text})
 		}
 	}
 	s.mu.RUnlock()
@@ -110,27 +201,27 @@ func (s *EmbeddingVectorScorer) Score(
 	}
 
 	if len(missing) > 0 {
-		s.mu.Lock()
 		for idx, doc := range missing {
 			unit, ok := normalizeVector(embeddings[idx+1])
 			if !ok {
-				s.mu.Unlock()
 				return nil, fmt.Errorf("resource embedding must be non-zero and finite")
 			}
-			s.vectors[doc.digest] = unit
+			docVecs[doc.digest] = unit
+		}
+		s.mu.Lock()
+		for _, doc := range missing {
+			s.putVectorLocked(doc.digest, docVecs[doc.digest])
 		}
 		s.mu.Unlock()
 	}
 
 	scores := make(map[protocol.ResourceID]float64, len(docDigests))
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	for _, handle := range allowed {
 		digest, ok := docDigests[handle.ResourceID]
 		if !ok {
 			continue
 		}
-		vec, ok := s.vectors[digest]
+		vec, ok := docVecs[digest]
 		if !ok || len(vec) != len(queryVec) {
 			continue
 		}
@@ -143,6 +234,29 @@ func (s *EmbeddingVectorScorer) Score(
 		}
 	}
 	return scores, nil
+}
+
+func (s *EmbeddingVectorScorer) putVectorLocked(digest protocol.ContentDigest, unit []float64) {
+	if _, exists := s.vectors[digest]; exists {
+		s.vectors[digest] = unit
+		return
+	}
+	for len(s.vectors) >= s.maxEntries && s.orderHead < len(s.order) {
+		oldest := s.order[s.orderHead]
+		s.order[s.orderHead] = ""
+		s.orderHead++
+		delete(s.vectors, oldest)
+	}
+	if s.orderHead > 0 && s.orderHead*2 >= len(s.order) {
+		remaining := copy(s.order, s.order[s.orderHead:])
+		for i := remaining; i < len(s.order); i++ {
+			s.order[i] = ""
+		}
+		s.order = s.order[:remaining]
+		s.orderHead = 0
+	}
+	s.vectors[digest] = unit
+	s.order = append(s.order, digest)
 }
 
 // FuseRRF combines positive lexical BM25 and dense vector scores over allowedIDs
