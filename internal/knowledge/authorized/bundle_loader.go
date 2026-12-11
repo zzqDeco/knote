@@ -28,13 +28,18 @@ type ArtifactAuthorizationScope struct {
 // BundleEvidenceLoader materializes evidence only from a verified selected
 // artifact bundle. It intentionally supports only resource kinds whose exact
 // content is present in the bundle, and caches the verified immutable index
-// keyed by the selected manifest fingerprint.
+// keyed by the selected pointer (or manifest fingerprint for legacy readers).
 type BundleEvidenceLoader struct {
-	reader      repository.SelectedArtifactReader
-	mu          sync.RWMutex
-	cachedKey   [sha256.Size]byte
-	cachedValid bool
-	cachedIndex selectedBundleIndex
+	reader             repository.SelectedArtifactReader
+	mu                 sync.RWMutex
+	cachedKey          [sha256.Size]byte
+	cachedValid        bool
+	cachedPointerValid bool
+	cachedPointer      protocol.ArtifactCurrentPointer
+	cachedIndex        selectedBundleIndex
+	cachedScopeValid   bool
+	cachedScopePointer protocol.ArtifactCurrentPointer
+	cachedScope        ArtifactAuthorizationScope
 }
 
 func NewBundleEvidenceLoader(reader repository.SelectedArtifactReader) (*BundleEvidenceLoader, error) {
@@ -54,6 +59,9 @@ func (l *BundleEvidenceLoader) CurrentAuthorizationScope(ctx context.Context) (A
 	if err := ctx.Err(); err != nil {
 		return ArtifactAuthorizationScope{}, err
 	}
+	if pointerReader, ok := l.reader.(repository.SelectedArtifactPointerReader); ok {
+		return l.currentAuthorizationScopeByPointer(ctx, pointerReader)
+	}
 	metadata, err := l.reader.ReadCurrentArtifactMetadata(ctx)
 	if err != nil {
 		return ArtifactAuthorizationScope{}, fmt.Errorf("read selected artifact metadata: %w", err)
@@ -61,16 +69,76 @@ func (l *BundleEvidenceLoader) CurrentAuthorizationScope(ctx context.Context) (A
 	if err := metadata.Validate(); err != nil {
 		return ArtifactAuthorizationScope{}, fmt.Errorf("validate selected artifact metadata: %w", err)
 	}
+	return authorizationScopeFromValidatedMetadata(metadata)
+}
+
+func (l *BundleEvidenceLoader) currentAuthorizationScopeByPointer(
+	ctx context.Context,
+	pointerReader repository.SelectedArtifactPointerReader,
+) (ArtifactAuthorizationScope, error) {
+	pointer, err := pointerReader.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("read selected artifact pointer: %w", err)
+	}
+	if err := pointer.Validate(); err != nil {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("validate selected artifact pointer: %w", err)
+	}
+	l.mu.RLock()
+	if l.cachedScopeValid && l.cachedScopePointer == pointer {
+		scope := l.cachedScope
+		l.mu.RUnlock()
+		return scope, nil
+	}
+	l.mu.RUnlock()
+
+	metadata, err := l.reader.ReadCurrentArtifactMetadata(ctx)
+	if err != nil {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("read selected artifact metadata: %w", err)
+	}
+	if err := metadata.Validate(); err != nil {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("validate selected artifact metadata: %w", err)
+	}
+	if metadata.Manifest.ProjectionID != pointer.ProjectionID ||
+		metadata.Manifest.ProjectionVersion != pointer.ProjectionVersion {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("selected artifact metadata does not match current pointer")
+	}
+	scope, err := authorizationScopeFromValidatedMetadata(metadata)
+	if err != nil {
+		return ArtifactAuthorizationScope{}, err
+	}
+	pointer2, err := pointerReader.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("re-read selected artifact pointer: %w", err)
+	}
+	if pointer2 != pointer {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("selected artifact pointer changed during verification")
+	}
+	l.mu.Lock()
+	l.cachedScopePointer = pointer
+	l.cachedScope = scope
+	l.cachedScopeValid = true
+	l.mu.Unlock()
+	return scope, nil
+}
+
+func authorizationScopeFromValidatedMetadata(metadata repository.SelectedArtifactMetadata) (ArtifactAuthorizationScope, error) {
 	projection, err := selectedProjection(metadata.Manifest, metadata.ProjectionJSON)
 	if err != nil {
 		return ArtifactAuthorizationScope{}, err
 	}
+	return authorizationScopeFromProjection(metadata.Manifest, projection), nil
+}
+
+func authorizationScopeFromProjection(
+	manifest protocol.ArtifactBundleManifest,
+	projection catalog.Projection,
+) ArtifactAuthorizationScope {
 	return ArtifactAuthorizationScope{
 		TenantID:          projection.Scope.TenantID,
 		KnowledgeBaseID:   projection.Scope.KnowledgeBaseID,
-		ACLWatermark:      metadata.Manifest.AuthorizationVersion,
+		ACLWatermark:      manifest.AuthorizationVersion,
 		ProjectionVersion: projection.Version,
-	}, nil
+	}
 }
 
 func (l *BundleEvidenceLoader) Load(ctx context.Context, handles []protocol.ResourceHandle) ([]protocol.EvidenceItem, error) {
@@ -127,6 +195,82 @@ func (l *BundleEvidenceLoader) loadIndex(ctx context.Context) (selectedBundleInd
 	if l == nil || l.reader == nil {
 		return selectedBundleIndex{}, fmt.Errorf("bundle evidence loader is unavailable")
 	}
+	if ctx == nil {
+		return selectedBundleIndex{}, fmt.Errorf("bundle evidence load requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return selectedBundleIndex{}, err
+	}
+	if pointerReader, ok := l.reader.(repository.SelectedArtifactPointerReader); ok {
+		return l.loadIndexByPointer(ctx, pointerReader)
+	}
+	return l.loadIndexByMetadata(ctx)
+}
+
+func (l *BundleEvidenceLoader) loadIndexByPointer(
+	ctx context.Context,
+	pointerReader repository.SelectedArtifactPointerReader,
+) (selectedBundleIndex, error) {
+	pointer, err := pointerReader.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("read selected artifact pointer: %w", err)
+	}
+	if err := pointer.Validate(); err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("validate selected artifact pointer: %w", err)
+	}
+	l.mu.RLock()
+	if l.cachedValid && l.cachedPointerValid && l.cachedPointer == pointer {
+		cached := l.cachedIndex
+		l.mu.RUnlock()
+		return cached, nil
+	}
+	l.mu.RUnlock()
+
+	snapshot, err := l.reader.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("read selected artifact bundle: %w", err)
+	}
+	if err := snapshot.Validate(); err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("validate selected artifact bundle: %w", err)
+	}
+	if snapshot.Manifest.ProjectionID != pointer.ProjectionID ||
+		snapshot.Manifest.ProjectionVersion != pointer.ProjectionVersion {
+		return selectedBundleIndex{}, fmt.Errorf("selected artifact bundle does not match current pointer")
+	}
+	projection, err := selectedProjection(snapshot.Manifest, snapshot.Files["projection.json"])
+	if err != nil {
+		return selectedBundleIndex{}, err
+	}
+	index, err := buildSelectedBundleIndex(snapshot, projection)
+	if err != nil {
+		return selectedBundleIndex{}, err
+	}
+	key, err := manifestFingerprint(snapshot.Manifest)
+	if err != nil {
+		return selectedBundleIndex{}, err
+	}
+	pointer2, err := pointerReader.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("re-read selected artifact pointer: %w", err)
+	}
+	if pointer2 != pointer {
+		return selectedBundleIndex{}, fmt.Errorf("selected artifact bundle changed during verification")
+	}
+	scope := authorizationScopeFromProjection(snapshot.Manifest, projection)
+	l.mu.Lock()
+	l.cachedKey = key
+	l.cachedPointer = pointer
+	l.cachedPointerValid = true
+	l.cachedIndex = index
+	l.cachedValid = true
+	l.cachedScopePointer = pointer
+	l.cachedScope = scope
+	l.cachedScopeValid = true
+	l.mu.Unlock()
+	return index, nil
+}
+
+func (l *BundleEvidenceLoader) loadIndexByMetadata(ctx context.Context) (selectedBundleIndex, error) {
 	metadata, err := l.reader.ReadCurrentArtifactMetadata(ctx)
 	if err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("read selected artifact metadata: %w", err)
@@ -164,7 +308,23 @@ func (l *BundleEvidenceLoader) loadIndex(ctx context.Context) (selectedBundleInd
 	if err != nil {
 		return selectedBundleIndex{}, err
 	}
+	index, err := buildSelectedBundleIndex(snapshot, projection)
+	if err != nil {
+		return selectedBundleIndex{}, err
+	}
+	l.mu.Lock()
+	l.cachedKey = key
+	l.cachedPointerValid = false
+	l.cachedIndex = index
+	l.cachedValid = true
+	l.mu.Unlock()
+	return index, nil
+}
 
+func buildSelectedBundleIndex(
+	snapshot repository.SelectedArtifactBundle,
+	projection catalog.Projection,
+) (selectedBundleIndex, error) {
 	index := selectedBundleIndex{
 		snapshot: snapshot, projection: projection,
 		metadata: make(map[protocol.ResourceID]catalog.ResourceMetadata, len(projection.Resources)),
@@ -184,6 +344,7 @@ func (l *BundleEvidenceLoader) loadIndex(ctx context.Context) (selectedBundleInd
 		}
 		index.handles[metadata.ResourceID] = handle
 	}
+	var err error
 	if index.chunks, err = decodeResourceJSONL[protocol.Chunk](snapshot.Files["chunks.jsonl"], func(item protocol.Chunk) string { return item.ChunkID }); err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("decode selected artifact chunks: %w", err)
 	}
@@ -193,11 +354,6 @@ func (l *BundleEvidenceLoader) loadIndex(ctx context.Context) (selectedBundleInd
 	if index.claims, err = decodeResourceJSONL[protocol.Claim](snapshot.Files["claims.jsonl"], func(item protocol.Claim) string { return item.ClaimID }); err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("decode selected artifact claims: %w", err)
 	}
-	l.mu.Lock()
-	l.cachedKey = key
-	l.cachedIndex = index
-	l.cachedValid = true
-	l.mu.Unlock()
 	return index, nil
 }
 

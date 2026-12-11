@@ -46,10 +46,12 @@ type Engine struct {
 	vectorScorer VectorScorer
 	synthesizer  Synthesizer
 
-	mu             sync.RWMutex
-	cachedKey      [sha256.Size]byte
-	cachedValid    bool
-	cachedSnapshot verifiedBundleSnapshot
+	mu                 sync.RWMutex
+	cachedKey          [sha256.Size]byte
+	cachedValid        bool
+	cachedPointerValid bool
+	cachedPointer      protocol.ArtifactCurrentPointer
+	cachedSnapshot     verifiedBundleSnapshot
 }
 
 type claimRow struct {
@@ -68,6 +70,7 @@ type verifiedBundleSnapshot struct {
 	claims            []claimRow
 	textByID          map[protocol.ResourceID]string
 	docs              map[protocol.ResourceID]tokenizedDoc
+	postings          map[string][]protocol.ResourceID
 }
 
 // New creates a pure-Go hybrid primitive backend.
@@ -153,7 +156,7 @@ func (e *Engine) Retrieve(ctx context.Context, req kag.RetrieveRequest) (kag.Ret
 		}
 	}
 
-	bm25Scores := scoreScopedBM25(req.Query, allowedIDs, snap.docs)
+	bm25Scores := scoreScopedBM25(req.Query, allowedIDs, snap.docs, snap.postings)
 	finalScores := bm25Scores
 	if e.vectorScorer != nil {
 		vectorScores, err := e.vectorScorer.Score(ctx, req.Query, req.AllowedResources, scopedTexts)
@@ -404,7 +407,70 @@ func (e *Engine) loadSnapshot(ctx context.Context) (verifiedBundleSnapshot, erro
 	if err := ctx.Err(); err != nil {
 		return verifiedBundleSnapshot{}, err
 	}
+	if pointerReader, ok := e.reader.(repository.SelectedArtifactPointerReader); ok {
+		return e.loadSnapshotByPointer(ctx, pointerReader)
+	}
+	return e.loadSnapshotByMetadata(ctx)
+}
 
+func (e *Engine) loadSnapshotByPointer(
+	ctx context.Context,
+	pointerReader repository.SelectedArtifactPointerReader,
+) (verifiedBundleSnapshot, error) {
+	pointer, err := pointerReader.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer unavailable", kag.ErrInvalidGraphBinding)
+	}
+	if err := pointer.Validate(); err != nil {
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer invalid", kag.ErrInvalidGraphBinding)
+	}
+
+	e.mu.RLock()
+	if e.cachedValid && e.cachedPointerValid && e.cachedPointer == pointer {
+		snap := e.cachedSnapshot
+		e.mu.RUnlock()
+		return snap, nil
+	}
+	e.mu.RUnlock()
+
+	snapshot, err := e.reader.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle unavailable", kag.ErrInvalidGraphBinding)
+	}
+	if err := snapshot.Validate(); err != nil {
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle validation failed", kag.ErrInvalidGraphBinding)
+	}
+	if snapshot.Manifest.ProjectionID != pointer.ProjectionID ||
+		snapshot.Manifest.ProjectionVersion != pointer.ProjectionVersion {
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", kag.ErrInvalidGraphBinding)
+	}
+	built, err := buildVerifiedBundleSnapshot(snapshot)
+	if err != nil {
+		return verifiedBundleSnapshot{}, err
+	}
+	key, err := manifestFingerprint(snapshot.Manifest)
+	if err != nil {
+		return verifiedBundleSnapshot{}, err
+	}
+	pointer2, err := pointerReader.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer unavailable", kag.ErrInvalidGraphBinding)
+	}
+	if pointer2 != pointer {
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", kag.ErrInvalidGraphBinding)
+	}
+
+	e.mu.Lock()
+	e.cachedKey = key
+	e.cachedPointer = pointer
+	e.cachedPointerValid = true
+	e.cachedSnapshot = built
+	e.cachedValid = true
+	e.mu.Unlock()
+	return built, nil
+}
+
+func (e *Engine) loadSnapshotByMetadata(ctx context.Context) (verifiedBundleSnapshot, error) {
 	metadata, err := e.reader.ReadCurrentArtifactMetadata(ctx)
 	if err != nil {
 		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected metadata unavailable", kag.ErrInvalidGraphBinding)
@@ -439,6 +505,22 @@ func (e *Engine) loadSnapshot(ctx context.Context) (verifiedBundleSnapshot, erro
 	if bundleKey != key {
 		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", kag.ErrInvalidGraphBinding)
 	}
+
+	built, err := buildVerifiedBundleSnapshot(snapshot)
+	if err != nil {
+		return verifiedBundleSnapshot{}, err
+	}
+
+	e.mu.Lock()
+	e.cachedKey = key
+	e.cachedPointerValid = false
+	e.cachedSnapshot = built
+	e.cachedValid = true
+	e.mu.Unlock()
+	return built, nil
+}
+
+func buildVerifiedBundleSnapshot(snapshot repository.SelectedArtifactBundle) (verifiedBundleSnapshot, error) {
 	if !protocol.IsSupportedGraphBindingContractVersion(snapshot.Manifest.GraphBindingContractVersion) {
 		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle has no graph binding contract", kag.ErrInvalidGraphBinding)
 	}
@@ -496,26 +578,32 @@ func (e *Engine) loadSnapshot(ctx context.Context) (verifiedBundleSnapshot, erro
 	if err != nil {
 		return verifiedBundleSnapshot{}, fmt.Errorf("%w: extract bundle text", kag.ErrInvalidGraphBinding)
 	}
+	resourceIDs := make([]protocol.ResourceID, 0, len(textByID))
+	for resourceID := range textByID {
+		resourceIDs = append(resourceIDs, resourceID)
+	}
+	sort.Slice(resourceIDs, func(i, j int) bool {
+		return resourceIDs[i] < resourceIDs[j]
+	})
 	docs := make(map[protocol.ResourceID]tokenizedDoc, len(textByID))
-	for resourceID, text := range textByID {
-		docs[resourceID] = tokenizeText(text)
+	postings := make(map[string][]protocol.ResourceID)
+	for _, resourceID := range resourceIDs {
+		doc := tokenizeText(textByID[resourceID])
+		docs[resourceID] = doc
+		for token := range doc.tf {
+			postings[token] = append(postings[token], resourceID)
+		}
 	}
 
-	built := verifiedBundleSnapshot{
+	return verifiedBundleSnapshot{
 		projectionVersion: snapshot.Manifest.ProjectionVersion,
 		allResources:      allResources,
 		byResourceID:      byResourceID,
 		claims:            claims,
 		textByID:          textByID,
 		docs:              docs,
-	}
-
-	e.mu.Lock()
-	e.cachedKey = key
-	e.cachedSnapshot = built
-	e.cachedValid = true
-	e.mu.Unlock()
-	return built, nil
+		postings:          postings,
+	}, nil
 }
 
 func extractResourceTexts(files map[string][]byte) (map[protocol.ResourceID]string, error) {
@@ -568,12 +656,14 @@ func extractResourceTexts(files map[string][]byte) (map[protocol.ResourceID]stri
 	return texts, nil
 }
 
-// scoreScopedBM25 calculates Okapi BM25 strictly inside allowedIDs so
-// unauthorized documents never influence N, avgdl, or term document frequency.
+// scoreScopedBM25 calculates Okapi BM25 strictly inside allowedIDs using the
+// snapshot's inverted postings lists so unauthorized documents never influence
+// N, avgdl, or term document frequency.
 func scoreScopedBM25(
 	query string,
 	allowedIDs []protocol.ResourceID,
 	docs map[protocol.ResourceID]tokenizedDoc,
+	postings map[string][]protocol.ResourceID,
 ) map[protocol.ResourceID]float64 {
 	qTerms := uniqueQueryTerms(query)
 	if len(qTerms) == 0 || len(allowedIDs) == 0 {
@@ -581,8 +671,10 @@ func scoreScopedBM25(
 	}
 
 	docCount := len(allowedIDs)
+	allowedSet := make(map[protocol.ResourceID]struct{}, docCount)
 	totalLen := 0
 	for _, id := range allowedIDs {
+		allowedSet[id] = struct{}{}
 		totalLen += docs[id].length
 	}
 	if totalLen == 0 {
@@ -590,54 +682,50 @@ func scoreScopedBM25(
 	}
 	avgdl := float64(totalLen) / float64(docCount)
 
-	df := make(map[string]int, len(qTerms))
-	for _, id := range allowedIDs {
-		doc := docs[id]
-		if doc.length == 0 {
+	rawScores := make(map[protocol.ResourceID]float64)
+	matched := make([]protocol.ResourceID, 0)
+	for _, term := range qTerms {
+		posting := postings[term]
+		if len(posting) == 0 {
 			continue
 		}
-		for _, term := range qTerms {
-			if doc.tf[term] > 0 {
-				df[term]++
+		matched = matched[:0]
+		for _, id := range posting {
+			if _, ok := allowedSet[id]; ok {
+				matched = append(matched, id)
 			}
 		}
-	}
-
-	idf := make(map[string]float64, len(qTerms))
-	for _, term := range qTerms {
-		freq := df[term]
+		freq := len(matched)
 		if freq == 0 {
 			continue
 		}
-		idf[term] = math.Log(1.0 + (float64(docCount)-float64(freq)+0.5)/(float64(freq)+0.5))
-	}
-	if len(idf) == 0 {
-		return nil
-	}
-
-	scores := make(map[protocol.ResourceID]float64, len(allowedIDs))
-	for _, id := range allowedIDs {
-		doc := docs[id]
-		if doc.length == 0 {
-			continue
-		}
-		lengthNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(doc.length)/avgdl))
-		var raw float64
-		for _, term := range qTerms {
+		termIDF := math.Log(1.0 + (float64(docCount)-float64(freq)+0.5)/(float64(freq)+0.5))
+		for _, id := range matched {
+			doc := docs[id]
+			if doc.length == 0 {
+				continue
+			}
 			tf := doc.tf[term]
 			if tf == 0 {
 				continue
 			}
-			termIDF := idf[term]
-			if termIDF == 0 {
-				continue
-			}
+			lengthNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(doc.length)/avgdl))
 			tfFloat := float64(tf)
-			raw += termIDF * (tfFloat * (bm25K1 + 1.0)) / (tfFloat + lengthNorm)
+			rawScores[id] += termIDF * (tfFloat * (bm25K1 + 1.0)) / (tfFloat + lengthNorm)
 		}
+	}
+	if len(rawScores) == 0 {
+		return nil
+	}
+
+	scores := make(map[protocol.ResourceID]float64, len(rawScores))
+	for id, raw := range rawScores {
 		if raw > 0 {
 			scores[id] = raw / (raw + 1.0)
 		}
+	}
+	if len(scores) == 0 {
+		return nil
 	}
 	return scores
 }
