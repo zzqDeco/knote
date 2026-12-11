@@ -3,6 +3,7 @@ package authorized_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -324,4 +325,339 @@ func (b bundleLoaderBackend) QueryInNamespace(ctx context.Context, _ string, que
 
 func (b bundleLoaderBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
 	return b.Explain(ctx, query)
+}
+
+func TestLocalStoreReadCurrentArtifactPointer(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	store := local.New(workspace)
+
+	if _, err := store.ReadCurrentArtifactPointer(ctx); !errors.Is(err, repository.ErrArtifactCurrentNotFound) {
+		t.Fatalf("missing artifacts ReadCurrentArtifactPointer err = %v, want ErrArtifactCurrentNotFound", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(workspace, "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "sources", "intro.md"), []byte("# Intro\n\npointer test.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	service := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+	})
+	buildRes, err := service.Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatalf("ReadCurrentArtifactPointer: %v", err)
+	}
+	if pointer.ProjectionID != buildRes.BundleManifest.ProjectionID ||
+		pointer.ProjectionVersion != buildRes.BundleManifest.ProjectionVersion {
+		t.Fatalf("unexpected pointer: %+v", pointer)
+	}
+
+	// Corrupting manifest.json and projection.json must not affect ReadCurrentArtifactPointer,
+	// proving it reads only artifacts/current.json.
+	bundleDir := filepath.Join(workspace, "artifacts", "bundles", pointer.ProjectionID)
+	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "projection.json"), []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pointerOnly, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatalf("ReadCurrentArtifactPointer after corrupting bundle files: %v", err)
+	}
+	if pointerOnly != pointer {
+		t.Fatalf("pointer mismatch: got %+v want %+v", pointerOnly, pointer)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.ReadCurrentArtifactPointer(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ReadCurrentArtifactPointer err = %v, want context.Canceled", err)
+	}
+
+	// Symlink current.json must be rejected.
+	pointerPath := filepath.Join(workspace, "artifacts", "current.json")
+	pointerBytes, err := os.ReadFile(pointerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	symlinkTarget := filepath.Join(t.TempDir(), "current.json")
+	if err := os.WriteFile(symlinkTarget, pointerBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(pointerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symlinkTarget, pointerPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if _, err := store.ReadCurrentArtifactPointer(ctx); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("symlink ReadCurrentArtifactPointer err = %v, want regular file error", err)
+	}
+}
+
+func TestBundleEvidenceLoaderPointerCacheHitsAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "sources", "intro.md"), []byte("# Intro\n\npointer v1 body.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := local.New(workspace)
+	service := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+	})
+	if _, err := service.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v1Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Snapshot, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Chunk := selectedHandle(t, v1Snapshot, protocol.ResourceChunk)
+
+	if err := os.WriteFile(filepath.Join(workspace, "sources", "intro.md"), []byte("# Intro\n\npointer v2 body.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v2Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Snapshot, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Chunk := selectedHandle(t, v2Snapshot, protocol.ResourceChunk)
+
+	spy := &pointerSpySelectedReader{
+		pointer:  v1Pointer,
+		snapshot: v1Snapshot,
+	}
+	loader, err := authorized.NewBundleEvidenceLoader(spy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scope1, err := loader.CurrentAuthorizationScope(ctx)
+	if err != nil {
+		t.Fatalf("first CurrentAuthorizationScope: %v", err)
+	}
+	if spy.pointerReads != 2 || spy.metadataReads != 1 || spy.bundleReads != 0 {
+		t.Fatalf("after cold scope: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+	scope2, err := loader.CurrentAuthorizationScope(ctx)
+	if err != nil {
+		t.Fatalf("warm CurrentAuthorizationScope: %v", err)
+	}
+	if scope2 != scope1 {
+		t.Fatalf("warm scope = %+v, want %+v", scope2, scope1)
+	}
+	if spy.pointerReads != 3 || spy.metadataReads != 1 || spy.bundleReads != 0 {
+		t.Fatalf("after warm scope: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+
+	items1, err := loader.Load(ctx, []protocol.ResourceHandle{v1Chunk})
+	if err != nil {
+		t.Fatalf("first Load: %v", err)
+	}
+	if !strings.Contains(items1[0].Content, "pointer v1 body") {
+		t.Fatalf("unexpected v1 content: %q", items1[0].Content)
+	}
+	if spy.pointerReads != 5 || spy.metadataReads != 1 || spy.bundleReads != 1 {
+		t.Fatalf("after cold load: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+	if _, err := loader.Load(ctx, []protocol.ResourceHandle{v1Chunk}); err != nil {
+		t.Fatalf("warm Load: %v", err)
+	}
+	if spy.pointerReads != 6 || spy.metadataReads != 1 || spy.bundleReads != 1 {
+		t.Fatalf("after warm load: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+
+	// Swap pointer to v2 -> invalidates both scope and index caches.
+	spy.setState(v2Pointer, v2Snapshot)
+	scopeV2, err := loader.CurrentAuthorizationScope(ctx)
+	if err != nil {
+		t.Fatalf("post-swap CurrentAuthorizationScope: %v", err)
+	}
+	if scopeV2.ProjectionVersion != v2Pointer.ProjectionVersion {
+		t.Fatalf("post-swap scope version = %q, want %q", scopeV2.ProjectionVersion, v2Pointer.ProjectionVersion)
+	}
+	if spy.pointerReads != 8 || spy.metadataReads != 2 || spy.bundleReads != 1 {
+		t.Fatalf("after post-swap scope: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+	items2, err := loader.Load(ctx, []protocol.ResourceHandle{v2Chunk})
+	if err != nil {
+		t.Fatalf("post-swap Load: %v", err)
+	}
+	if !strings.Contains(items2[0].Content, "pointer v2 body") {
+		t.Fatalf("unexpected v2 content: %q", items2[0].Content)
+	}
+	if spy.pointerReads != 10 || spy.metadataReads != 2 || spy.bundleReads != 2 {
+		t.Fatalf("after post-swap load: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+
+	// Loading before CurrentAuthorizationScope also warms the scope cache.
+	freshSpy := &pointerSpySelectedReader{pointer: v2Pointer, snapshot: v2Snapshot}
+	freshLoader, err := authorized.NewBundleEvidenceLoader(freshSpy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshLoader.Load(ctx, []protocol.ResourceHandle{v2Chunk}); err != nil {
+		t.Fatalf("fresh Load: %v", err)
+	}
+	if _, err := freshLoader.CurrentAuthorizationScope(ctx); err != nil {
+		t.Fatalf("scope after Load: %v", err)
+	}
+	if freshSpy.metadataReads != 0 || freshSpy.bundleReads != 1 || freshSpy.pointerReads != 3 {
+		t.Fatalf("load-warmed scope reads: pointer=%d metadata=%d bundle=%d", freshSpy.pointerReads, freshSpy.metadataReads, freshSpy.bundleReads)
+	}
+}
+
+func TestBundleEvidenceLoaderPointerFailClosedOnDriftAndMismatch(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "sources", "intro.md"), []byte("# Intro\n\nv1.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := local.New(workspace)
+	service := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+	})
+	if _, err := service.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v1Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Snapshot, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Chunk := selectedHandle(t, v1Snapshot, protocol.ResourceChunk)
+
+	if err := os.WriteFile(filepath.Join(workspace, "sources", "intro.md"), []byte("# Intro\n\nv2.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v2Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Metadata ProjectionID mismatch against pointer fails closed.
+	mismatchSpy := &pointerSpySelectedReader{
+		pointer:  v2Pointer,
+		snapshot: v1Snapshot,
+	}
+	mismatchLoader, err := authorized.NewBundleEvidenceLoader(mismatchSpy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mismatchLoader.CurrentAuthorizationScope(ctx); err == nil {
+		t.Fatal("CurrentAuthorizationScope accepted pointer/metadata projection mismatch")
+	}
+	if _, err := mismatchLoader.Load(ctx, []protocol.ResourceHandle{v1Chunk}); err == nil {
+		t.Fatal("Load accepted pointer/bundle projection mismatch")
+	}
+
+	// 2. Pointer drift between initial read and post-read verification fails closed and does not cache.
+	driftScopeSpy := &pointerSpySelectedReader{
+		pointer:  v1Pointer,
+		snapshot: v1Snapshot,
+		onMetadata: func(r *pointerSpySelectedReader) {
+			r.pointer = v2Pointer
+		},
+	}
+	driftScopeLoader, err := authorized.NewBundleEvidenceLoader(driftScopeSpy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driftScopeLoader.CurrentAuthorizationScope(ctx); err == nil {
+		t.Fatal("CurrentAuthorizationScope accepted drifted pointer")
+	}
+
+	driftLoadSpy := &pointerSpySelectedReader{
+		pointer:  v1Pointer,
+		snapshot: v1Snapshot,
+		onBundle: func(r *pointerSpySelectedReader) {
+			r.pointer = v2Pointer
+		},
+	}
+	driftLoadLoader, err := authorized.NewBundleEvidenceLoader(driftLoadSpy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driftLoadLoader.Load(ctx, []protocol.ResourceHandle{v1Chunk}); err == nil {
+		t.Fatal("Load accepted drifted pointer")
+	}
+}
+
+type pointerSpySelectedReader struct {
+	mu            sync.Mutex
+	pointer       protocol.ArtifactCurrentPointer
+	snapshot      repository.SelectedArtifactBundle
+	pointerReads  int
+	metadataReads int
+	bundleReads   int
+	onMetadata    func(*pointerSpySelectedReader)
+	onBundle      func(*pointerSpySelectedReader)
+}
+
+func (r *pointerSpySelectedReader) setState(pointer protocol.ArtifactCurrentPointer, snapshot repository.SelectedArtifactBundle) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pointer = pointer
+	r.snapshot = snapshot
+}
+
+func (r *pointerSpySelectedReader) ReadCurrentArtifactPointer(context.Context) (protocol.ArtifactCurrentPointer, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pointerReads++
+	return r.pointer, nil
+}
+
+func (r *pointerSpySelectedReader) ReadCurrentArtifactMetadata(context.Context) (repository.SelectedArtifactMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.metadataReads++
+	if r.onMetadata != nil {
+		r.onMetadata(r)
+	}
+	return repository.SelectedArtifactMetadata{
+		Manifest:       r.snapshot.Manifest,
+		ProjectionJSON: append([]byte(nil), r.snapshot.Files["projection.json"]...),
+	}.Clone(), nil
+}
+
+func (r *pointerSpySelectedReader) ReadCurrentArtifactBundle(context.Context) (repository.SelectedArtifactBundle, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bundleReads++
+	if r.onBundle != nil {
+		r.onBundle(r)
+	}
+	return r.snapshot.Clone(), nil
 }

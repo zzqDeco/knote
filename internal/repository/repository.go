@@ -82,6 +82,13 @@ type SelectedArtifactReader interface {
 	ReadCurrentArtifactBundle(context.Context) (SelectedArtifactBundle, error)
 }
 
+// SelectedArtifactPointerReader provides a lightweight read of the current
+// serving pointer so caches can verify bundle currency without reading
+// manifest or projection payloads on warm hits.
+type SelectedArtifactPointerReader interface {
+	ReadCurrentArtifactPointer(context.Context) (protocol.ArtifactCurrentPointer, error)
+}
+
 type Sessions interface {
 	Append(ctx context.Context, event protocol.Event) error
 	Load(ctx context.Context, sessionID string) ([]protocol.Event, error)

@@ -235,6 +235,10 @@ func readArtifactCurrentPointer(path string) (protocol.ArtifactCurrentPointer, e
 	if err != nil {
 		return protocol.ArtifactCurrentPointer{}, err
 	}
+	return decodeArtifactCurrentPointer(data)
+}
+
+func decodeArtifactCurrentPointer(data []byte) (protocol.ArtifactCurrentPointer, error) {
 	var pointer protocol.ArtifactCurrentPointer
 	if err := json.Unmarshal(data, &pointer); err != nil {
 		return protocol.ArtifactCurrentPointer{}, fmt.Errorf("decode artifact current pointer: %w", err)
@@ -252,42 +256,50 @@ type currentArtifactSelection struct {
 	bundleDir    string
 }
 
-func (s Store) readCurrentArtifactSelection(ctx context.Context) (currentArtifactSelection, error) {
+// ReadCurrentArtifactPointer validates and reads only artifacts/current.json so
+// callers can check serving-pointer currency without loading manifest or
+// projection bytes.
+func (s Store) ReadCurrentArtifactPointer(ctx context.Context) (protocol.ArtifactCurrentPointer, error) {
+	if ctx == nil {
+		return protocol.ArtifactCurrentPointer{}, fmt.Errorf("artifact current pointer read requires a context")
+	}
 	if err := ctx.Err(); err != nil {
-		return currentArtifactSelection{}, err
+		return protocol.ArtifactCurrentPointer{}, err
 	}
 	artifactsDir := filepath.Join(s.workspace, "artifacts")
 	if err := validateArtifactBundleDirectory(artifactsDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return currentArtifactSelection{}, repository.ErrArtifactCurrentNotFound
+			return protocol.ArtifactCurrentPointer{}, repository.ErrArtifactCurrentNotFound
 		}
-		return currentArtifactSelection{}, err
+		return protocol.ArtifactCurrentPointer{}, err
 	}
 	pointerPath := filepath.Join(artifactsDir, "current.json")
 	pointerInfo, err := os.Lstat(pointerPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return currentArtifactSelection{}, repository.ErrArtifactCurrentNotFound
+			return protocol.ArtifactCurrentPointer{}, repository.ErrArtifactCurrentNotFound
 		}
-		return currentArtifactSelection{}, err
+		return protocol.ArtifactCurrentPointer{}, err
 	}
 	if pointerInfo.Mode()&os.ModeSymlink != 0 || !pointerInfo.Mode().IsRegular() {
-		return currentArtifactSelection{}, fmt.Errorf("artifact current pointer is not a regular file")
+		return protocol.ArtifactCurrentPointer{}, fmt.Errorf("artifact current pointer is not a regular file")
 	}
 	pointerData, err := os.ReadFile(pointerPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return currentArtifactSelection{}, repository.ErrArtifactCurrentNotFound
+			return protocol.ArtifactCurrentPointer{}, repository.ErrArtifactCurrentNotFound
 		}
+		return protocol.ArtifactCurrentPointer{}, err
+	}
+	return decodeArtifactCurrentPointer(pointerData)
+}
+
+func (s Store) readCurrentArtifactSelection(ctx context.Context) (currentArtifactSelection, error) {
+	pointer, err := s.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
 		return currentArtifactSelection{}, err
 	}
-	var pointer protocol.ArtifactCurrentPointer
-	if err := json.Unmarshal(pointerData, &pointer); err != nil {
-		return currentArtifactSelection{}, fmt.Errorf("decode artifact current pointer: %w", err)
-	}
-	if err := pointer.Validate(); err != nil {
-		return currentArtifactSelection{}, fmt.Errorf("validate artifact current pointer: %w", err)
-	}
+	artifactsDir := filepath.Join(s.workspace, "artifacts")
 	bundlesDir := filepath.Join(artifactsDir, "bundles")
 	if err := validateArtifactBundleDirectory(bundlesDir); err != nil {
 		return currentArtifactSelection{}, err

@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"unicode"
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/catalog"
@@ -784,4 +786,511 @@ func TestHybridMultiChunkDocumentNarrowsSupportingChunkToMatchedSeed(t *testing.
 		strings.Contains(got, "CHUNK_TWO_MARKER_2222") {
 		t.Fatalf("supporting chunk did not narrow exclusively to matched chunk 3: %q", got)
 	}
+}
+
+func TestHybridEnginePointerCacheHitsAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	workspace := buildWorkspaceFromSources(t, ctx, map[string]string{
+		"sources/alpha.md": "# Alpha\n\npointer cache alpha signal\n",
+	})
+	store := local.New(workspace)
+	v1Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Bundle, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustWriteSource(t, workspace, "alpha.md", "# Alpha V2\n\npointer cache beta updated signal\n")
+	svc := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+	})
+	if _, err := svc.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v2Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Bundle, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spy := &hybridPointerSpyReader{
+		pointer:  v1Pointer,
+		snapshot: v1Bundle,
+	}
+	engine, err := hybrid.New(hybrid.Options{Reader: spy})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth := protocol.AuthorizationContext{
+		Version: protocol.SecurityContractVersion, TenantID: scope.TenantID, KnowledgeBaseID: scope.KnowledgeBaseID,
+		PrincipalID: "alice", SessionID: "sess_ptr", RequestID: "req_ptr_1",
+		AuthorizationModelID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IdentityWatermark: "id_v1",
+		ACLWatermark: v1Bundle.Manifest.AuthorizationVersion, Consistency: protocol.ConsistencyHigherConsistency,
+	}
+
+	// Cold Discover: reads pointer twice (before + verify) and bundle once, zero metadata reads.
+	discovered1, err := engine.Discover(ctx, kag.DiscoverRequest{
+		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spy.pointerReads != 2 || spy.metadataReads != 0 || spy.bundleReads != 1 {
+		t.Fatalf("after cold Discover: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+
+	// Warm Discover + Retrieve: reads pointer only, zero metadata/bundle reads.
+	if _, err := engine.Discover(ctx, kag.DiscoverRequest{
+		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retrieved1, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+		Authorization: auth, Query: "alpha signal", AllowedResources: discovered1.Resources, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(retrieved1.Candidates) != 1 {
+		t.Fatalf("v1 candidates = %+v, want 1", retrieved1.Candidates)
+	}
+	if spy.pointerReads != 4 || spy.metadataReads != 0 || spy.bundleReads != 1 {
+		t.Fatalf("after warm Discover+Retrieve: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+
+	// Pointer swap invalidates cache cleanly and serves v2.
+	spy.setState(v2Pointer, v2Bundle)
+	auth.ACLWatermark = v2Bundle.Manifest.AuthorizationVersion
+	discovered2, err := engine.Discover(ctx, kag.DiscoverRequest{
+		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if discovered2.Resources[0].Versions.Projection != v2Pointer.ProjectionVersion {
+		t.Fatalf("post-swap projection = %q, want %q", discovered2.Resources[0].Versions.Projection, v2Pointer.ProjectionVersion)
+	}
+	if spy.pointerReads != 6 || spy.metadataReads != 0 || spy.bundleReads != 2 {
+		t.Fatalf("after post-swap Discover: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+	retrieved2, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+		Authorization: auth, Query: "beta updated", AllowedResources: discovered2.Resources, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(retrieved2.Candidates) != 1 {
+		t.Fatalf("v2 candidates = %+v, want 1", retrieved2.Candidates)
+	}
+	if spy.pointerReads != 7 || spy.metadataReads != 0 || spy.bundleReads != 2 {
+		t.Fatalf("after warm v2 Retrieve: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
+	}
+}
+
+func TestHybridEnginePointerFailClosedOnDriftAndMismatch(t *testing.T) {
+	ctx := context.Background()
+	workspace := buildWorkspaceFromSources(t, ctx, map[string]string{
+		"sources/a.md": "# A\n\nfirst\n",
+	})
+	store := local.New(workspace)
+	v1Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Bundle, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustWriteSource(t, workspace, "a.md", "# A\n\nsecond\n")
+	svc := versioned.New(versioned.Options{
+		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+	})
+	if _, err := svc.Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v2Pointer, err := store.ReadCurrentArtifactPointer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auth := protocol.AuthorizationContext{
+		Version: protocol.SecurityContractVersion, TenantID: scope.TenantID, KnowledgeBaseID: scope.KnowledgeBaseID,
+		PrincipalID: "alice", SessionID: "sess_drift", RequestID: "req_drift",
+		AuthorizationModelID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IdentityWatermark: "id_v1",
+		ACLWatermark: v1Bundle.Manifest.AuthorizationVersion, Consistency: protocol.ConsistencyHigherConsistency,
+	}
+	discoverReq := kag.DiscoverRequest{
+		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
+	}
+
+	// Invalid pointer -> ErrInvalidGraphBinding.
+	invalidEngine, err := hybrid.New(hybrid.Options{
+		Reader: &hybridPointerSpyReader{pointer: protocol.ArtifactCurrentPointer{}, snapshot: v1Bundle},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invalidEngine.Discover(ctx, discoverReq); !errors.Is(err, kag.ErrInvalidGraphBinding) {
+		t.Fatalf("invalid pointer Discover err = %v, want ErrInvalidGraphBinding", err)
+	}
+
+	// Pointer vs bundle projection mismatch -> ErrInvalidGraphBinding.
+	mismatchEngine, err := hybrid.New(hybrid.Options{
+		Reader: &hybridPointerSpyReader{pointer: v2Pointer, snapshot: v1Bundle},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mismatchEngine.Discover(ctx, discoverReq); !errors.Is(err, kag.ErrInvalidGraphBinding) {
+		t.Fatalf("mismatch Discover err = %v, want ErrInvalidGraphBinding", err)
+	}
+
+	// Pointer drift during bundle read -> ErrInvalidGraphBinding.
+	driftEngine, err := hybrid.New(hybrid.Options{
+		Reader: &hybridPointerSpyReader{
+			pointer:  v1Pointer,
+			snapshot: v1Bundle,
+			onBundle: func(r *hybridPointerSpyReader) {
+				r.pointer = v2Pointer
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driftEngine.Discover(ctx, discoverReq); !errors.Is(err, kag.ErrInvalidGraphBinding) {
+		t.Fatalf("drifted pointer Discover err = %v, want ErrInvalidGraphBinding", err)
+	}
+}
+
+func TestHybridInvertedIndexBM25EquivalenceAndIDFIsolation(t *testing.T) {
+	ctx := context.Background()
+	allowedSources := map[string]string{
+		"sources/doc-a.md": "# Zero Trust\n\nzero trust policy gateway architecture zero trust\n",
+		"sources/doc-b.md": "# Retrieval Engine\n\ninverted index bm25 retrieval 零信任隔离策略\n",
+		"sources/doc-c.md": "# Storage Layer\n\nimmutable bundle cache storage gateway\n",
+	}
+	pollutedSources := make(map[string]string, len(allowedSources)+20)
+	for path, body := range allowedSources {
+		pollutedSources[path] = body
+	}
+	for i := 0; i < 20; i++ {
+		pollutedSources[fmt.Sprintf("sources/denied-%02d.md", i)] = "# Secret\n\ngateway gateway inverted 零信任隔离策略 confidential\n"
+	}
+
+	cleanWS := buildWorkspaceFromSources(t, ctx, allowedSources)
+	pollutedWS := buildWorkspaceFromSources(t, ctx, pollutedSources)
+
+	setupEngine := func(workspace string) (*hybrid.Engine, protocol.AuthorizationContext, map[string]protocol.ResourceHandle, map[protocol.ResourceID]string) {
+		store := local.New(workspace)
+		engine, err := hybrid.New(hybrid.Options{Reader: store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := store.ReadCurrentArtifactBundle(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth := protocol.AuthorizationContext{
+			Version: protocol.SecurityContractVersion, TenantID: scope.TenantID, KnowledgeBaseID: scope.KnowledgeBaseID,
+			PrincipalID: "alice", SessionID: "sess_bm25", RequestID: "req_bm25",
+			AuthorizationModelID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IdentityWatermark: "id_v1",
+			ACLWatermark: bundle.Manifest.AuthorizationVersion, Consistency: protocol.ConsistencyHigherConsistency,
+		}
+		discovered, err := engine.Discover(ctx, kag.DiscoverRequest{
+			Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byID := make(map[protocol.ResourceID]protocol.ResourceHandle, len(discovered.Resources))
+		for _, h := range discovered.Resources {
+			byID[h.ResourceID] = h
+		}
+		allowedBySource := make(map[string]protocol.ResourceHandle, len(allowedSources))
+		for src := range allowedSources {
+			id, err := protocol.NewStableResourceID(scope.TenantID, scope.KnowledgeBaseID, protocol.ResourceChunk, src+"#chunk:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle, ok := byID[id]
+			if !ok {
+				t.Fatalf("missing chunk handle for %s", src)
+			}
+			allowedBySource[src] = handle
+		}
+		texts := make(map[protocol.ResourceID]string)
+		for _, line := range strings.Split(strings.TrimSpace(string(bundle.Files["chunks.jsonl"])), "\n") {
+			if line == "" {
+				continue
+			}
+			var chunk protocol.Chunk
+			if err := json.Unmarshal([]byte(line), &chunk); err != nil {
+				t.Fatal(err)
+			}
+			texts[protocol.ResourceID(chunk.ChunkID)] = chunk.Text
+		}
+		return engine, auth, allowedBySource, texts
+	}
+
+	cleanEngine, cleanAuth, cleanHandles, cleanTexts := setupEngine(cleanWS)
+	pollutedEngine, pollutedAuth, pollutedHandles, _ := setupEngine(pollutedWS)
+
+	orderedHandles := func(m map[string]protocol.ResourceHandle, keys ...string) []protocol.ResourceHandle {
+		handles := make([]protocol.ResourceHandle, 0, len(keys))
+		for _, k := range keys {
+			handles = append(handles, m[k])
+		}
+		for i := 0; i < len(handles); i++ {
+			for j := i + 1; j < len(handles); j++ {
+				if handles[j].ResourceID < handles[i].ResourceID {
+					handles[i], handles[j] = handles[j], handles[i]
+				}
+			}
+		}
+		return handles
+	}
+
+	subsets := [][]string{
+		{"sources/doc-a.md"},
+		{"sources/doc-a.md", "sources/doc-c.md"},
+		{"sources/doc-a.md", "sources/doc-b.md", "sources/doc-c.md"},
+	}
+	queries := []string{
+		"gateway",
+		"zero trust gateway",
+		"零信任隔离策略 inverted",
+		"nonexistent_term_xyz",
+	}
+
+	for _, subset := range subsets {
+		cleanAllowed := orderedHandles(cleanHandles, subset...)
+		pollutedAllowed := orderedHandles(pollutedHandles, subset...)
+		for _, query := range queries {
+			cleanRes, err := cleanEngine.Retrieve(ctx, kag.RetrieveRequest{
+				Authorization: cleanAuth, Query: query, AllowedResources: cleanAllowed, Limit: 20,
+			})
+			if err != nil {
+				t.Fatalf("clean Retrieve(%q): %v", query, err)
+			}
+			pollutedRes, err := pollutedEngine.Retrieve(ctx, kag.RetrieveRequest{
+				Authorization: pollutedAuth, Query: query, AllowedResources: pollutedAllowed, Limit: 20,
+			})
+			if err != nil {
+				t.Fatalf("polluted Retrieve(%q): %v", query, err)
+			}
+
+			refScores := referenceLinearScopedBM25(query, cleanAllowed, cleanTexts)
+			if len(cleanRes.Candidates) != len(refScores) {
+				t.Fatalf("subset=%v query=%q candidates=%d want=%d", subset, query, len(cleanRes.Candidates), len(refScores))
+			}
+			if len(pollutedRes.Candidates) != len(cleanRes.Candidates) {
+				t.Fatalf("subset=%v query=%q polluted candidates=%d clean=%d", subset, query, len(pollutedRes.Candidates), len(cleanRes.Candidates))
+			}
+			for i, cand := range cleanRes.Candidates {
+				wantScore := refScores[cand.Resource.ResourceID]
+				if math.Float64bits(cand.Score) != math.Float64bits(wantScore) {
+					t.Fatalf("subset=%v query=%q id=%s score=%v (%x) != ref=%v (%x)",
+						subset, query, cand.Resource.ResourceID,
+						cand.Score, math.Float64bits(cand.Score), wantScore, math.Float64bits(wantScore))
+				}
+				pCand := pollutedRes.Candidates[i]
+				if pCand.Resource.ResourceID != cand.Resource.ResourceID ||
+					math.Float64bits(pCand.Score) != math.Float64bits(cand.Score) {
+					t.Fatalf("unauthorized IDF leakage for subset=%v query=%q: clean=%+v polluted=%+v",
+						subset, query, cand, pCand)
+				}
+			}
+		}
+	}
+}
+
+func referenceLinearScopedBM25(
+	query string,
+	allowed []protocol.ResourceHandle,
+	texts map[protocol.ResourceID]string,
+) map[protocol.ResourceID]float64 {
+	tokenize := func(text string) []string {
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		var tokens []string
+		var latin []rune
+		var prevHan rune
+		hasHan := false
+		flushLatin := func() {
+			if len(latin) > 0 {
+				tokens = append(tokens, string(latin))
+				latin = latin[:0]
+			}
+		}
+		resetHan := func() {
+			prevHan = 0
+			hasHan = false
+		}
+		for _, r := range text {
+			switch {
+			case unicode.Is(unicode.Han, r):
+				flushLatin()
+				tokens = append(tokens, string(r))
+				if hasHan {
+					tokens = append(tokens, string([]rune{prevHan, r}))
+				}
+				prevHan = r
+				hasHan = true
+			case unicode.IsLetter(r) || unicode.IsDigit(r):
+				resetHan()
+				latin = append(latin, unicode.ToLower(r))
+			default:
+				flushLatin()
+				resetHan()
+			}
+		}
+		flushLatin()
+		return tokens
+	}
+
+	rawQ := tokenize(query)
+	seenQ := make(map[string]struct{}, len(rawQ))
+	qTerms := make([]string, 0, len(rawQ))
+	for _, tok := range rawQ {
+		if _, ok := seenQ[tok]; !ok {
+			seenQ[tok] = struct{}{}
+			qTerms = append(qTerms, tok)
+		}
+	}
+	if len(qTerms) == 0 || len(allowed) == 0 {
+		return nil
+	}
+
+	type docInfo struct {
+		tf     map[string]int
+		length int
+	}
+	docs := make(map[protocol.ResourceID]docInfo, len(allowed))
+	totalLen := 0
+	for _, h := range allowed {
+		toks := tokenize(texts[h.ResourceID])
+		tf := make(map[string]int, len(toks))
+		for _, tok := range toks {
+			tf[tok]++
+		}
+		docs[h.ResourceID] = docInfo{tf: tf, length: len(toks)}
+		totalLen += len(toks)
+	}
+	if totalLen == 0 {
+		return nil
+	}
+	docCount := len(allowed)
+	avgdl := float64(totalLen) / float64(docCount)
+
+	df := make(map[string]int, len(qTerms))
+	for _, h := range allowed {
+		d := docs[h.ResourceID]
+		if d.length == 0 {
+			continue
+		}
+		for _, term := range qTerms {
+			if d.tf[term] > 0 {
+				df[term]++
+			}
+		}
+	}
+	idf := make(map[string]float64, len(qTerms))
+	for _, term := range qTerms {
+		if freq := df[term]; freq > 0 {
+			idf[term] = math.Log(1.0 + (float64(docCount)-float64(freq)+0.5)/(float64(freq)+0.5))
+		}
+	}
+	if len(idf) == 0 {
+		return nil
+	}
+
+	const k1, b = 1.2, 0.75
+	scores := make(map[protocol.ResourceID]float64, len(allowed))
+	for _, h := range allowed {
+		d := docs[h.ResourceID]
+		if d.length == 0 {
+			continue
+		}
+		lengthNorm := k1 * (1.0 - b + b*(float64(d.length)/avgdl))
+		var raw float64
+		for _, term := range qTerms {
+			tf := d.tf[term]
+			termIDF := idf[term]
+			if tf == 0 || termIDF == 0 {
+				continue
+			}
+			tfFloat := float64(tf)
+			raw += termIDF * (tfFloat * (k1 + 1.0)) / (tfFloat + lengthNorm)
+		}
+		if raw > 0 {
+			scores[h.ResourceID] = raw / (raw + 1.0)
+		}
+	}
+	return scores
+}
+
+type hybridPointerSpyReader struct {
+	mu            sync.Mutex
+	pointer       protocol.ArtifactCurrentPointer
+	snapshot      repository.SelectedArtifactBundle
+	pointerReads  int
+	metadataReads int
+	bundleReads   int
+	onBundle      func(*hybridPointerSpyReader)
+}
+
+func (r *hybridPointerSpyReader) setState(pointer protocol.ArtifactCurrentPointer, snapshot repository.SelectedArtifactBundle) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pointer = pointer
+	r.snapshot = snapshot
+}
+
+func (r *hybridPointerSpyReader) ReadCurrentArtifactPointer(context.Context) (protocol.ArtifactCurrentPointer, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pointerReads++
+	return r.pointer, nil
+}
+
+func (r *hybridPointerSpyReader) ReadCurrentArtifactMetadata(context.Context) (repository.SelectedArtifactMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.metadataReads++
+	return repository.SelectedArtifactMetadata{
+		Manifest:       r.snapshot.Manifest,
+		ProjectionJSON: append([]byte(nil), r.snapshot.Files["projection.json"]...),
+	}.Clone(), nil
+}
+
+func (r *hybridPointerSpyReader) ReadCurrentArtifactBundle(context.Context) (repository.SelectedArtifactBundle, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bundleReads++
+	if r.onBundle != nil {
+		r.onBundle(r)
+	}
+	return r.snapshot.Clone(), nil
 }
