@@ -3,6 +3,20 @@
 This project follows semantic versioning. GitHub Releases remains the source of
 truth for published tags and binary assets.
 
+## [0.4.1] - 2026-12-11
+
+### Fixed
+
+- **Authorized Supporting Chunk Delivery in Evidence-First & Citations**: Added
+  `supporting_evidence` to `protocol.EvidencePackage` (`ValidateFor` +
+  `NewProtectedContentBinding`), resolved authorized backing `ResourceChunk`
+  items (narrowed to the traversal seed Statement's matched chunks for
+  multi-chunk documents) inside `internal/knowledge/authorized`, preserved
+  them across `QueryCache` revalidation and `knote_open_citation`, and wired
+  `internal/gateway` and `knote retrieve` so body-only queries on `# H1`
+  Markdown documents return full matching chunk excerpts alongside the
+  terminal Document Entity title without relaxing zero-trust boundaries.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added

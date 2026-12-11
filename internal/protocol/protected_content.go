@@ -111,6 +111,9 @@ func NewProtectedContentBinding(auth AuthorizationContext, packages ...EvidenceP
 		for _, item := range evidencePackage.Items {
 			roots = append(roots, item.Resource)
 		}
+		for _, supportItem := range evidencePackage.SupportingEvidence {
+			roots = append(roots, supportItem.Resource)
+		}
 		for _, decision := range evidencePackage.Decisions {
 			resources = append(resources, ProtectedResourceBinding{
 				Resource:              decision.Resource,

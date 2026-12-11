@@ -25,6 +25,8 @@ const (
 	defaultEvidenceLimit         = 8
 	maxPrimitiveLimit            = 100
 	defaultMaxDiscoveryResources = kag.MaxRetrieveAllowedResources
+	maxSupportingChunksPerItem   = 4
+	maxSupportingChunksTotal     = 16
 )
 
 type EvidenceLoader interface {
@@ -80,6 +82,7 @@ type EvidenceResult struct {
 
 type resolvedAuthorizedEvidence struct {
 	items          []protocol.EvidenceItem
+	supporting     []protocol.EvidenceItem
 	traversalPaths []traversalPath
 	traversalPlan  traversalPlanDigest
 	checked        checkedEvidence
@@ -183,7 +186,9 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 	if checkedAt.IsZero() {
 		return EvidenceResult{}, fmt.Errorf("authorized query final evidence check returned a zero timestamp")
 	}
-	evidencePackage, err := buildEvidencePackage(request.Authorization, resolved.items, resolved.checked, checkedAt)
+	evidencePackage, err := buildEvidencePackageWithSupporting(
+		request.Authorization, resolved.items, resolved.supporting, resolved.checked, checkedAt,
+	)
 	if err != nil {
 		return EvidenceResult{}, fmt.Errorf("authorized query evidence package: %w", err)
 	}
@@ -273,7 +278,9 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 	if checkedAt.IsZero() {
 		return QueryResult{}, fmt.Errorf("authorized query final evidence check returned a zero timestamp")
 	}
-	evidencePackage, err := buildEvidencePackage(request.Authorization, resolved.items, resolved.checked, checkedAt)
+	evidencePackage, err := buildEvidencePackageWithSupporting(
+		request.Authorization, resolved.items, resolved.supporting, resolved.checked, checkedAt,
+	)
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("authorized query evidence package: %w", err)
 	}
@@ -415,12 +422,209 @@ func (s *Service) resolveAuthorizedEvidence(
 		}
 		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query final evidence check: %w", err)
 	}
+	supporting, err := s.resolveSupportingEvidence(
+		queryContext, authorization, items, traversalPaths, checked, budget,
+	)
+	if err != nil {
+		return resolvedAuthorizedEvidence{}, err
+	}
 	return resolvedAuthorizedEvidence{
 		items:          items,
+		supporting:     supporting,
 		traversalPaths: traversalPaths,
 		traversalPlan:  traversalPlan,
 		checked:        checked,
 	}, nil
+}
+
+func (s *Service) resolveSupportingEvidence(
+	ctx context.Context,
+	authorization protocol.AuthorizationContext,
+	items []protocol.EvidenceItem,
+	traversalPaths []traversalPath,
+	checked checkedEvidence,
+	budget *traversalBudget,
+) ([]protocol.EvidenceItem, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	itemByID := make(map[protocol.ResourceID]protocol.EvidenceItem, len(items))
+	for _, item := range items {
+		itemByID[item.Resource.ResourceID] = item
+	}
+	allowedDecisions := make(map[protocol.ResourceID]protocol.ResourceHandle, len(checked.handles))
+	for _, handle := range checked.handles {
+		if decision, ok := checked.objects[handle.AuthorizationID]; ok && decision.allowed {
+			allowedDecisions[handle.ResourceID] = handle
+		}
+	}
+
+	chunkHandles := make([]protocol.ResourceHandle, 0)
+	seenChunks := make(map[protocol.ResourceID]struct{})
+	for index, item := range items {
+		if item.Resource.Type == protocol.ResourceChunk {
+			continue
+		}
+		itemChunks, err := extractAuthorizedItemChunkHandles(item, itemByID, allowedDecisions)
+		if err != nil {
+			return nil, err
+		}
+		if len(itemChunks) == 0 {
+			continue
+		}
+		if len(itemChunks) > 1 && index < len(traversalPaths) && len(traversalPaths[index].resources) > 1 {
+			seed := traversalPaths[index].resources[0]
+			itemChunks, err = s.narrowSupportingChunksBySeed(
+				ctx, authorization, seed, item.Resource.ResourceID, itemChunks, itemByID, budget,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+		perItemAdded := 0
+		for _, handle := range itemChunks {
+			if perItemAdded >= maxSupportingChunksPerItem || len(chunkHandles) >= maxSupportingChunksTotal {
+				break
+			}
+			if _, exists := seenChunks[handle.ResourceID]; exists {
+				continue
+			}
+			seenChunks[handle.ResourceID] = struct{}{}
+			chunkHandles = append(chunkHandles, handle)
+			perItemAdded++
+		}
+		if len(chunkHandles) >= maxSupportingChunksTotal {
+			break
+		}
+	}
+	if len(chunkHandles) == 0 {
+		return nil, nil
+	}
+	if budget != nil {
+		if err := budget.check(); err != nil {
+			return nil, err
+		}
+	}
+	supporting, err := s.loadExact(ctx, authorization, chunkHandles)
+	if err != nil {
+		if budget != nil {
+			return nil, traversalExternalCallError(budget, err)
+		}
+		return nil, fmt.Errorf("authorized query load supporting evidence: %w", err)
+	}
+	if err := validateLoadedSupportingItems(supporting, allowedDecisions); err != nil {
+		return nil, err
+	}
+	return supporting, nil
+}
+
+func extractAuthorizedItemChunkHandles(
+	item protocol.EvidenceItem,
+	itemByID map[protocol.ResourceID]protocol.EvidenceItem,
+	allowedDecisions map[protocol.ResourceID]protocol.ResourceHandle,
+) ([]protocol.ResourceHandle, error) {
+	chunks := make([]protocol.ResourceHandle, 0)
+	seen := make(map[protocol.ResourceID]struct{})
+	for _, support := range item.Supports {
+		for _, evidence := range support.Evidence {
+			if evidence.Type != protocol.ResourceChunk {
+				continue
+			}
+			if _, inItems := itemByID[evidence.ResourceID]; inItems {
+				continue
+			}
+			if _, dup := seen[evidence.ResourceID]; dup {
+				continue
+			}
+			allowed, ok := allowedDecisions[evidence.ResourceID]
+			if !ok || allowed != evidence {
+				return nil, fmt.Errorf("supporting chunk %s is not authorized", evidence.ResourceID)
+			}
+			seen[evidence.ResourceID] = struct{}{}
+			chunks = append(chunks, evidence)
+		}
+	}
+	return chunks, nil
+}
+
+func (s *Service) narrowSupportingChunksBySeed(
+	ctx context.Context,
+	authorization protocol.AuthorizationContext,
+	seed protocol.ResourceHandle,
+	terminalID protocol.ResourceID,
+	itemChunks []protocol.ResourceHandle,
+	itemByID map[protocol.ResourceID]protocol.EvidenceItem,
+	budget *traversalBudget,
+) ([]protocol.ResourceHandle, error) {
+	if seed.ResourceID == terminalID || seed.Type != protocol.ResourceEntity {
+		return itemChunks, nil
+	}
+	seedItem, ok := itemByID[seed.ResourceID]
+	if !ok {
+		if budget != nil {
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
+		}
+		loadedSeed, err := s.loadExact(ctx, authorization, []protocol.ResourceHandle{seed})
+		if err != nil {
+			if budget != nil {
+				return nil, traversalExternalCallError(budget, err)
+			}
+			return nil, fmt.Errorf("authorized query load traversal seed: %w", err)
+		}
+		seedItem = loadedSeed[0]
+		itemByID[seed.ResourceID] = seedItem
+	}
+	seedChunkIDs := make(map[protocol.ResourceID]struct{})
+	for _, support := range seedItem.Supports {
+		for _, evidence := range support.Evidence {
+			if evidence.Type == protocol.ResourceChunk {
+				seedChunkIDs[evidence.ResourceID] = struct{}{}
+			}
+		}
+	}
+	if len(seedChunkIDs) == 0 {
+		return itemChunks, nil
+	}
+	narrowed := make([]protocol.ResourceHandle, 0, len(itemChunks))
+	for _, handle := range itemChunks {
+		if _, match := seedChunkIDs[handle.ResourceID]; match {
+			narrowed = append(narrowed, handle)
+		}
+	}
+	if len(narrowed) == 0 {
+		return itemChunks, nil
+	}
+	return narrowed, nil
+}
+
+func validateLoadedSupportingItems(
+	supporting []protocol.EvidenceItem,
+	allowedDecisions map[protocol.ResourceID]protocol.ResourceHandle,
+) error {
+	for _, chunkItem := range supporting {
+		if chunkItem.Resource.Type != protocol.ResourceChunk {
+			return fmt.Errorf("supporting resource %s must have type %q", chunkItem.Resource.ResourceID, protocol.ResourceChunk)
+		}
+		allowedChunk, ok := allowedDecisions[chunkItem.Resource.ResourceID]
+		if !ok || allowedChunk != chunkItem.Resource {
+			return fmt.Errorf("supporting chunk %s is not authorized", chunkItem.Resource.ResourceID)
+		}
+		for _, support := range chunkItem.Supports {
+			allowedSup, ok := allowedDecisions[support.Resource.ResourceID]
+			if !ok || allowedSup != support.Resource {
+				return fmt.Errorf("supporting chunk %s support %s is not authorized", chunkItem.Resource.ResourceID, support.Resource.ResourceID)
+			}
+			for _, ev := range support.Evidence {
+				allowedEv, ok := allowedDecisions[ev.ResourceID]
+				if !ok || allowedEv != ev {
+					return fmt.Errorf("supporting chunk %s evidence %s is not authorized", chunkItem.Resource.ResourceID, ev.ResourceID)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) discoverAuthorizedResources(
@@ -611,6 +815,22 @@ func (s *Service) revalidateCached(
 	if !ok {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
+	var loadedSupporting []protocol.EvidenceItem
+	if len(cached.Evidence.SupportingEvidence) > 0 {
+		supportingHandles := make([]protocol.ResourceHandle, len(cached.Evidence.SupportingEvidence))
+		for index, item := range cached.Evidence.SupportingEvidence {
+			supportingHandles[index] = item.Resource
+		}
+		rawSupporting, err := s.loadExact(ctx, request.Authorization, supportingHandles)
+		if err != nil {
+			return QueryResult{}, ErrProtectedContentUnavailable
+		}
+		reloadedSupporting, ok := reloadSelectedEvidenceItems(rawSupporting, cached.Evidence.SupportingEvidence)
+		if !ok {
+			return QueryResult{}, ErrProtectedContentUnavailable
+		}
+		loadedSupporting = reloadedSupporting
+	}
 	checked, err := s.checkCachedDecisionBindings(
 		ctx, request.Authorization, "cache-final", bindings, budget,
 	)
@@ -621,7 +841,9 @@ func (s *Service) revalidateCached(
 	if checkedAt.IsZero() {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
-	evidencePackage, err := buildEvidencePackage(request.Authorization, loaded, checked, checkedAt)
+	evidencePackage, err := buildEvidencePackageWithSupporting(
+		request.Authorization, loaded, loadedSupporting, checked, checkedAt,
+	)
 	if err != nil {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
@@ -742,6 +964,16 @@ func buildEvidencePackage(
 	checked checkedEvidence,
 	checkedAt time.Time,
 ) (protocol.EvidencePackage, error) {
+	return buildEvidencePackageWithSupporting(authorization, items, nil, checked, checkedAt)
+}
+
+func buildEvidencePackageWithSupporting(
+	authorization protocol.AuthorizationContext,
+	items []protocol.EvidenceItem,
+	supporting []protocol.EvidenceItem,
+	checked checkedEvidence,
+	checkedAt time.Time,
+) (protocol.EvidencePackage, error) {
 	decisions := make([]protocol.AuthorizationDecision, len(checked.handles))
 	for index, resource := range checked.handles {
 		result := checked.objects[resource.AuthorizationID]
@@ -787,6 +1019,7 @@ func buildEvidencePackage(
 		ProjectionVersion:     checked.projection,
 		VisibilityFingerprint: fingerprint,
 		Items:                 cloneEvidenceItems(items),
+		SupportingEvidence:    cloneEvidenceItems(supporting),
 		Decisions:             decisions,
 	}
 	if err := result.ValidateFor(authorization); err != nil {
@@ -836,16 +1069,19 @@ func (s *Service) OpenCitation(
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	var cited *protocol.EvidenceItem
-	for index := range evidencePackage.Items {
-		if evidencePackage.Items[index].Citation.Handle != citationHandle {
-			continue
+	findCited := func(items []protocol.EvidenceItem) bool {
+		for index := range items {
+			if items[index].Citation.Handle != citationHandle {
+				continue
+			}
+			if cited != nil {
+				return false
+			}
+			cited = &items[index]
 		}
-		if cited != nil {
-			return protocol.EvidenceItem{}, ErrCitationUnavailable
-		}
-		cited = &evidencePackage.Items[index]
+		return true
 	}
-	if cited == nil {
+	if !findCited(evidencePackage.Items) || !findCited(evidencePackage.SupportingEvidence) || cited == nil {
 		return protocol.EvidenceItem{}, ErrCitationUnavailable
 	}
 	bindings, err := cachedDecisionBindings(current, evidencePackage)
