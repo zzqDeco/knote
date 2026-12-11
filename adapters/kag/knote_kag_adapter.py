@@ -1571,9 +1571,9 @@ def validate_traversal_limits(value: Any, start_count: int) -> dict[str, int]:
         raise AdapterRequestError(
             f"{field}.max_candidates_per_hop exceeds provider limit"
         )
-    if not start_count <= limits["max_total_resources"] <= 2048:
+    if not start_count <= limits["max_total_resources"] <= 10_000:
         raise AdapterRequestError(f"{field}.max_total_resources is invalid")
-    if not 1 <= limits["max_batch_checks"] <= 128:
+    if not 1 <= limits["max_batch_checks"] <= 512:
         raise AdapterRequestError(f"{field}.max_batch_checks is invalid")
     if not 1 <= limits["max_wall_clock_millis"] <= 30_000:
         raise AdapterRequestError(f"{field}.max_wall_clock_millis is invalid")

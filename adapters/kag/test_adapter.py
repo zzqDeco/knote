@@ -4305,6 +4305,24 @@ def create(context):
             self.assertEqual(corpus[0]["id"], "remote-1")
             self.assertEqual(corpus[0]["source_path"], "remote/source.md")
 
+    def test_validate_traversal_limits_ceilings(self) -> None:
+        base = {
+            "max_depth": 3,
+            "max_frontier_width": 32,
+            "max_candidates_per_hop": 32,
+            "max_total_resources": 10_000,
+            "max_batch_checks": 512,
+            "max_wall_clock_millis": 15_000,
+        }
+        parsed = adapter.validate_traversal_limits(base, start_count=1)
+        self.assertEqual(parsed["max_total_resources"], 10_000)
+        self.assertEqual(parsed["max_batch_checks"], 512)
+
+        with self.assertRaises(adapter.AdapterRequestError):
+            adapter.validate_traversal_limits({**base, "max_total_resources": 10_001}, start_count=1)
+        with self.assertRaises(adapter.AdapterRequestError):
+            adapter.validate_traversal_limits({**base, "max_batch_checks": 513}, start_count=1)
+
 
 if __name__ == "__main__":
     unittest.main()
