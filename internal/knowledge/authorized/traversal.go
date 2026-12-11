@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
@@ -26,14 +27,15 @@ var (
 // TraversalConfig is trusted service configuration. It is deliberately not
 // part of QueryRequest or any user/tool-facing input contract.
 type TraversalConfig struct {
-	Enabled          bool
-	PredicateSources []protocol.ClaimPredicateSourceKey
-	ResourceKinds    []protocol.GraphResourceKind
-	Direction        protocol.TraversalDirection
-	Fields           []protocol.GraphField
-	Filters          []protocol.GraphFilter
-	Order            []protocol.GraphOrder
-	Limits           protocol.TraversalLimits
+	Enabled               bool
+	BatchCheckConcurrency int
+	PredicateSources      []protocol.ClaimPredicateSourceKey
+	ResourceKinds         []protocol.GraphResourceKind
+	Direction             protocol.TraversalDirection
+	Fields                []protocol.GraphField
+	Filters               []protocol.GraphFilter
+	Order                 []protocol.GraphOrder
+	Limits                protocol.TraversalLimits
 }
 
 // TraversalPhase is a fixed, content-free authorization stage name suitable
@@ -75,14 +77,15 @@ type TraversalReport struct {
 }
 
 type traversalConfig struct {
-	enabled          bool
-	predicateSources []protocol.ClaimPredicateSourceKey
-	resourceKinds    []protocol.GraphResourceKind
-	direction        protocol.TraversalDirection
-	fields           []protocol.GraphField
-	filters          []protocol.GraphFilter
-	order            []protocol.GraphOrder
-	limits           protocol.TraversalLimits
+	enabled               bool
+	batchCheckConcurrency int
+	predicateSources      []protocol.ClaimPredicateSourceKey
+	resourceKinds         []protocol.GraphResourceKind
+	direction             protocol.TraversalDirection
+	fields                []protocol.GraphField
+	filters               []protocol.GraphFilter
+	order                 []protocol.GraphOrder
+	limits                protocol.TraversalLimits
 }
 
 // traversalPlanDigest is comparable so the later cache slice can add the
@@ -96,6 +99,13 @@ func (s *Service) configuredTraversalPlanDigest() traversalPlanDigest {
 func normalizeTraversalConfig(config TraversalConfig) (traversalConfig, traversalPlanDigest, error) {
 	if !config.Enabled {
 		return traversalConfig{}, traversalPlanDigest{}, nil
+	}
+	if config.BatchCheckConcurrency < 0 || config.BatchCheckConcurrency > 16 {
+		return traversalConfig{}, traversalPlanDigest{}, fmt.Errorf("authorized traversal batch check concurrency must be between 0 and 16")
+	}
+	batchCheckConcurrency := config.BatchCheckConcurrency
+	if batchCheckConcurrency == 0 {
+		batchCheckConcurrency = 1
 	}
 	if config.Direction != protocol.TraversalOutbound {
 		return traversalConfig{}, traversalPlanDigest{}, fmt.Errorf("authorized traversal supports outbound direction only")
@@ -147,14 +157,15 @@ func normalizeTraversalConfig(config TraversalConfig) (traversalConfig, traversa
 	}
 
 	normalized := traversalConfig{
-		enabled:          true,
-		predicateSources: sortedUnique(config.PredicateSources),
-		resourceKinds:    append([]protocol.GraphResourceKind(nil), descriptor.Parameters.ResourceKinds...),
-		direction:        descriptor.Parameters.Direction,
-		fields:           append([]protocol.GraphField(nil), descriptor.Parameters.Fields...),
-		filters:          cloneGraphFilters(descriptor.Parameters.Filters),
-		order:            append([]protocol.GraphOrder(nil), descriptor.Parameters.Order...),
-		limits:           descriptor.Parameters.Limits,
+		enabled:               true,
+		batchCheckConcurrency: batchCheckConcurrency,
+		predicateSources:      sortedUnique(config.PredicateSources),
+		resourceKinds:         append([]protocol.GraphResourceKind(nil), descriptor.Parameters.ResourceKinds...),
+		direction:             descriptor.Parameters.Direction,
+		fields:                append([]protocol.GraphField(nil), descriptor.Parameters.Fields...),
+		filters:               cloneGraphFilters(descriptor.Parameters.Filters),
+		order:                 append([]protocol.GraphOrder(nil), descriptor.Parameters.Order...),
+		limits:                descriptor.Parameters.Limits,
 	}
 	digest, err := digestTraversalPlanTemplate(descriptor.Parameters)
 	if err != nil {
@@ -270,11 +281,14 @@ func newTraversalBudget(
 	return budget, ctx, cancel
 }
 
-func (b *traversalBudget) recordBatchCheckLatency(startedAt time.Time) {
-	elapsed := b.now().UTC().Sub(startedAt)
+func (b *traversalBudget) recordBatchCheck(elapsed time.Duration) {
 	if elapsed > 0 {
 		b.batchCheckLatency += elapsed
 	}
+}
+
+func (b *traversalBudget) recordBatchCheckLatency(startedAt time.Time) {
+	b.recordBatchCheck(b.now().UTC().Sub(startedAt))
 }
 
 func (b *traversalBudget) recordBatchCheckFailure() {
@@ -1098,60 +1112,179 @@ func (s *Service) checkTraversalResources(
 		seen[resource.AuthorizationID] = struct{}{}
 		objects = append(objects, resource.AuthorizationID)
 	}
+	numChunks := (len(objects) + authz.MaxBatchChecks - 1) / authz.MaxBatchChecks
 	result := make(map[string]objectCheck, len(objects))
-	for start := 0; start < len(objects); start += authz.MaxBatchChecks {
+	if s.traversal.batchCheckConcurrency <= 1 || numChunks <= 1 {
+		for start := 0; start < len(objects); start += authz.MaxBatchChecks {
+			end := start + authz.MaxBatchChecks
+			if end > len(objects) {
+				end = len(objects)
+			}
+			if err := budget.reserveBatchCheck(); err != nil {
+				return nil, err
+			}
+			request, expected, err := buildTraversalBatchCheckRequest(
+				authorization, consistency, stage, start, objects[start:end],
+			)
+			if err != nil {
+				return nil, err
+			}
+			startedAt := budget.now().UTC()
+			decisions, callErr := s.authorizer.BatchCheck(ctx, request)
+			budget.recordBatchCheckLatency(startedAt)
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
+			if err := applyTraversalBatchChunkResult(
+				result, budget, authorization.AuthorizationModelID, expected, decisions, callErr,
+			); err != nil {
+				return nil, err
+			}
+		}
+		return result, budget.check()
+	}
+
+	type batchChunk struct {
+		request  authz.BatchCheckRequest
+		expected map[string]string
+	}
+	type batchOutcome struct {
+		elapsed   time.Duration
+		decisions []authz.Decision
+		err       error
+	}
+
+	chunks := make([]batchChunk, numChunks)
+	for chunkIndex := 0; chunkIndex < numChunks; chunkIndex++ {
+		if err := budget.reserveBatchCheck(); err != nil {
+			return nil, err
+		}
+		start := chunkIndex * authz.MaxBatchChecks
 		end := start + authz.MaxBatchChecks
 		if end > len(objects) {
 			end = len(objects)
 		}
-		if err := budget.reserveBatchCheck(); err != nil {
+		request, expected, err := buildTraversalBatchCheckRequest(
+			authorization, consistency, stage, start, objects[start:end],
+		)
+		if err != nil {
 			return nil, err
 		}
-		request := authz.BatchCheckRequest{
-			AuthorizationModelID: authorization.AuthorizationModelID,
-			Consistency:          consistency,
-			Checks:               make([]authz.BatchCheckItem, end-start),
+		chunks[chunkIndex] = batchChunk{request: request, expected: expected}
+	}
+
+	outcomes := make([]batchOutcome, numChunks)
+	now := budget.now
+	sem := make(chan struct{}, s.traversal.batchCheckConcurrency)
+	var wg sync.WaitGroup
+	var dispatchErr error
+dispatchLoop:
+	for chunkIndex := range chunks {
+		if err := budget.check(); err != nil {
+			dispatchErr = err
+			break
 		}
-		expected := make(map[string]string, len(request.Checks))
-		for index, object := range objects[start:end] {
-			correlationID := deterministicCorrelationID(stage, start+index, object)
-			request.Checks[index] = authz.BatchCheckItem{
-				CorrelationID: correlationID,
-				User:          "user:" + authorization.PrincipalID,
-				Relation:      authz.RelationCanView,
-				Object:        object,
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			dispatchErr = ctx.Err()
+			break dispatchLoop
+		case <-budget.context.Done():
+			dispatchErr = budget.check()
+			break dispatchLoop
+		}
+		wg.Add(1)
+		go func(idx int, req authz.BatchCheckRequest) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			startedAt := now().UTC()
+			decisions, callErr := s.authorizer.BatchCheck(ctx, req)
+			elapsed := now().UTC().Sub(startedAt)
+			outcomes[idx] = batchOutcome{
+				elapsed:   elapsed,
+				decisions: decisions,
+				err:       callErr,
 			}
-			expected[correlationID] = object
-		}
-		if err := request.Validate(); err != nil {
-			return nil, errInvalidTraversalResponse
-		}
-		startedAt := budget.now().UTC()
-		decisions, callErr := s.authorizer.BatchCheck(ctx, request)
-		budget.recordBatchCheckLatency(startedAt)
+		}(chunkIndex, chunks[chunkIndex].request)
+	}
+	wg.Wait()
+	if dispatchErr != nil {
 		if err := budget.check(); err != nil {
 			return nil, err
 		}
-		if callErr != nil {
-			if errors.Is(callErr, authz.ErrInvalidRequest) || errors.Is(callErr, authz.ErrModelMismatch) {
-				return nil, errInvalidTraversalResponse
-			}
-			budget.recordBatchCheckFailure()
-			continue
+		return nil, dispatchErr
+	}
+	for chunkIndex, chunk := range chunks {
+		outcome := outcomes[chunkIndex]
+		budget.recordBatchCheck(outcome.elapsed)
+		if err := budget.check(); err != nil {
+			return nil, err
 		}
-		chunk, ok := validateTraversalDecisions(decisions, expected, authorization.AuthorizationModelID)
-		if !ok {
-			budget.recordBatchCheckFailure()
-			continue
-		}
-		for object, checked := range chunk {
-			if !checked.allowed {
-				budget.recordPolicyDenial()
-			}
-			result[object] = checked
+		if err := applyTraversalBatchChunkResult(
+			result, budget, authorization.AuthorizationModelID, chunk.expected, outcome.decisions, outcome.err,
+		); err != nil {
+			return nil, err
 		}
 	}
 	return result, budget.check()
+}
+
+func buildTraversalBatchCheckRequest(
+	authorization protocol.AuthorizationContext,
+	consistency authz.Consistency,
+	stage string,
+	start int,
+	chunkObjects []string,
+) (authz.BatchCheckRequest, map[string]string, error) {
+	request := authz.BatchCheckRequest{
+		AuthorizationModelID: authorization.AuthorizationModelID,
+		Consistency:          consistency,
+		Checks:               make([]authz.BatchCheckItem, len(chunkObjects)),
+	}
+	expected := make(map[string]string, len(request.Checks))
+	for index, object := range chunkObjects {
+		correlationID := deterministicCorrelationID(stage, start+index, object)
+		request.Checks[index] = authz.BatchCheckItem{
+			CorrelationID: correlationID,
+			User:          "user:" + authorization.PrincipalID,
+			Relation:      authz.RelationCanView,
+			Object:        object,
+		}
+		expected[correlationID] = object
+	}
+	if err := request.Validate(); err != nil {
+		return authz.BatchCheckRequest{}, nil, errInvalidTraversalResponse
+	}
+	return request, expected, nil
+}
+
+func applyTraversalBatchChunkResult(
+	result map[string]objectCheck,
+	budget *traversalBudget,
+	modelID string,
+	expected map[string]string,
+	decisions []authz.Decision,
+	callErr error,
+) error {
+	if callErr != nil {
+		if errors.Is(callErr, authz.ErrInvalidRequest) || errors.Is(callErr, authz.ErrModelMismatch) {
+			return errInvalidTraversalResponse
+		}
+		budget.recordBatchCheckFailure()
+		return nil
+	}
+	chunk, ok := validateTraversalDecisions(decisions, expected, modelID)
+	if !ok {
+		budget.recordBatchCheckFailure()
+		return nil
+	}
+	for object, checked := range chunk {
+		if !checked.allowed {
+			budget.recordPolicyDenial()
+		}
+		result[object] = checked
+	}
+	return nil
 }
 
 func validateTraversalDecisions(

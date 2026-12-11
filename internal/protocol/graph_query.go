@@ -20,8 +20,8 @@ const (
 	MaxGraphTraversalDepth            = 8
 	MaxGraphFrontierWidth             = 256
 	MaxGraphCandidatesPerHop          = 512
-	MaxGraphTotalResources            = 2048
-	MaxGraphBatchChecks               = 128
+	MaxGraphTotalResources            = 10_000
+	MaxGraphBatchChecks               = 512
 	MaxGraphWallClockMilliseconds     = 30_000
 )
 

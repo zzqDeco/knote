@@ -812,6 +812,249 @@ func TestQueryCacheQuestionDigestIsExact(t *testing.T) {
 	}
 }
 
+func TestEvidenceCacheClonesValuesTTLEvictionAndEpochInvalidation(t *testing.T) {
+	now := time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC)
+	cache, err := newQueryCacheWithLimits(2, 2, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := queryTestDocument(queryTestModelID, "a", "projection-v1")
+	start.Type = protocol.ResourceEntity
+	start.AuthorizationID = "entity:" + string(start.ResourceID)
+	claim := queryTestDocument(queryTestOtherID, "b", "projection-v1")
+	claim.Type = protocol.ResourceClaim
+	claim.AuthorizationID = "claim:" + string(claim.ResourceID)
+	terminal := queryTestDocument(queryTestThirdID, "c", "projection-v1")
+	terminal.Type = protocol.ResourceEntity
+	terminal.AuthorizationID = "entity:" + string(terminal.ResourceID)
+	chunk := queryTestChunk(queryTestFourthID, terminal, "chunk")
+	predicate, err := protocol.NewClaimPredicateKey(string(protocol.ClaimPredicatePartOf))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeKey := func(question string) queryCacheKey {
+		return newQueryCacheKey(
+			protocol.QueryRequest{
+				Question:      question,
+				Authorization: queryTestAuthorization("alice", "req-"+question),
+			},
+			"retriever-v1", "evidence-only", 10, 4,
+			traversalPlanDigest{}, traversalPlanDigest{},
+		)
+	}
+	sampleResult := EvidenceResult{
+		Evidence: protocol.EvidencePackage{
+			Items:              []protocol.EvidenceItem{queryTestItem(terminal)},
+			SupportingEvidence: []protocol.EvidenceItem{queryTestChunkItem(chunk, terminal)},
+			Decisions: []protocol.AuthorizationDecision{{
+				Resource:              terminal,
+				AuthorizationResource: terminal,
+			}},
+		},
+		Paths: []kag.GeneratePath{{
+			Resources: []protocol.ResourceHandle{start, claim, terminal},
+			ClaimBindings: []kag.GeneratePathClaimBinding{{
+				ParentResourceID: start.ResourceID,
+				ClaimResourceID:  claim.ResourceID,
+				ObjectResourceID: terminal.ResourceID,
+				PredicateKey:     predicate,
+			}},
+		}},
+		Traversal: &TraversalReport{CompletePathCount: 1},
+	}
+
+	key1 := makeKey("q1")
+	key2 := makeKey("q2")
+	key3 := makeKey("q3")
+
+	if !cache.putEvidenceAtEpoch(cache.Epoch(), key1, sampleResult, 10*time.Second) {
+		t.Fatal("putEvidenceAtEpoch rejected valid entry")
+	}
+	if cache.putEvidenceAtEpoch(cache.Epoch(), key1, sampleResult, 0) {
+		t.Fatal("putEvidenceAtEpoch accepted zero TTL")
+	}
+	snap, ok := cache.getEvidence(key1, now.Add(10*time.Second))
+	if !ok {
+		t.Fatal("expected evidence cache hit before expiration")
+	}
+	if snap.result.Traversal != nil {
+		t.Fatal("evidence cache persisted TraversalReport")
+	}
+	// Mutate caller copy and verify cached entry is unaffected.
+	snap.result.Evidence.Items[0].Content = "mutated"
+	snap.result.Evidence.SupportingEvidence[0].Content = "mutated-chunk"
+	snap.result.Paths[0].Resources[1] = terminal
+	snap.result.Paths[0].ClaimBindings[0].ClaimResourceID = terminal.ResourceID
+	again, ok := cache.getEvidence(key1, now)
+	if !ok {
+		t.Fatal("expected hit after caller mutation")
+	}
+	if again.result.Evidence.Items[0].Content != "c" ||
+		again.result.Evidence.SupportingEvidence[0].Content != "chunk" ||
+		again.result.Paths[0].Resources[1] != claim ||
+		again.result.Paths[0].ClaimBindings[0].ClaimResourceID != claim.ResourceID {
+		t.Fatalf("caller mutation leaked into evidence cache: %+v", again.result)
+	}
+
+	// TTL expiration lazy-deletes entry.
+	if _, ok := cache.getEvidence(key1, now.Add(10*time.Second+time.Millisecond)); ok {
+		t.Fatal("expired evidence entry returned hit")
+	}
+	if cache.containsEvidenceRevision(key1, snap.revision) {
+		t.Fatal("expired evidence entry was not lazy-deleted")
+	}
+
+	// Capacity eviction via evictOldestEvidenceLocked.
+	if !cache.putEvidenceAtEpoch(cache.Epoch(), key1, sampleResult, 10*time.Second) {
+		t.Fatal("put key1 failed")
+	}
+	if !cache.putEvidenceAtEpoch(cache.Epoch(), key2, sampleResult, 10*time.Second) {
+		t.Fatal("put key2 failed")
+	}
+	if !cache.putEvidenceAtEpoch(cache.Epoch(), key3, sampleResult, 10*time.Second) {
+		t.Fatal("put key3 failed")
+	}
+	if _, ok := cache.getEvidence(key1, now); ok {
+		t.Fatal("oldest evidence entry key1 was not evicted")
+	}
+	if _, ok := cache.getEvidence(key2, now); !ok {
+		t.Fatal("key2 should remain cached")
+	}
+	if _, ok := cache.getEvidence(key3, now); !ok {
+		t.Fatal("key3 should remain cached")
+	}
+
+	// InvalidateResource covering path resource evicts matching evidence entries.
+	report, err := cache.InvalidateResource(claim.ResourceID, now.Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.RemovedEntries != 2 {
+		t.Fatalf("InvalidateResource removed=%d, want 2 evidence entries", report.RemovedEntries)
+	}
+	if cache.putEvidenceAtEpoch(cache.Epoch(), key1, sampleResult, 10*time.Second) {
+		t.Fatal("tombstoned path resource allowed cache repopulation")
+	}
+
+	// RotateEpoch clears evidenceEntries and counts them in RemovedEntries.
+	cleanResult := EvidenceResult{
+		Evidence: protocol.EvidencePackage{
+			Items:     []protocol.EvidenceItem{queryTestItem(start)},
+			Decisions: []protocol.AuthorizationDecision{{Resource: start, AuthorizationResource: start}},
+		},
+	}
+	priorEpoch := cache.Epoch()
+	if !cache.putEvidenceAtEpoch(priorEpoch, key1, cleanResult, 10*time.Second) {
+		t.Fatal("clean result put failed")
+	}
+	rotReport, err := cache.RotateEpoch(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rotReport.EpochRotated || rotReport.RemovedEntries != 1 {
+		t.Fatalf("RotateEpoch report = %+v, want EpochRotated=true RemovedEntries=1", rotReport)
+	}
+	if cache.putEvidenceAtEpoch(priorEpoch, key2, cleanResult, 10*time.Second) {
+		t.Fatal("in-flight put from prior epoch succeeded after RotateEpoch")
+	}
+}
+
+func TestEvidenceCacheConcurrentAccess(t *testing.T) {
+	now := time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC)
+	cache, err := newQueryCache(16, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
+	result := EvidenceResult{
+		Evidence: protocol.EvidencePackage{
+			Items:     []protocol.EvidenceItem{queryTestItem(document)},
+			Decisions: []protocol.AuthorizationDecision{{Resource: document, AuthorizationResource: document}},
+		},
+	}
+	revokedAt := now.Add(-time.Second)
+	var workers sync.WaitGroup
+	for worker := 0; worker < 16; worker++ {
+		workers.Add(1)
+		go func(worker int) {
+			defer workers.Done()
+			for iteration := 0; iteration < 50; iteration++ {
+				req := protocol.QueryRequest{
+					Question:      fmt.Sprintf("ev-q-%d", (worker+iteration)%12),
+					Authorization: queryTestAuthorization("alice", fmt.Sprintf("ev-req-%d-%d", worker, iteration)),
+				}
+				key := newQueryCacheKey(req, "retriever-v1", "evidence-only", 10, 4, traversalPlanDigest{}, traversalPlanDigest{})
+				epoch := cache.Epoch()
+				cache.putEvidenceAtEpoch(epoch, key, result, 15*time.Second)
+				cache.getEvidence(key, now.Add(time.Duration(iteration%20)*time.Second))
+				if iteration%12 == 0 {
+					if _, err := cache.InvalidateResource(document.ResourceID, revokedAt); err != nil {
+						t.Errorf("invalidate: %v", err)
+						return
+					}
+				}
+			}
+		}(worker)
+	}
+	workers.Wait()
+}
+
+func TestRetrieveEvidenceCacheHitSkipsDiscoveryAndReauthorizesHigherConsistency(t *testing.T) {
+	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
+	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(document)}
+	authorizer := &queryTestAuthorizer{}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
+		document.ResourceID: queryTestItem(document),
+	}}
+	cache := mustQueryCache(t, 8)
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+
+	firstAuth := queryTestAuthorization("alice", "req-ev-1")
+	firstAuth.Consistency = protocol.ConsistencyMinimizeLatency
+	first, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "cache evidence question", Authorization: firstAuth,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Evidence.Items[0].Content = "caller mutated"
+
+	secondAuth := firstAuth
+	secondAuth.SessionID = "session-ev-2"
+	secondAuth.RequestID = "req-ev-2"
+	second, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+		Question: "cache evidence question", Authorization: secondAuth,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backend.discoverCalls != 1 || backend.retrieveCalls != 1 || backend.generateCalls != 0 {
+		t.Fatalf("cache hit unexpected backend calls: discover=%d retrieve=%d generate=%d",
+			backend.discoverCalls, backend.retrieveCalls, backend.generateCalls)
+	}
+	if len(authorizer.calls) != 4 {
+		t.Fatalf("authorizer calls = %d, want 4 (2 fresh + 2 live cache checks)", len(authorizer.calls))
+	}
+	for _, call := range authorizer.calls[2:] {
+		if call.Consistency != authz.ConsistencyHigherConsistency {
+			t.Fatalf("cache hit check consistency = %q, want %q", call.Consistency, authz.ConsistencyHigherConsistency)
+		}
+	}
+	if len(loader.calls) != 2 {
+		t.Fatalf("loader calls = %d, want exact reload on cache hit", len(loader.calls))
+	}
+	if second.Evidence.Items[0].Content != "content" {
+		t.Fatalf("cached evidence leaked mutation: %+v", second.Evidence.Items[0])
+	}
+	if err := second.Evidence.ValidateFor(secondAuth); err != nil {
+		t.Fatalf("rebound evidence package invalid: %v", err)
+	}
+	if len(cache.entries) != 0 || len(cache.evidenceEntries) != 1 {
+		t.Fatalf("cache maps: entries=%d evidenceEntries=%d, want 0/1", len(cache.entries), len(cache.evidenceEntries))
+	}
+}
+
 func cacheTestKey(request protocol.QueryRequest, retrieverVersion, promptVersion string) queryCacheKey {
 	return newQueryCacheKey(
 		request, retrieverVersion, promptVersion, 10, 4,

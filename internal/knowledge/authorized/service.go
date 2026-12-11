@@ -25,6 +25,7 @@ const (
 	defaultEvidenceLimit         = 8
 	maxPrimitiveLimit            = 100
 	defaultMaxDiscoveryResources = kag.MaxRetrieveAllowedResources
+	defaultEvidenceCacheTTL      = 15 * time.Second
 	maxSupportingChunksPerItem   = 4
 	maxSupportingChunksTotal     = 16
 )
@@ -45,6 +46,7 @@ type Options struct {
 	EvidenceLimit         int
 	ExpandLimit           int
 	MaxDiscoveryResources int
+	EvidenceCacheTTL      time.Duration
 	Now                   func() time.Time
 	Telemetry             telemetry.Sink
 }
@@ -59,6 +61,7 @@ type Service struct {
 	retrieveLimit         int
 	evidenceLimit         int
 	maxDiscoveryResources int
+	evidenceCacheTTL      time.Duration
 	traversal             traversalConfig
 	traversalDigest       traversalPlanDigest
 	now                   func() time.Time
@@ -141,11 +144,16 @@ func New(options Options) (*Service, error) {
 	if options.Telemetry == nil {
 		options.Telemetry = telemetry.NopSink{}
 	}
+	evidenceCacheTTL := options.EvidenceCacheTTL
+	if options.Cache != nil && evidenceCacheTTL == 0 {
+		evidenceCacheTTL = defaultEvidenceCacheTTL
+	}
 	return &Service{
 		kag: options.KAG, authorizer: options.Authorizer, loader: options.Loader, cache: options.Cache,
 		retrieverVersion: options.RetrieverVersion, promptVersion: options.PromptVersion,
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
 		maxDiscoveryResources: maxDiscovery,
+		evidenceCacheTTL:      evidenceCacheTTL,
 		traversal:             traversal, traversalDigest: traversalDigest,
 		now: options.Now, telemetry: options.Telemetry,
 	}, nil
@@ -178,6 +186,46 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 		}
 	}
 	cacheEpoch := s.cache.currentEpoch()
+	useEvidenceCache := s.cache != nil && s.evidenceCacheTTL > 0
+	var cacheKey queryCacheKey
+	if useEvidenceCache {
+		cacheKey = newQueryCacheKey(
+			request, s.retrieverVersion, "evidence-only",
+			s.retrieveLimit, s.evidenceLimit,
+			s.traversalDigest, traversalPlanDigest{},
+		)
+		if snapshot, ok := s.cache.getEvidence(cacheKey, s.now().UTC()); ok {
+			rebound, bindings, revalErr := s.revalidateCachedEvidence(queryContext, request, snapshot.result, budget)
+			resourceIDs := evidenceResourceIDs(bindings.handles, bindings.boundaries)
+			if revalErr != nil {
+				if isAbortOrBudgetError(revalErr) {
+					return EvidenceResult{}, revalErr
+				}
+				if s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
+					s.cache.deleteEvidenceIfRevision(cacheKey, snapshot.revision)
+					return EvidenceResult{}, ErrProtectedContentUnavailable
+				}
+				s.cache.deleteEvidenceIfRevision(cacheKey, snapshot.revision)
+				if budget != nil {
+					clear(budget.resources)
+				}
+			} else if s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
+				s.cache.deleteEvidenceIfRevision(cacheKey, snapshot.revision)
+				return EvidenceResult{}, ErrProtectedContentUnavailable
+			} else if s.cache.containsEvidenceRevision(cacheKey, snapshot.revision) {
+				if budget != nil {
+					budget.setSelectedPaths(len(rebound.Evidence.Items))
+					budget.setCompletePaths(len(rebound.Evidence.Items))
+				}
+				return rebound, nil
+			} else {
+				s.cache.deleteEvidenceIfRevision(cacheKey, snapshot.revision)
+				if budget != nil {
+					clear(budget.resources)
+				}
+			}
+		}
+	}
 	resolved, err := s.resolveAuthorizedEvidence(queryContext, request, budget)
 	if err != nil {
 		return EvidenceResult{}, err
@@ -203,6 +251,9 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 		return EvidenceResult{}, ErrProtectedContentUnavailable
 	}
 	result = EvidenceResult{Evidence: evidencePackage, Paths: paths}
+	if useEvidenceCache && !s.cache.putEvidenceAtEpochAt(cacheEpoch, cacheKey, result, checkedAt, s.evidenceCacheTTL) {
+		return EvidenceResult{}, ErrProtectedContentUnavailable
+	}
 	return result, nil
 }
 
@@ -764,6 +815,18 @@ type checkedEvidence struct {
 	objects    map[string]objectCheck
 }
 
+type revalidatedPackage struct {
+	evidence protocol.EvidencePackage
+	items    []protocol.EvidenceItem
+	bindings checkedEvidence
+}
+
+func isAbortOrBudgetError(err error) bool {
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errTraversalBudgetExceeded)
+}
+
 func (s *Service) revalidateCached(
 	ctx context.Context,
 	request protocol.QueryRequest,
@@ -774,20 +837,92 @@ func (s *Service) revalidateCached(
 	if err := cached.Evidence.ValidateFor(original); err != nil {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
-	expectedFingerprint, err := protocol.NewVisibilityFingerprint(
-		request.Authorization,
-		cached.Evidence.ProjectionVersion,
-	)
-	if err != nil || expectedFingerprint != cached.Evidence.VisibilityFingerprint {
-		return QueryResult{}, ErrProtectedContentUnavailable
-	}
 	originalGenerate := newGenerateRequest(original, request.Question, cached.Evidence.Items)
 	if err := cached.Generation.ValidateFor(originalGenerate); err != nil {
 		return QueryResult{}, ErrProtectedContentUnavailable
 	}
-	bindings, err := cachedDecisionBindings(request.Authorization, cached.Evidence)
+	revalidated, _, err := s.revalidateCachedPackage(ctx, request, cached.Evidence, budget)
 	if err != nil {
+		return QueryResult{}, err
+	}
+	generateRequest := newGenerateRequest(request.Authorization, request.Question, revalidated.items)
+	if err := cached.Generation.ValidateFor(generateRequest); err != nil {
 		return QueryResult{}, ErrProtectedContentUnavailable
+	}
+	return QueryResult{
+		Generation: cloneGeneration(cached.Generation),
+		Evidence:   revalidated.evidence,
+	}, nil
+}
+
+func (s *Service) revalidateCachedEvidence(
+	ctx context.Context,
+	request protocol.QueryRequest,
+	cached EvidenceResult,
+	budget *traversalBudget,
+) (EvidenceResult, checkedEvidence, error) {
+	if !s.traversal.enabled && len(cached.Paths) != 0 {
+		return EvidenceResult{}, checkedEvidence{}, ErrProtectedContentUnavailable
+	}
+	revalidated, bindings, err := s.revalidateCachedPackage(ctx, request, cached.Evidence, budget)
+	if err != nil {
+		return EvidenceResult{}, bindings, err
+	}
+	var paths []kag.GeneratePath
+	if s.traversal.enabled {
+		if len(cached.Paths) != len(revalidated.items) {
+			return EvidenceResult{}, bindings, ErrProtectedContentUnavailable
+		}
+		boundByID := make(map[protocol.ResourceID]protocol.ResourceHandle, len(bindings.handles))
+		for _, handle := range bindings.handles {
+			boundByID[handle.ResourceID] = handle
+		}
+		paths = make([]kag.GeneratePath, len(cached.Paths))
+		for index, path := range cached.Paths {
+			cloned := path.Clone()
+			if err := cloned.Validate(); err != nil {
+				return EvidenceResult{}, bindings, ErrProtectedContentUnavailable
+			}
+			if cloned.Resources[len(cloned.Resources)-1] != revalidated.items[index].Resource {
+				return EvidenceResult{}, bindings, ErrProtectedContentUnavailable
+			}
+			for _, resource := range cloned.Resources {
+				bound, ok := boundByID[resource.ResourceID]
+				if !ok || bound != resource ||
+					resource.ValidateFor(request.Authorization) != nil ||
+					resource.Versions.Projection != revalidated.evidence.ProjectionVersion {
+					return EvidenceResult{}, bindings, ErrProtectedContentUnavailable
+				}
+			}
+			paths[index] = cloned
+		}
+	}
+	return EvidenceResult{
+		Evidence: revalidated.evidence,
+		Paths:    paths,
+	}, bindings, nil
+}
+
+func (s *Service) revalidateCachedPackage(
+	ctx context.Context,
+	request protocol.QueryRequest,
+	cachedEvidence protocol.EvidencePackage,
+	budget *traversalBudget,
+) (revalidatedPackage, checkedEvidence, error) {
+	original := authorizationFromPackage(cachedEvidence)
+	if err := cachedEvidence.ValidateFor(original); err != nil {
+		return revalidatedPackage{}, checkedEvidence{}, ErrProtectedContentUnavailable
+	}
+	expectedFingerprint, err := protocol.NewVisibilityFingerprint(
+		request.Authorization,
+		cachedEvidence.ProjectionVersion,
+	)
+	if err != nil || expectedFingerprint != cachedEvidence.VisibilityFingerprint {
+		return revalidatedPackage{}, checkedEvidence{}, ErrProtectedContentUnavailable
+	}
+	bindings, err := cachedDecisionBindings(request.Authorization, cachedEvidence)
+	if err != nil {
+		return revalidatedPackage{}, checkedEvidence{}, ErrProtectedContentUnavailable
 	}
 	if budget != nil {
 		budgetResources := append([]protocol.ResourceHandle(nil), bindings.handles...)
@@ -795,39 +930,63 @@ func (s *Service) revalidateCached(
 			budgetResources = append(budgetResources, bindings.boundaries[resource.ResourceID])
 		}
 		if err := budget.addResources(budgetResources); err != nil {
-			return QueryResult{}, err
+			return revalidatedPackage{}, bindings, err
 		}
 	}
 	if _, err := s.checkCachedDecisionBindings(
 		ctx, request.Authorization, "cache", bindings, budget,
 	); err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
+		if budget != nil {
+			if budgetErr := budget.check(); budgetErr != nil {
+				return revalidatedPackage{}, bindings, budgetErr
+			}
+		}
+		if isAbortOrBudgetError(err) {
+			return revalidatedPackage{}, bindings, err
+		}
+		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
-	handles := make([]protocol.ResourceHandle, len(cached.Evidence.Items))
-	for index, item := range cached.Evidence.Items {
+	handles := make([]protocol.ResourceHandle, len(cachedEvidence.Items))
+	for index, item := range cachedEvidence.Items {
 		handles[index] = item.Resource
 	}
 	loaded, err := s.loadExact(ctx, request.Authorization, handles)
 	if err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
+		if budget != nil {
+			if budgetErr := budget.check(); budgetErr != nil {
+				return revalidatedPackage{}, bindings, budgetErr
+			}
+		}
+		if isAbortOrBudgetError(err) {
+			return revalidatedPackage{}, bindings, err
+		}
+		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
-	loaded, ok := reloadSelectedEvidenceItems(loaded, cached.Evidence.Items)
+	loaded, ok := reloadSelectedEvidenceItems(loaded, cachedEvidence.Items)
 	if !ok {
-		return QueryResult{}, ErrProtectedContentUnavailable
+		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
 	var loadedSupporting []protocol.EvidenceItem
-	if len(cached.Evidence.SupportingEvidence) > 0 {
-		supportingHandles := make([]protocol.ResourceHandle, len(cached.Evidence.SupportingEvidence))
-		for index, item := range cached.Evidence.SupportingEvidence {
+	if len(cachedEvidence.SupportingEvidence) > 0 {
+		supportingHandles := make([]protocol.ResourceHandle, len(cachedEvidence.SupportingEvidence))
+		for index, item := range cachedEvidence.SupportingEvidence {
 			supportingHandles[index] = item.Resource
 		}
 		rawSupporting, err := s.loadExact(ctx, request.Authorization, supportingHandles)
 		if err != nil {
-			return QueryResult{}, ErrProtectedContentUnavailable
+			if budget != nil {
+				if budgetErr := budget.check(); budgetErr != nil {
+					return revalidatedPackage{}, bindings, budgetErr
+				}
+			}
+			if isAbortOrBudgetError(err) {
+				return revalidatedPackage{}, bindings, err
+			}
+			return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 		}
-		reloadedSupporting, ok := reloadSelectedEvidenceItems(rawSupporting, cached.Evidence.SupportingEvidence)
+		reloadedSupporting, ok := reloadSelectedEvidenceItems(rawSupporting, cachedEvidence.SupportingEvidence)
 		if !ok {
-			return QueryResult{}, ErrProtectedContentUnavailable
+			return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 		}
 		loadedSupporting = reloadedSupporting
 	}
@@ -835,26 +994,31 @@ func (s *Service) revalidateCached(
 		ctx, request.Authorization, "cache-final", bindings, budget,
 	)
 	if err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
+		if budget != nil {
+			if budgetErr := budget.check(); budgetErr != nil {
+				return revalidatedPackage{}, bindings, budgetErr
+			}
+		}
+		if isAbortOrBudgetError(err) {
+			return revalidatedPackage{}, bindings, err
+		}
+		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
 	checkedAt := s.now().UTC()
 	if checkedAt.IsZero() {
-		return QueryResult{}, ErrProtectedContentUnavailable
+		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
 	evidencePackage, err := buildEvidencePackageWithSupporting(
 		request.Authorization, loaded, loadedSupporting, checked, checkedAt,
 	)
 	if err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
+		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
-	generateRequest := newGenerateRequest(request.Authorization, request.Question, loaded)
-	if err := cached.Generation.ValidateFor(generateRequest); err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
-	}
-	return QueryResult{
-		Generation: cloneGeneration(cached.Generation),
-		Evidence:   evidencePackage,
-	}, nil
+	return revalidatedPackage{
+		evidence: evidencePackage,
+		items:    loaded,
+		bindings: checked,
+	}, bindings, nil
 }
 
 func cachedDecisionBindings(
