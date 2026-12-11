@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/zzqDeco/knote/internal/authz"
@@ -285,4 +286,347 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 	if stdioRT.MCPHandler == nil || stdioRT.StdioClaims.PrincipalID != "alice" {
 		t.Fatalf("incomplete stdio runtime: %+v", stdioRT)
 	}
+}
+
+func TestCLIReconcilePersistsStateAndPlansDeltaDeletes(t *testing.T) {
+	clearEinoEnv(t)
+	t.Setenv("KNOTE_KAG_FAKE", "")
+
+	const (
+		testStoreID = "01GXSA8YR785C4FYS3C0RTG7B1"
+		testModelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	)
+
+	type writeCall struct {
+		Writes  []authz.Tuple
+		Deletes []authz.Tuple
+	}
+	var (
+		mu         sync.Mutex
+		calls      []writeCall
+		failWrites bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/stores/"+testStoreID+"/write" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		shouldFail := failWrites
+		mu.Unlock()
+		if shouldFail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"unavailable","message":"injected"}`))
+			return
+		}
+		var body struct {
+			Writes struct {
+				TupleKeys []authz.Tuple `json:"tuple_keys"`
+			} `json:"writes"`
+			Deletes struct {
+				TupleKeys []authz.Tuple `json:"tuple_keys"`
+			} `json:"deletes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode write request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		calls = append(calls, writeCall{
+			Writes:  body.Writes.TupleKeys,
+			Deletes: body.Deletes.TupleKeys,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv(openFGAEndpointEnv, srv.URL)
+	t.Setenv(openFGAStoreIDEnv, testStoreID)
+	t.Setenv(openFGAModelIDEnv, testModelID)
+	t.Setenv(authz.APITokenEnv, "openfga-test-token")
+
+	workspace := t.TempDir()
+	mustWriteCLIFile(t, filepath.Join(workspace, "sources", "alpha.md"), "# Alpha\n\nalpha content.\n")
+	mustWriteCLIFile(t, filepath.Join(workspace, "sources", "beta.md"), "# Beta\n\nbeta content.\n")
+	buildV1 := runCLIBuildJSON(t, workspace)
+
+	type reconcileSummary struct {
+		ProjectionVersion   string        `json:"projection_version"`
+		OrganizationObject  string        `json:"organization_object"`
+		KnowledgeBaseObject string        `json:"knowledge_base_object"`
+		TupleCount          int           `json:"tuple_count"`
+		WritesCount         int           `json:"writes_count"`
+		DeletesCount        int           `json:"deletes_count"`
+		Applied             bool          `json:"applied"`
+		Tuples              []authz.Tuple `json:"tuples"`
+	}
+
+	// 1. First reconcile bootstraps all tuples and saves default state file.
+	rec1 := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"})
+	if !rec1.Applied || rec1.WritesCount != rec1.TupleCount || rec1.DeletesCount != 0 || rec1.TupleCount == 0 {
+		t.Fatalf("unexpected initial reconcile summary: %+v", rec1)
+	}
+	defaultStatePath := filepath.Join(workspace, ".knote", "openfga_structural_state.json")
+	state1, ok, err := authz.LoadStructuralReconcileState(defaultStatePath)
+	if err != nil || !ok || state1.Projection.ProjectionVersion != buildV1.BundleManifest.ProjectionVersion {
+		t.Fatalf("default state after reconcile = (%+v, %t, %v)", state1, ok, err)
+	}
+
+	// 2. Repeating reconcile without changes is a zero-write, zero-delete no-op.
+	mu.Lock()
+	callsBeforeNoop := len(calls)
+	mu.Unlock()
+	rec2 := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"})
+	if !rec2.Applied || rec2.WritesCount != 0 || rec2.DeletesCount != 0 {
+		t.Fatalf("expected idempotent noop reconcile, got %+v", rec2)
+	}
+	mu.Lock()
+	callsAfterNoop := len(calls)
+	mu.Unlock()
+	if callsAfterNoop != callsBeforeNoop {
+		t.Fatalf("noop reconcile unexpectedly called OpenFGA write: %d -> %d", callsBeforeNoop, callsAfterNoop)
+	}
+
+	// 3. Remove beta.md and add gamma.md, rebuild, and check --dry-run delta without mutating state or OpenFGA.
+	if err := os.Remove(filepath.Join(workspace, "sources", "beta.md")); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteCLIFile(t, filepath.Join(workspace, "sources", "gamma.md"), "# Gamma\n\ngamma content.\n")
+	buildV2 := runCLIBuildJSON(t, workspace)
+
+	mu.Lock()
+	callsBeforeDry := len(calls)
+	mu.Unlock()
+	dryRec := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--dry-run", "--json"})
+	if dryRec.Applied || dryRec.WritesCount == 0 || dryRec.DeletesCount == 0 || dryRec.ProjectionVersion != buildV2.BundleManifest.ProjectionVersion {
+		t.Fatalf("unexpected dry-run delta summary: %+v", dryRec)
+	}
+	mu.Lock()
+	callsAfterDry := len(calls)
+	mu.Unlock()
+	if callsAfterDry != callsBeforeDry {
+		t.Fatalf("dry-run unexpectedly called OpenFGA write")
+	}
+	stateAfterDry, ok, err := authz.LoadStructuralReconcileState(defaultStatePath)
+	if err != nil || !ok || stateAfterDry.Projection.ProjectionVersion != buildV1.BundleManifest.ProjectionVersion {
+		t.Fatalf("dry-run mutated persisted state: (%+v, %t, %v)", stateAfterDry, ok, err)
+	}
+
+	// 3b. --dry-run without OpenFGA env vars still diffs against the persisted state scope.
+	t.Setenv(openFGAEndpointEnv, "")
+	t.Setenv(openFGAStoreIDEnv, "")
+	t.Setenv(openFGAModelIDEnv, "")
+	t.Setenv(authz.APITokenEnv, "")
+	dryOfflineRec := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--dry-run", "--json"})
+	if dryOfflineRec.Applied || dryOfflineRec.WritesCount != dryRec.WritesCount || dryOfflineRec.DeletesCount != dryRec.DeletesCount {
+		t.Fatalf("offline dry-run mismatch: got=%+v want writes=%d deletes=%d", dryOfflineRec, dryRec.WritesCount, dryRec.DeletesCount)
+	}
+	t.Setenv(openFGAEndpointEnv, srv.URL)
+	t.Setenv(openFGAStoreIDEnv, testStoreID)
+	t.Setenv(openFGAModelIDEnv, testModelID)
+	t.Setenv(authz.APITokenEnv, "openfga-test-token")
+
+	// 4. Failed ApplyTupleChanges must NOT update persisted state.
+	mu.Lock()
+	failWrites = true
+	mu.Unlock()
+	var failOut, failErr bytes.Buffer
+	if code := runCLI([]string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"}, strings.NewReader(""), &failOut, &failErr); code != 1 {
+		t.Fatalf("failed OpenFGA reconcile exit code=%d, want 1", code)
+	}
+	stateAfterFail, ok, err := authz.LoadStructuralReconcileState(defaultStatePath)
+	if err != nil || !ok || stateAfterFail.Projection.ProjectionVersion != buildV1.BundleManifest.ProjectionVersion {
+		t.Fatalf("failed reconcile mutated persisted state: (%+v, %t, %v)", stateAfterFail, ok, err)
+	}
+
+	// 5. Live delta reconcile sends both writes and deletes and updates state.
+	mu.Lock()
+	failWrites = false
+	callsBeforeDelta := len(calls)
+	mu.Unlock()
+	deltaRec := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"})
+	if !deltaRec.Applied || deltaRec.WritesCount != dryRec.WritesCount || deltaRec.DeletesCount != dryRec.DeletesCount {
+		t.Fatalf("live delta summary=%+v, want writes=%d deletes=%d", deltaRec, dryRec.WritesCount, dryRec.DeletesCount)
+	}
+	mu.Lock()
+	newCalls := append([]writeCall(nil), calls[callsBeforeDelta:]...)
+	mu.Unlock()
+	totalWrites, totalDeletes := 0, 0
+	for _, call := range newCalls {
+		totalWrites += len(call.Writes)
+		totalDeletes += len(call.Deletes)
+	}
+	if totalWrites != deltaRec.WritesCount || totalDeletes != deltaRec.DeletesCount {
+		t.Fatalf("OpenFGA received writes=%d deletes=%d, summary had %d/%d", totalWrites, totalDeletes, deltaRec.WritesCount, deltaRec.DeletesCount)
+	}
+	stateAfterDelta, ok, err := authz.LoadStructuralReconcileState(defaultStatePath)
+	if err != nil || !ok || stateAfterDelta.Projection.ProjectionVersion != buildV2.BundleManifest.ProjectionVersion {
+		t.Fatalf("persisted state not updated after delta reconcile: (%+v, %t, %v)", stateAfterDelta, ok, err)
+	}
+
+	// 6. Org scope mismatch falls back safely to bootstrap (zero deletes, full writes).
+	orgRec := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "globex", "--json"})
+	if !orgRec.Applied || orgRec.DeletesCount != 0 || orgRec.WritesCount != orgRec.TupleCount {
+		t.Fatalf("org scope mismatch did not fall back to bootstrap: %+v", orgRec)
+	}
+
+	// 7. --full ignores saved state even when scope matches.
+	fullRec := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "globex", "--full", "--json"})
+	if !fullRec.Applied || fullRec.DeletesCount != 0 || fullRec.WritesCount != fullRec.TupleCount {
+		t.Fatalf("--full did not force bootstrap write: %+v", fullRec)
+	}
+
+	// 8. Custom --state-file: corrupt state fails cleanly without calling OpenFGA, and --full recovers.
+	customState := filepath.Join(t.TempDir(), "custom-state.json")
+	mustWriteCLIFile(t, customState, "{corrupt json")
+	mu.Lock()
+	callsBeforeCorrupt := len(calls)
+	mu.Unlock()
+	var corruptOut, corruptErr bytes.Buffer
+	if code := runCLI([]string{"reconcile", "--workspace", workspace, "--org", "globex", "--state-file", customState}, strings.NewReader(""), &corruptOut, &corruptErr); code != 1 {
+		t.Fatalf("corrupt state file exit code=%d, want 1", code)
+	}
+	mu.Lock()
+	callsAfterCorrupt := len(calls)
+	mu.Unlock()
+	if callsAfterCorrupt != callsBeforeCorrupt {
+		t.Fatalf("corrupt state file triggered OpenFGA write")
+	}
+	recovered := runCLIReconcileJSON[reconcileSummary](t, []string{"reconcile", "--workspace", workspace, "--org", "globex", "--full", "--state-file", customState, "--json"})
+	if !recovered.Applied || recovered.WritesCount != recovered.TupleCount {
+		t.Fatalf("--full recovery failed: %+v", recovered)
+	}
+	if _, ok, err := authz.LoadStructuralReconcileState(customState); err != nil || !ok {
+		t.Fatalf("custom state file not repaired by --full: ok=%t err=%v", ok, err)
+	}
+
+	// Empty --state-file is rejected with exit code 2.
+	var emptyOut, emptyErr bytes.Buffer
+	if code := runCLI([]string{"reconcile", "--workspace", workspace, "--org", "acme", "--state-file", ""}, strings.NewReader(""), &emptyOut, &emptyErr); code != 2 {
+		t.Fatalf("empty --state-file exit code=%d, want 2", code)
+	}
+}
+
+func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.T) {
+	clearEinoEnv(t)
+	t.Setenv("KNOTE_KAG_FAKE", "")
+
+	workspace := t.TempDir()
+
+	// Negative --retain-bundles fails with exit code 2.
+	var negOut, negErr bytes.Buffer
+	if code := runCLI([]string{"build", "--workspace", workspace, "--retain-bundles", "-1"}, strings.NewReader(""), &negOut, &negErr); code != 2 {
+		t.Fatalf("negative --retain-bundles exit code=%d, want 2", code)
+	}
+
+	// Build 3 distinct snapshots with --retain-bundles 2 --json.
+	var lastBuild versioned.BuildResult
+	for i, content := range []string{"version one", "version two", "version three"} {
+		mustWriteCLIFile(t, filepath.Join(workspace, "sources", "doc.md"), "# Doc\n\n"+content+"\n")
+		var out, errBuf bytes.Buffer
+		if code := runCLI([]string{"build", "--workspace", workspace, "--retain-bundles", "2", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("build %d failed code=%d stderr=%s", i+1, code, errBuf.String())
+		}
+		if errBuf.Len() != 0 {
+			t.Fatalf("unexpected stderr on clean build %d: %s", i+1, errBuf.String())
+		}
+		var res versioned.BuildResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatalf("decode BuildResult %d: %v\n%s", i+1, err, out.String())
+		}
+		if res.BundleManifest.ProjectionID == "" || res.Manifest.DocumentCount != 1 {
+			t.Fatalf("unexpected BuildResult schema %d: %+v", i+1, res)
+		}
+		lastBuild = res
+	}
+
+	bundlesDir := filepath.Join(workspace, "artifacts", "bundles")
+	if got := countNonHiddenBundleDirs(t, bundlesDir); got != 2 {
+		t.Fatalf("bundle dir count after --retain-bundles 2 = %d, want 2", got)
+	}
+	if _, err := os.Stat(filepath.Join(bundlesDir, lastBuild.BundleManifest.ProjectionID)); err != nil {
+		t.Fatalf("active bundle %s missing after GC: %v", lastBuild.BundleManifest.ProjectionID, err)
+	}
+
+	// Status confirms active bundle serves cleanly.
+	var statusOut, statusErr bytes.Buffer
+	if code := runCLI([]string{"status", "--workspace", workspace, "--json"}, strings.NewReader(""), &statusOut, &statusErr); code != 0 {
+		t.Fatalf("status failed code=%d stderr=%s", code, statusErr.String())
+	}
+	var status struct {
+		ProjectionReady   bool   `json:"projection_ready"`
+		ProjectionVersion string `json:"projection_version"`
+	}
+	if err := json.Unmarshal(statusOut.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if !status.ProjectionReady || status.ProjectionVersion != lastBuild.BundleManifest.ProjectionVersion {
+		t.Fatalf("unexpected status after GC: %+v", status)
+	}
+
+	// --retain-bundles 0 disables GC and allows bundle count to grow past 2.
+	for _, content := range []string{"version four", "version five"} {
+		mustWriteCLIFile(t, filepath.Join(workspace, "sources", "doc.md"), "# Doc\n\n"+content+"\n")
+		var out, errBuf bytes.Buffer
+		if code := runCLI([]string{"build", "--workspace", workspace, "--retain-bundles", "0", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("build with --retain-bundles 0 failed code=%d stderr=%s", code, errBuf.String())
+		}
+	}
+	if got := countNonHiddenBundleDirs(t, bundlesDir); got != 4 {
+		t.Fatalf("bundle dir count with --retain-bundles 0 = %d, want 4", got)
+	}
+}
+
+func mustWriteCLIFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runCLIBuildJSON(t *testing.T, workspace string) versioned.BuildResult {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"build", "--workspace", workspace, "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("knote build failed code=%d stderr=%s", code, errBuf.String())
+	}
+	var res versioned.BuildResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode BuildResult: %v\n%s", err, out.String())
+	}
+	return res
+}
+
+func runCLIReconcileJSON[T any](t *testing.T, args []string) T {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	if code := runCLI(args, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("knote %v failed code=%d stderr=%s", args, code, errBuf.String())
+	}
+	var res T
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode reconcile JSON (%v): %v\n%s", args, err, out.String())
+	}
+	return res
+}
+
+func countNonHiddenBundleDirs(t *testing.T, bundlesDir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(bundlesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range entries {
+		if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+			count++
+		}
+	}
+	return count
 }

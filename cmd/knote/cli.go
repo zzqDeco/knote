@@ -87,11 +87,16 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	workspaceFlag := fs.String("workspace", ".", "workspace path")
 	backendFlag := fs.String("backend", permissionedBackendHybrid, "build backend (hybrid or kag)")
+	retainBundles := fs.Int("retain-bundles", 5, "number of recent artifact bundles to retain (0 disables GC)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	if *retainBundles < 0 {
+		fmt.Fprintln(stderr, "--retain-bundles must be non-negative")
 		return 2
 	}
 	workspace, err := filepath.Abs(*workspaceFlag)
@@ -148,6 +153,11 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	if *retainBundles > 0 {
+		if _, pruneErr := store.PruneOldArtifactBundles(ctx, *retainBundles); pruneErr != nil {
+			fmt.Fprintf(stderr, "warning: prune old artifact bundles: %v\n", pruneErr)
+		}
 	}
 	if *jsonOut {
 		return writeCLIJSON(stdout, stderr, res)
@@ -376,12 +386,16 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+const dryRunPlaceholderULID = "00000000000000000000000000"
+
 func runReconcileCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	workspaceFlag := fs.String("workspace", ".", "workspace path")
 	orgID := fs.String("org", "", "organization identifier (required)")
 	dryRun := fs.Bool("dry-run", false, "project structural tuples without writing to OpenFGA")
+	full := fs.Bool("full", false, "ignore saved reconciliation state and perform a full bootstrap write")
+	stateFile := fs.String("state-file", "", "structural reconciliation state file path (default <workspace>/.knote/openfga_structural_state.json)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -393,10 +407,28 @@ func runReconcileCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "--org is required")
 		return 2
 	}
+	stateFileSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "state-file" {
+			stateFileSet = true
+		}
+	})
+	if stateFileSet && strings.TrimSpace(*stateFile) == "" {
+		fmt.Fprintln(stderr, "--state-file cannot be empty")
+		return 2
+	}
 	workspace, err := filepath.Abs(*workspaceFlag)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	statePath := filepath.Join(workspace, ".knote", "openfga_structural_state.json")
+	if stateFileSet {
+		statePath, err = filepath.Abs(strings.TrimSpace(*stateFile))
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 
 	ctx := context.Background()
@@ -417,26 +449,79 @@ func runReconcileCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	applied := false
-	if !*dryRun {
-		openFGA, err := loadServeOpenFGAConfig()
+	var (
+		prevState authz.StructuralReconcileState
+		hasState  bool
+	)
+	if !*full {
+		prevState, hasState, err = authz.LoadStructuralReconcileState(statePath)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+	}
+
+	var (
+		openFGA authz.OpenFGAConfig
+		storeID string
+		modelID string
+	)
+	if *dryRun {
+		storeID = strings.TrimSpace(os.Getenv(openFGAStoreIDEnv))
+		if storeID == "" {
+			if hasState {
+				storeID = prevState.StoreID
+			} else {
+				storeID = dryRunPlaceholderULID
+			}
+		}
+		modelID = strings.TrimSpace(os.Getenv(openFGAModelIDEnv))
+		if modelID == "" {
+			if hasState {
+				modelID = prevState.AuthorizationModelID
+			} else {
+				modelID = dryRunPlaceholderULID
+			}
+		}
+	} else {
+		openFGA, err = loadServeOpenFGAConfig()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		storeID = openFGA.StoreID
+		modelID = openFGA.AuthorizationModelID
+	}
+
+	var prev authz.StructuralTupleProjection
+	if !*full {
+		prev = authz.PreviousProjectionForScope(prevState, hasState, storeID, modelID, structural)
+	}
+	writeReq, err := authz.PlanStructuralTupleDelta(storeID, modelID, prev, structural)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	applied := false
+	if !*dryRun {
 		authorizer, err := authz.NewOpenFGA(openFGA)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		writeReq, err := authz.PlanStructuralTupleDelta(
-			openFGA.StoreID, openFGA.AuthorizationModelID, authz.StructuralTupleProjection{}, structural,
-		)
-		if err != nil {
+		if err := authorizer.ApplyTupleChanges(ctx, writeReq); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if err := authorizer.ApplyTupleChanges(ctx, writeReq); err != nil {
+		nextState := authz.StructuralReconcileState{
+			Version:              authz.StructuralReconcileStateVersion,
+			StoreID:              openFGA.StoreID,
+			AuthorizationModelID: openFGA.AuthorizationModelID,
+			Projection:           structural,
+			UpdatedAt:            time.Now().UTC(),
+		}
+		if err := authz.SaveStructuralReconcileState(statePath, nextState); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -448,6 +533,8 @@ func runReconcileCommand(args []string, stdout, stderr io.Writer) int {
 		OrganizationObject  string        `json:"organization_object"`
 		KnowledgeBaseObject string        `json:"knowledge_base_object"`
 		TupleCount          int           `json:"tuple_count"`
+		WritesCount         int           `json:"writes_count"`
+		DeletesCount        int           `json:"deletes_count"`
 		Applied             bool          `json:"applied"`
 		Tuples              []authz.Tuple `json:"tuples,omitempty"`
 	}{
@@ -455,6 +542,8 @@ func runReconcileCommand(args []string, stdout, stderr io.Writer) int {
 		OrganizationObject:  structural.OrganizationObject,
 		KnowledgeBaseObject: structural.KnowledgeBaseObject,
 		TupleCount:          len(structural.Tuples),
+		WritesCount:         len(writeReq.Writes),
+		DeletesCount:        len(writeReq.Deletes),
 		Applied:             applied,
 	}
 	if *jsonOut {
@@ -463,9 +552,9 @@ func runReconcileCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		return writeCLIJSON(stdout, stderr, summary)
 	}
-	fmt.Fprintf(stdout, "projection=%s org=%s kb=%s tuples=%d applied=%t\n",
+	fmt.Fprintf(stdout, "projection=%s org=%s kb=%s tuples=%d writes=%d deletes=%d applied=%t\n",
 		summary.ProjectionVersion, summary.OrganizationObject, summary.KnowledgeBaseObject,
-		summary.TupleCount, summary.Applied)
+		summary.TupleCount, summary.WritesCount, summary.DeletesCount, summary.Applied)
 	return 0
 }
 
