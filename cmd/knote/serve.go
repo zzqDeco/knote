@@ -25,9 +25,14 @@ import (
 
 const (
 	mcpJWTSecretEnv   = "KNOTE_MCP_JWT_SECRET"
+	mcpJWKSURLEnv     = "KNOTE_MCP_JWKS_URL"
 	mcpJWTIssuerEnv   = "KNOTE_MCP_JWT_ISSUER"
 	mcpJWTAudienceEnv = "KNOTE_MCP_JWT_AUDIENCE"
 	adminTokenEnv     = "KNOTE_ADMIN_TOKEN"
+	adminAuditPathEnv = "KNOTE_ADMIN_AUDIT_PATH"
+
+	defaultServeRateLimitRPM  = 300
+	defaultServeMaxConcurrent = 64
 )
 
 type serveOptions struct {
@@ -38,6 +43,8 @@ type serveOptions struct {
 	AllowedOrigins []string
 	JWTIssuer      string
 	JWTAudience    string
+	RateLimitRPM   int
+	MaxConcurrent  int
 }
 
 type serveRuntime struct {
@@ -112,14 +119,22 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	mcpStdio := fs.Bool("mcp-stdio", false, "run MCP JSON-RPC 2.0 over stdin/stdout")
 	backend := fs.String("backend", defaultBackend, "retrieval backend (hybrid or kag)")
 	originsRaw := fs.String("allowed-origins", "", "comma-separated allowlisted Origin headers")
-	jwtIssuer := fs.String("jwt-issuer", strings.TrimSpace(os.Getenv(mcpJWTIssuerEnv)), "required HS256 JWT iss claim")
-	jwtAudience := fs.String("jwt-audience", strings.TrimSpace(os.Getenv(mcpJWTAudienceEnv)), "required HS256 JWT aud claim")
+	jwtIssuer := fs.String("jwt-issuer", strings.TrimSpace(os.Getenv(mcpJWTIssuerEnv)), "required JWT iss claim")
+	jwtAudience := fs.String("jwt-audience", strings.TrimSpace(os.Getenv(mcpJWTAudienceEnv)), "required JWT aud claim")
+	rateLimitRPM := fs.Int("rate-limit-rpm", defaultServeRateLimitRPM, "per-principal request rate limit per minute (0 disables)")
+	maxConcurrent := fs.Int("max-concurrent", defaultServeMaxConcurrent, "maximum concurrent HTTP MCP requests (0 disables)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return serveOptions{}, 0, err
 		}
 		return serveOptions{}, 2, err
+	}
+	if *rateLimitRPM < 0 {
+		return serveOptions{}, 2, fmt.Errorf("--rate-limit-rpm must be >= 0")
+	}
+	if *maxConcurrent < 0 {
+		return serveOptions{}, 2, fmt.Errorf("--max-concurrent must be >= 0")
 	}
 
 	var allowedOrigins []string
@@ -137,10 +152,18 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		AllowedOrigins: allowedOrigins,
 		JWTIssuer:      strings.TrimSpace(*jwtIssuer),
 		JWTAudience:    strings.TrimSpace(*jwtAudience),
+		RateLimitRPM:   *rateLimitRPM,
+		MaxConcurrent:  *maxConcurrent,
 	}, 0, nil
 }
 
 func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, error) {
+	if opts.RateLimitRPM < 0 {
+		return nil, fmt.Errorf("rate-limit-rpm must be >= 0")
+	}
+	if opts.MaxConcurrent < 0 {
+		return nil, fmt.Errorf("max-concurrent must be >= 0")
+	}
 	workspace, err := filepath.Abs(opts.Workspace)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace path: %w", err)
@@ -169,9 +192,10 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	telemetrySink := newPermissionedTelemetrySink(telemetryPath)
 
 	var (
-		authBackend   gateway.Authenticator
-		stdioClaims   gateway.PrincipalClaims
-		adminToken    string
+		authBackend      gateway.Authenticator
+		stdioClaims      gateway.PrincipalClaims
+		adminToken       string
+		adminAuditWriter io.Writer
 	)
 	if opts.MCPStdio {
 		principal, err := requiredPermissionedEnv(permissionedPrincipalEnv)
@@ -195,24 +219,48 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		stdioClaims = staticAuth.Claims()
 	} else {
 		secret := os.Getenv(mcpJWTSecretEnv)
-		if strings.TrimSpace(secret) == "" {
-			return nil, fmt.Errorf("%s is required for HTTP MCP gateway", mcpJWTSecretEnv)
+		jwksURL := strings.TrimSpace(os.Getenv(mcpJWKSURLEnv))
+		hasSecret := strings.TrimSpace(secret) != ""
+		hasJWKS := jwksURL != ""
+		switch {
+		case hasSecret && hasJWKS:
+			return nil, fmt.Errorf("only one of %s or %s may be configured for HTTP MCP gateway", mcpJWTSecretEnv, mcpJWKSURLEnv)
+		case !hasSecret && !hasJWKS:
+			return nil, fmt.Errorf("%s or %s is required for HTTP MCP gateway", mcpJWTSecretEnv, mcpJWKSURLEnv)
+		case hasSecret:
+			jwtAuth, err := gateway.NewHS256JWTAuthenticator(gateway.HS256Config{
+				Secret:             []byte(secret),
+				Issuer:             opts.JWTIssuer,
+				Audience:           opts.JWTAudience,
+				DefaultConsistency: protocolConsistency,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("configure MCP JWT authenticator: %w", err)
+			}
+			authBackend = jwtAuth
+		case hasJWKS:
+			jwksAuth, err := gateway.NewJWKSJWTAuthenticator(gateway.JWKSConfig{
+				JWKSURL:            jwksURL,
+				Issuer:             opts.JWTIssuer,
+				Audience:           opts.JWTAudience,
+				DefaultConsistency: protocolConsistency,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("configure MCP JWKS authenticator: %w", err)
+			}
+			authBackend = jwksAuth
 		}
-		jwtAuth, err := gateway.NewHS256JWTAuthenticator(gateway.HS256Config{
-			Secret:             []byte(secret),
-			Issuer:             opts.JWTIssuer,
-			Audience:           opts.JWTAudience,
-			DefaultConsistency: protocolConsistency,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("configure MCP JWT authenticator: %w", err)
-		}
-		authBackend = jwtAuth
 		if adminValue := os.Getenv(adminTokenEnv); adminValue != "" {
 			if adminValue != strings.TrimSpace(adminValue) {
 				return nil, fmt.Errorf("%s must not contain leading or trailing whitespace", adminTokenEnv)
 			}
 			adminToken = adminValue
+		}
+		if auditPath := strings.TrimSpace(os.Getenv(adminAuditPathEnv)); auditPath != "" {
+			if !filepath.IsAbs(auditPath) {
+				return nil, fmt.Errorf("%s must be an absolute path", adminAuditPathEnv)
+			}
+			adminAuditWriter = adminAuditFileWriter{path: auditPath}
 		}
 	}
 
@@ -292,12 +340,15 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, err
 	}
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
-		Service:        service,
-		Scope:          scopeMgr,
-		Authenticator:  authBackend,
-		AdminToken:     adminToken,
-		AllowedOrigins: opts.AllowedOrigins,
-		ServerVersion:  version,
+		Service:               service,
+		Scope:                 scopeMgr,
+		Authenticator:         authBackend,
+		AdminToken:            adminToken,
+		AllowedOrigins:        opts.AllowedOrigins,
+		ServerVersion:         version,
+		RateLimitPerMinute:    opts.RateLimitRPM,
+		MaxConcurrentRequests: opts.MaxConcurrent,
+		AdminAuditWriter:      adminAuditWriter,
 	})
 	if err != nil {
 		return nil, err
@@ -309,6 +360,17 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		StdioClaims: stdioClaims,
 		Backend:     backendName,
 	}, nil
+}
+
+type adminAuditFileWriter struct {
+	path string
+}
+
+func (w adminAuditFileWriter) Write(p []byte) (int, error) {
+	if err := appendPermissionedTelemetryRecord(w.path, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func loadServeOpenFGAConfig() (authz.OpenFGAConfig, error) {
