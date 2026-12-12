@@ -1,181 +1,485 @@
 # knote
 
-`knote` 是一个面向本地目录知识工作区的 agentic TUI 工具。启动后进入 transcript-first 终端界面，用自然语言和少量 slash command 完成知识库构建、查询、解释、版本化和基础评估。
+**面向企业/团队的权限感知知识底座 —— 单一静态 Go 二进制（`CGO_ENABLED=0`），以在线 MCP（`2025-03-26`）为首要协议，提供基于 OpenFGA 1.1 ReBAC 的 Evidence-First 安全检索服务。**
 
-## 版本状态
+[English](README.md) | 简体中文
 
-最新已发布 tag 以 [GitHub Releases](https://github.com/zzqDeco/knote/releases) 为准。`v0.3.1` 热修复保持 `v0.3.0` 的 permissioned KAG runtime 边界不变，并在真实 permissioned 模式成功执行 `/build` 或 `/checkout` 后刷新授权作用域，使后续查询无需重启即可使用新选中的 projection。真实 permissioned mode 仍需显式设置 `KNOTE_PERMISSIONED=1`；配置不完整、依赖失败或作用域刷新失败时会 fail closed。相对 `v0.3.0` 的发布差异见 `CHANGELOG.md`。
+[![CI](https://img.shields.io/github/actions/workflow/status/zzqDeco/knote/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/zzqDeco/knote/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/zzqDeco/knote?include_prereleases&label=Release&color=0f766e)](https://github.com/zzqDeco/knote/releases)
+[![Go 1.24.4](https://img.shields.io/badge/Go-1.24.4-00ADD8?logo=go&logoColor=white)](go.mod)
+[![MCP 2025-03-26](https://img.shields.io/badge/MCP-2025--03--26-4F46E5)](#mcp-协议与-http-接口)
+[![OpenFGA 1.1](https://img.shields.io/badge/OpenFGA-ReBAC_1.1-0ea5e9)](internal/authz/model/authorization.fga)
+[![License: FSL-1.1-MIT](https://img.shields.io/badge/License-FSL--1.1--MIT-1e293b)](LICENSE)
 
-当前 MVP 调整为 Go-first：
+[为什么选择 knote](#为什么选择-knote) · [核心能力](#核心能力) · [系统架构](#系统架构) · [快速开始](#快速开始) · [MCP 协议](#mcp-协议与-http-接口) · [配置参考](#配置参考) · [性能与边界](#性能基准与当前边界) · [文档索引](#文档索引) · [许可证](#许可证)
 
-- `cmd/knote`：单一 CLI/TUI binary
-- `internal/tui`：Bubble Tea 实现 transcript、composer、overlay、picker、pager、status line
-- `internal/runtime`：Eino-only session/thread 生命周期、event dispatch、task control、slash routing、confirm routing 和 runner 管理
-- `internal/knowledge/versioned`：带版本语义的 build/query/explain/eval/diff/commit/release/checkout/status facade
-- `internal/eino/tools`：基于 versioned knowledge facade 的浅层 Eino `InvokableTool` adapter
-- `internal/runtime/eino`：OpenAI-compatible Eino ChatModelAgent runner bridge
-- `internal/repository/local`：本地 config、session、artifact、eval 和 Git version 实现
-- `internal/knowledge/kag`：fake/real OpenSPG/KAG backend 的 Go 边界
-- `adapters/kag`：OpenSPG/KAG Python NDJSON adapter
+---
+
+## 为什么选择 knote
+
+传统 AI 知识库或 MCP 插件通常在向量/BM25 检索*之后*再过滤权限，甚至信任工具入参里的用户名：这会导致跨租户 IDF 统计泄漏、从排序/报错差异推断受限文档存在（探测攻击）、权限收回后仍命中陈旧缓存，以及内部 LLM 摘要掩盖原文出处。
+
+`knote` 把授权边界前置并固化到检索与引用协议中：
+
+- **排序前 ReBAC 授权与防探测隔离**：每次检索最多枚举 10,000 个资源，在打分前向 OpenFGA 批量鉴权；BM25 IDF 与倒排统计仅在当前主体被授权的资源子集内计算；Claim 图谱每一跳均做实时鉴权；无权限与资源不存在统一收敛为反探测错误（`protected content is unavailable` / `citation is unavailable`）。
+- **Evidence-First 与实时 Citation 核验**：`knote serve` 热点查询路径零内部 LLM 调用，直接输出摘要签名校验过的 `evidence_package.items`、精准收窄的原始片段 `supporting_evidence` 以及可在 `knote_open_citation` 实时二次鉴权的 `citation.handle`。
+- **仅采信传输层可信身份**：`PrincipalClaims` 只从已验签 `Authorization: Bearer` JWT（HS256 或 OIDC/JWKS `RS256`/`ES256`）或宿主进程环境变量（`--mcp-stdio`）构造；工具入参启用 `DisallowUnknownFields` 严格解码，任何客户端走私 `principal_id` / 租户 / 水印字段一律直接 `-32602` 拒绝。
+- **纯 Go 零 Python 主链路与即时撤销**：`knote build`、`knote reconcile`、`knote retrieve` 与 `knote serve` 全程单二进制原生运行。执行 `/v1/admin/revoke` 时立即轮转 `QueryCache` Epoch 并阻断旧 Epoch 在途请求，配合 `HIGHER_CONSISTENCY` 实查确保已撤销内容毫秒级不可见。
+
+---
+
+## 核心能力
+
+| 维度 | 能力说明（`v0.5.0`） |
+| :--- | :--- |
+| **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；带审计日志的 `/v1/admin/{refresh,revoke}` |
+| **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；预构建中英文分词作用域倒排 BM25；FIFO 有界可选 Vector RRF 融合（上限 `10,000`）；并发 OpenFGA `BatchCheck`；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
+| **结构化 ReBAC 对账** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、`document`、`entity`、`claim`）；`knote reconcile` 原子持久化本地状态（`.knote/openfga_structural_state.json`），文档删除时向 OpenFGA 真实删边，同时绝不改动人工/IdP 授予的 ACL（`member`、`viewer`、`editor`、`restricted`） |
+| **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；可选 Bubble Tea TUI（`knote tui`）与 OpenSPG/KAG 插件（`--backend kag`） |
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart TB
+  Clients["MCP 客户端 (Claude Code / Cursor / Codex · HTTP 或 --mcp-stdio)"]
+
+  subgraph Gateway["knote serve · 在线 MCP 网关 (internal/gateway)"]
+    Auth["传输层鉴权 (HS256 JWT · OIDC/JWKS RS256/ES256 · Stdio 进程凭据)"]
+    Guards["Origin 白名单 · 并发控制 (503) · 每主体令牌桶限流 (429)"]
+    Scope["ScopeManager (双指针防漂移 · 单调 Epoch · /v1/admin/* + 审计 JSONL)"]
+  end
+
+  subgraph Pipeline["受权检索管线 (internal/knowledge/authorized)"]
+    Discover["分页资源发现 (上限 10,000 资源)"]
+    PreAuth["并发 OpenFGA BatchCheck (单批 512 · 并发度 4)"]
+    Engine["纯 Go 作用域引擎 (指针缓存 · 倒排 BM25 · Claim 遍历 · 15s 实查缓存)"]
+    Evidence["Seed 精确收窄片段 · Citation 实时复核 · 反探测错误收敛"]
+  end
+
+  subgraph State["控制面与状态存储"]
+    FGAClient["OpenFGA 1.1 服务 (结构边 + IdP 主体 ACL)"]
+    Bundles["不可变知识包 (artifacts/current.json · PruneOldArtifactBundles)"]
+    ReconcileCLI["knote build 与 knote reconcile (原子增量状态)"]
+  end
+
+  Clients -->|"Bearer JWT + JSON-RPC 2.0"| Auth
+  Auth --> Guards --> Scope --> Discover --> PreAuth --> Engine --> Evidence
+  PreAuth <-->|"HIGHER_CONSISTENCY 实时校验"| FGAClient
+  Engine -->|"摘要校验读取"| Bundles
+  ReconcileCLI -->|"离线构建与包 GC"| Bundles
+  ReconcileCLI -->|"增量写边与真实删边"| FGAClient
+```
+
+更多模块拓扑、包边界约束与内部设计细节请参阅 [`doc/architecture.md`](doc/architecture.md) 与 [`AGENTS.md`](AGENTS.md)。
+
+---
 
 ## 快速开始
 
+5 分钟内本地拉起一套零 Python、零外部大模型密钥的端到端受权 MCP 服务。
+
+### 1. 安装 `knote`
+
+**方式一：下载预编译产物（推荐）**
+
+从 [GitHub Releases](https://github.com/zzqDeco/knote/releases) 下载对应平台压缩包（`linux`/`darwin`/`windows`，`amd64`/`arm64`）和 `checksums.txt`：
+
+```bash
+VERSION=v0.5.0
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+TAR="knote_${VERSION}_${OS}_${ARCH}.tar.gz"
+
+curl -fsSLO "https://github.com/zzqDeco/knote/releases/download/${VERSION}/${TAR}"
+curl -fsSLO "https://github.com/zzqDeco/knote/releases/download/${VERSION}/checksums.txt"
+grep "${TAR}" checksums.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+tar -xzf "${TAR}"
+mv "knote_${VERSION}_${OS}_${ARCH}/knote" ./knote
+```
+
+**方式二：从源码编译**（需要 `Go 1.24.4+`）
+
 ```bash
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
+```
+
+### 2. 离线构建知识包
+
+将 Markdown 或 `.txt` 文档放入 `<workspace>/sources/`，生成确定性知识包并查看状态：
+
+```bash
+mkdir -p ./my-kb/sources
+cat <<'EOF' > ./my-kb/sources/handbook.md
+# Engineering Handbook
+
+Zero-trust MCP retrieval authorizes every document and claim before ranking.
+EOF
+
+./bin/knote build --workspace ./my-kb --retain-bundles 5 --json
+./bin/knote status --workspace ./my-kb --json
+```
+
+### 3. 启动 OpenFGA、导入权限模型、对账结构边并授予首条 ACL
+
+拉起一个带预共享令牌鉴权的本地 OpenFGA `v1.15.1` 实例：
+
+```bash
+docker run -d --name knote-openfga -p 127.0.0.1:8080:8080 \
+  openfga/openfga:v1.15.1 run \
+  --datastore-engine memory \
+  --authn-method preshared \
+  --authn-preshared-keys dev-openfga-token
+```
+
+创建 Store 并导入 [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga)（用 `jq` 提取输出的 Store ID 和 Model ID，也可从输出手动复制）：
+
+```bash
+export KNOTE_OPENFGA_ENDPOINT="http://127.0.0.1:8080"
+export KNOTE_OPENFGA_API_TOKEN="dev-openfga-token"
+
+STORE_OUT=$(GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 \
+  store create --api-url "$KNOTE_OPENFGA_ENDPOINT" --api-token "$KNOTE_OPENFGA_API_TOKEN" \
+  --name knote --model internal/authz/model/authorization.fga)
+
+export KNOTE_OPENFGA_STORE_ID=$(printf '%s' "$STORE_OUT" | jq -r '.store.id')
+export KNOTE_OPENFGA_MODEL_ID=$(printf '%s' "$STORE_OUT" | jq -r '.model.id // .authorization_model_id')
+```
+
+预览并写入结构关系元组（`organization`、`knowledge_base`、`document`、`entity`、`claim`）：
+
+```bash
+# 仅预览（无需连接 OpenFGA）
+./bin/knote reconcile --workspace ./my-kb --org acme --dry-run --json
+
+# 写入 OpenFGA（默认持久化 .knote/openfga_structural_state.json，后续删文档会自动清理旧边）
+./bin/knote reconcile --workspace ./my-kb --org acme --json
+```
+
+为用户 `alice` 授予组织成员资格和知识库可读权限。**注意：`knote reconcile` 只同步知识库结构关系**，绝不管理人工或 IdP 权限；如果不写主体 ACL，所有查询默认 Fail-Closed 返回 `protected content is unavailable`：
+
+```bash
+GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 tuple write \
+  --api-url "$KNOTE_OPENFGA_ENDPOINT" --api-token "$KNOTE_OPENFGA_API_TOKEN" \
+  --store-id "$KNOTE_OPENFGA_STORE_ID" --model-id "$KNOTE_OPENFGA_MODEL_ID" \
+  user:alice member organization:acme
+
+GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 tuple write \
+  --api-url "$KNOTE_OPENFGA_ENDPOINT" --api-token "$KNOTE_OPENFGA_API_TOKEN" \
+  --store-id "$KNOTE_OPENFGA_STORE_ID" --model-id "$KNOTE_OPENFGA_MODEL_ID" \
+  user:alice viewer knowledge_base:KnoteKB
+```
+
+### 4. 启动在线 MCP 网关（`knote serve`）
+
+选择对称 HS256 JWT（`KNOTE_MCP_JWT_SECRET`）或 OIDC/JWKS（`KNOTE_MCP_JWKS_URL`）鉴权方式启动服务：
+
+```bash
+export KNOTE_MCP_JWT_SECRET="replace-with-at-least-32-byte-random-secret"
+# 或启用非对称 OIDC/JWKS（与 KNOTE_MCP_JWT_SECRET 互斥）：
+# export KNOTE_MCP_JWKS_URL="https://idp.example.com/.well-known/jwks.json"
+
+export KNOTE_ADMIN_TOKEN="replace-with-operator-admin-token"
+export KNOTE_MCP_JWT_ISSUER="https://auth.example.internal"   # 可选
+export KNOTE_MCP_JWT_AUDIENCE="knote-mcp"                   # 可选
+# export KNOTE_ADMIN_AUDIT_PATH="/tmp/knote-admin-audit.jsonl" # 可选绝对路径
+
+./bin/knote serve --workspace ./my-kb --listen 127.0.0.1:8090 \
+  --rate-limit-rpm 300 --max-concurrent 64
+```
+
+### 5. 签发测试 JWT 并接入 MCP 客户端
+
+本地开发可直接使用 Python 3 标准库为 `alice` 签发一张合规 HS256 JWT（`sub`、`identity_watermark`、`exp` 为必填声明）并立即验证：
+
+```bash
+ALICE_JWT=$(python3 - <<'PY'
+import base64, hashlib, hmac, json, os, time
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+hdr = b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+pl = b64(json.dumps({
+    k: v for k, v in {
+        "sub": "alice",
+        "identity_watermark": "wm_alice_v1",
+        "iss": os.environ.get("KNOTE_MCP_JWT_ISSUER"),
+        "aud": os.environ.get("KNOTE_MCP_JWT_AUDIENCE"),
+        "exp": int(time.time()) + 3600,
+    }.items() if v is not None
+}, separators=(",", ":")).encode())
+sig = b64(hmac.new(os.environ["KNOTE_MCP_JWT_SECRET"].encode(), f"{hdr}.{pl}".encode(), hashlib.sha256).digest())
+print(f"{hdr}.{pl}.{sig}")
+PY
+)
+
+curl -fsS http://127.0.0.1:8090/healthz
+curl -fsS -X POST http://127.0.0.1:8090/mcp \
+  -H "Authorization: Bearer ${ALICE_JWT}" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":"zero-trust","include_paths":true}}}'
+```
+
+MCP 宿主配置示例（Claude Code / Cursor / Codex）：
+
+<details>
+<summary>MCP 客户端配置（Streamable HTTP 与本地 <code>--mcp-stdio</code>）</summary>
+
+**Streamable HTTP**（团队共享远程服务）：
+
+```json
+{
+  "mcpServers": {
+    "knote": {
+      "type": "http",
+      "url": "http://127.0.0.1:8090/mcp",
+      "headers": {
+        "Authorization": "Bearer <JWT-FOR-PRINCIPAL>"
+      }
+    }
+  }
+}
+```
+
+**本地 Stdio**（开发者单机托管）：
+
+```json
+{
+  "mcpServers": {
+    "knote": {
+      "command": "/path/to/knote",
+      "args": ["serve", "--workspace", "/path/to/my-kb", "--mcp-stdio"],
+      "env": {
+        "KNOTE_OPENFGA_ENDPOINT": "http://127.0.0.1:8080",
+        "KNOTE_OPENFGA_STORE_ID": "<store-ulid>",
+        "KNOTE_OPENFGA_MODEL_ID": "<model-ulid>",
+        "KNOTE_OPENFGA_API_TOKEN": "<openfga-token>",
+        "KNOTE_PERMISSIONED_PRINCIPAL": "alice",
+        "KNOTE_PERMISSIONED_IDENTITY_WATERMARK": "wm_alice_v1"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+### 6. 在线撤销、零停机热重载与 Headless CLI
+
+```bash
+# CLI 无头受权检索（适合脚本与 CI）
+KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alice_v1 \
+  ./bin/knote retrieve --workspace ./my-kb --query "zero-trust" --include-paths --json
+
+# 立即撤销资源缓存（加 --retire 可全局退役该资源）
+./bin/knote revoke --endpoint http://127.0.0.1:8090 --resource res_0123... --json
+
+# 重新 build & reconcile 后热切换当前服务知识包（无需重启）
+./bin/knote revoke --endpoint http://127.0.0.1:8090 --refresh --json
+```
+
+---
+
+## MCP 协议与 HTTP 接口
+
+`knote serve` 实现 MCP JSON-RPC 2.0 **`2025-03-26`** 规范（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`），单请求体上限 `1 MiB`。
+
+### HTTP 端点
+
+| 方法与路径 | 认证方式 | 职责与状态码语义 |
+| :--- | :--- | :--- |
+| `GET /healthz` | 无（无内容响应） | 返回 `200`（`status`、`backend`、`projection_ready`）；若当前知识包与工作区指针不一致则返回 `503` |
+| `POST /mcp` | Bearer JWT（`HS256` 或 `JWKS`） | Streamable HTTP MCP 端点；校验 `--allowed-origins`（`403`）、并发上限（`503`）、每主体限流（`429` + `Retry-After`）、鉴权（`401`）、方法限制（`405`）与严格 JSON 参数校验（未知/走私字段直接 `-32602`） |
+| `POST /v1/admin/revoke` | `KNOTE_ADMIN_TOKEN` Bearer | 轮转缓存 Epoch 并使 `{resource_ids, retire}` 失效，可选写入无内容审计 JSONL |
+| `POST /v1/admin/refresh` | `KNOTE_ADMIN_TOKEN` Bearer | 原子切换最新发布的知识包作用域并轮转 Epoch，无需重启进程 |
+
+### MCP 工具契约（`additionalProperties: false`）
+
+| 工具名 | 入参 Schema | 行为说明 |
+| :--- | :--- | :--- |
+| `knote_retrieve_evidence` | `query`（string, minLength `1`, **必填**），`include_paths`（boolean, 可选） | 前置 OpenFGA 授权 + 作用域检索 + 实时 Claim 遍历；返回 `mode: "evidence_only"`、`evidence_package.items`、精准匹配 chunk 片段 `supporting_evidence` 及可选实体-断言路径 `paths` |
+| `knote_open_citation` | `evidence_package`（object, **必填**），`citation_handle`（string, minLength `1`, **必填**） | 校验摘要与水印绑定，并在 OpenFGA 实时复核权限后返回对应原文或 chunk 片段；失败统一返回 `"citation is unavailable"` |
+| `knote_read_derived_artifact` | `resource`（object `ResourceHandle`, **必填**） | 校验派生摘要包血缘并实时检查全部支撑源权限边界 |
+| `knote_scope_status` | `{}`（空对象） | 返回当前知识包版本、OpenFGA Store/Model、Revision Epoch、Cache Epoch 与同步状态（无业务内容） |
+
+<details>
+<summary><code>knote_retrieve_evidence</code> 返回结构示例</summary>
+
+```json
+{
+  "mode": "evidence_only",
+  "projection_version": "prj_...",
+  "visibility_fingerprint": "...",
+  "evidence_package": {
+    "items": [
+      {
+        "resource": { "type": "entity", "resource_id": "res_..." },
+        "content": "Engineering Handbook",
+        "supports": [
+          {
+            "claim_id": "clm_...",
+            "evidence_resources": [{ "type": "chunk", "resource_id": "res_chunk_..." }]
+          }
+        ],
+        "citation": { "handle": "cit_..." }
+      }
+    ],
+    "supporting_evidence": [
+      {
+        "resource": { "type": "chunk", "resource_id": "res_chunk_..." },
+        "content": "Zero-trust MCP retrieval authorizes every document and claim before ranking.",
+        "citation": { "handle": "cit_chunk_..." }
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+### JWT Claims 规范（HTTP 网关）
+
+| Claim | 是否必填 | 约束与行为 |
+| :--- | :--- | :--- |
+| `sub` | 必填 | OpenFGA 原始用户 ID，**不要带 `user:` 前缀** |
+| `identity_watermark` | 必填 | 非空不透明身份版本标记（`<= 128` 字符），参与缓存隔离键构造 |
+| `exp` | 必填 | Unix 秒级过期时间戳（默认允许 `30s` 时钟偏移） |
+| `nbf`, `iss`, `aud` | 可选 | 若存在 `nbf` 或服务端配置了 `--jwt-issuer` / `--jwt-audience` 则强制校验（`aud` 兼容 string 与 string[]） |
+| `sid`, `agent_id`, `task_id` | 可选 | 会话与 Agent 追踪标记（未传 `sid` 时回退至 `Mcp-Session-Id` 请求头或 Token SHA-256 前缀） |
+| `consistency` | 可选 | `"higher_consistency"`（默认）或 `"minimize_latency"` |
+
+支持签名算法：**`HS256`**（`KNOTE_MCP_JWT_SECRET`，至少 16 字节，建议 32+ 字节）或 OIDC/JWKS **`RS256` 与 RFC 7515 64 字节 `r\|\|s` `ES256`**（`KNOTE_MCP_JWKS_URL`，非回环地址强制 HTTPS，默认 5 分钟缓存 TTL 与 10 秒强制刷新冷却期）。
+
+---
+
+## 配置参考
+
+### 网关与身份认证环境变量
+
+| 变量名 | 适用命令 | 说明 |
+| :--- | :--- | :--- |
+| `KNOTE_MCP_JWT_SECRET` | `serve`（HTTP） | 对称 HS256 验签密钥（与 `KNOTE_MCP_JWKS_URL` 互斥） |
+| `KNOTE_MCP_JWKS_URL` | `serve`（HTTP） | OIDC JWKS 公钥端点 URL（支持 `RS256` / `ES256`；非回环强制 HTTPS） |
+| `KNOTE_MCP_JWT_ISSUER` / `KNOTE_MCP_JWT_AUDIENCE` | `serve`（HTTP） | 期望匹配的 `iss` / `aud` 声明 |
+| `KNOTE_ADMIN_TOKEN` | `serve`, `revoke` | `/v1/admin/{refresh,revoke}` 管理员 Bearer Token |
+| `KNOTE_ADMIN_AUDIT_PATH` | `serve`（HTTP） | 可选管理员操作无内容审计 JSONL **绝对路径** |
+| `KNOTE_PERMISSIONED_PRINCIPAL` | `serve --mcp-stdio`, `retrieve` | Stdio / CLI 模式下受信任的主体 ID（不含 `user:`） |
+| `KNOTE_PERMISSIONED_IDENTITY_WATERMARK` | `serve --mcp-stdio`, `retrieve` | Stdio / CLI 模式下的身份水印 |
+
+### OpenFGA、检索引擎与遥测环境变量
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `KNOTE_OPENFGA_ENDPOINT` | 必填 | OpenFGA HTTP 地址（非回环地址强制 HTTPS） |
+| `KNOTE_OPENFGA_STORE_ID` | 必填 | OpenFGA Store ULID |
+| `KNOTE_OPENFGA_MODEL_ID` | 必填 | OpenFGA Authorization Model ULID |
+| `KNOTE_OPENFGA_API_TOKEN` | 必填 | OpenFGA Bearer API Token |
+| `KNOTE_OPENFGA_TIMEOUT` | `3s` | 单批 OpenFGA Check/Write 超时时间 |
+| `KNOTE_OPENFGA_CONSISTENCY` | `higher_consistency` | `higher_consistency` 或 `minimize_latency` |
+| `KNOTE_PERMISSIONED_BACKEND` | `hybrid` | `hybrid`（纯 Go）或 `kag`（可选 Python OpenSPG 适配器） |
+| `KNOTE_PERMISSIONED_TELEMETRY_PATH` | 未设置 | 可选闭式无内容 JSONL 遥测输出**绝对路径** |
+
+### CLI 子命令速查
+
+| 子命令 | 核心参数 | 用途 |
+| :--- | :--- | :--- |
+| `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--backend`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
+| `knote build` | `--workspace`, `--backend`（`hybrid`\|`kag`）, `--retain-bundles`（`5`）, `--json` | 从 `sources/` 构建不可变知识包并执行旧版本 GC |
+| `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组并增量写入/删除至 OpenFGA |
+| `knote retrieve` | `--workspace`, `--query`（必填）, `--backend`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
+| `knote revoke` | `--endpoint`, `--resource`（逗号分隔）, `--retire`, `--refresh`, `--json` | 触发缓存 Epoch 失效、资源全局退役或线上热重载 |
+| `knote status` | `--workspace`, `--json` | 查看当前知识包就绪状态、作用域与 Git 状态 |
+| `knote tui` / `knote [flags]` | `--workspace`, `--resume`, `--version` | 启动可选 Bubble Tea 交互式工作台（兼容旧根参数） |
+
+---
+
+## 性能基准与当前边界
+
+在**阿里云 ECS（2 vCPU / 2 GiB RAM，Debian 13.6）** 同机部署真实 **OpenFGA `v1.15.1`**（`HIGHER_CONSISTENCY`，memory 存储）环境下，使用官方 Release 二进制包实测数据：
+
+| 语料规模 | 版本 | 构建耗时 | Reconcile 耗时 | 冷查询 | 无缓存热查询 P50 / P95 | 15s 缓存热查询 P50 / P95 | 内存 RSS（`knote` / OpenFGA） |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **120 篇文档**（606 资源 · 1,213 元组） | `v0.4.1` | 2056.4 ms | 274.4 ms | 1512.5 ms | 1025.3 / 1164.7 ms | — | 39.5 / 67.8 MB |
+| **120 篇文档**（606 资源 · 1,213 元组） | **`v0.5.0`** | **1801.6 ms** | **222.7 ms** | **714.6 ms** | **616.0 / 713.6 ms** | **24.1 / 28.1 ms** | 44.8 / 76.5 MB |
+| **600 篇文档**（3,006 资源 · 6,013 元组） | **`v0.5.0`** | 16986.6 ms | 2049.0 ms | 4919.1 ms | 4078.8 / 5532.6 ms | **39.5 / 73.4 ms** | 76.7 / 58.4 MB |
+
+*120 篇文档同语料下 30 次多用户并发查询（`alice`/`bob`/`charlie`，6 并发）实测 P50 = `68.6 ms`、P95 = `168.6 ms`。*
+
+> [!NOTE]
+> **当前能力边界（面向 `v0.6.0` 演进方向）**
+> - **单进程状态存储**：`ScopeManager` Epoch、缓存失效记录及限流令牌桶目前位于 `knote serve` 单进程内存内；多副本高可用部署需要接入 Redis / PostgreSQL 协调状态以同步 `/v1/admin/revoke`。
+> - **线上默认开启 BM25**：`knote serve` 默认运行预建倒排索引的纯 Go BM25 与 Claim 图谱遍历；`EmbeddingVectorScorer`（10,000 上限 FIFO 缓存）已就绪，离线构建向量持久化及线上默认混检接线仍在后续规划中。
+> - **单库 10,000 资源发现上限**：冷查询/未命中缓存的查询会对候选集执行并发 OpenFGA `BatchCheck`（单批 512 × 4 并发），耗时随单库资源数线性增长（2C2G 下 ~3k 资源约 `4.1s`）；后续将推进 Document 级 OpenFGA `ListObjects` 权限下推与增量 `knote build`。
+> - **暂未开放的能力**：`internal/repository/remote` 远程 GitOps 持久化与受权模式 `/eval` 仍处于待实现状态。
+
+---
+
+## 可选模式与开发者验证
+
+<details>
+<summary>可选 Bubble Tea TUI 工作台（<code>knote tui</code> / Eino ADK）</summary>
+
+```bash
 KNOTE_KAG_FAKE=1 \
 KNOTE_EINO_PROVIDER=openai-compatible \
 KNOTE_EINO_MODEL=<model> \
 KNOTE_EINO_API_KEY=<api-key> \
 KNOTE_EINO_BASE_URL=<openai-compatible-base-url> \
-./bin/knote --workspace tests/fixtures/basic-kb
+./bin/knote tui --workspace tests/fixtures/basic-kb
 ```
 
-`KNOTE_KAG_FAKE=1` 只切换到确定性 KAG adapter；Eino ChatModel runtime 仍然需要 OpenAI-compatible model 配置。
+TUI 内带副作用的命令（`/build`、`/commit`、`/release`、`/checkout`）会触发内嵌二次确认（`Enter`/`y` 确认，`n`/`Esc` 取消）。受权模式会话在 `.knote/sessions/`（POSIX `0700`/`0600`）附带 `.authorization.json` 水印信封并在 `/resume` 发生作用域漂移时 Fail-Closed；受权模式下 `/eval` 默认禁用。
 
-TUI 内可执行：
+</details>
 
-```text
-> /build
-> 当前知识库的核心结论是什么？
-> /versions
-> /diff
-> /commit
-```
+<details>
+<summary>可选 OpenSPG / KAG Python 插件（<code>--backend kag</code>）</summary>
 
-带副作用的命令（`/build`、`/commit`、`/release`、`/checkout`）会先打开内嵌确认提示。按 `Enter` 或 `y` 单次确认，按 `n` 或 `Esc` 取消。`/eval` 当前会 fail closed，因为旧 evaluation 路径依赖非 permissioned explain；在 evaluation 全程经过 authorized evidence boundary 前不会开放。
-
-常用启动参数：
+Python 适配器（[`adapters/kag/knote_kag_adapter.py`](adapters/kag/knote_kag_adapter.py)）支持接入 OpenSPG/KAG `0.8.0`：
 
 ```bash
-./bin/knote --workspace <path>
-./bin/knote --resume <session-id>
-./bin/knote --version
-./bin/knote --help
-```
-
-## KAG 模式
-
-真实 KAG 集成面向 OpenSPG/KAG `0.8.0`。本地未启动 OpenSPG 时，可用 `KNOTE_KAG_FAKE=1` 运行确定性开发模式。
-
-```bash
+# 确定性 Fake 冒烟（无需 OpenSPG）
 KNOTE_KAG_FAKE=1 go test ./...
 scripts/smoke_fake_mvp.sh
-```
 
-`scripts/smoke_fake_mvp.sh` 会优先复用已有的 `bin/knote`；如需验证其他 binary，可设置 `KNOTE_BIN=/path/to/knote`。macOS 下默认用 `go run` 驱动 PTY，避免本机未签名 binary 偶发启动卡住；如需强制验证已构建 binary，设置 `KNOTE_SMOKE_FORCE_BIN=1`。该 legacy fake smoke 不能替代 built-binary permissioned acceptance。
-
-如需指定 Python 解释器，设置 `KNOTE_PYTHON=/path/to/python`。
-
-真实 KAG 执行需要：
-
-1. 本机 OpenSPG 服务运行在 `http://127.0.0.1:8887`。
-2. `KNOTE_PYTHON` 指向的 Python 环境已安装 `openspg-kag`。
-3. Markdown 或 text 源文件放在 `sources/` 下。
-4. 发布候选前在一次性 OpenSPG project 或 stack 上运行 `scripts/smoke_real_kag.sh`；该 compatibility smoke 不会删除服务端 project 数据。
-
-Phase 2 permissioned graph smoke 与上述 legacy compatibility 检查相互独立。它只使用仓库内公开合成 fixture，启动固定版本的临时 OpenFGA/OpenSPG 容器，并在退出时删除容器和 volume：
-
-```bash
+# 真实 OpenSPG + OpenFGA 集成冒烟（见 docs/permissioned-kag-real-smoke.md）
 KNOTE_PERMISSIONED_GRAPH_REAL_SMOKE=1 \
 KNOTE_PYTHON=/path/to/openspg-kag-0.8-python \
 scripts/smoke_permissioned_graph_real.sh
 ```
 
-CI 会运行不需要凭据的确定性部分：`python3 tests/smoke/permissioned_graph_real_smoke.py --self-test`。固定镜像 digest、外部临时 stack 规则和完整阶段说明见 `docs/permissioned-kag-real-smoke.md`。
+</details>
 
-真实 permissioned CLI composition 需要显式设置 `KNOTE_PERMISSIONED=1`，关闭 `KNOTE_KAG_FAKE`，配置真实的 `KNOTE_KAG_PERMISSIONED_PROVIDER=module:factory`、当前 selected artifact bundle，以及完整的 OpenFGA principal、identity、endpoint、store、model 和 token。配置不完整会在 TUI 启动前失败；provider 或网络在请求期间失败时会 fail closed，且不会回退到 legacy query。变量、启动边界、信任模型和无泄露排障流程见 `docs/permissioned-kag-operations.md`。
-
-adapter 会在 `.knote/kag-runtime/` 写入稳定排序的 JSON corpus 和生成的 starter config；需要自定义模型、namespace 或 project 时，把该 config 复制到 `.knote/kag_config.yaml`。KAG runtime 缓存不会进 Git。
-
-## 会话
-
-会话以 JSONL event log 保存在 `.knote/sessions/`。`/clear` 只清空当前 TUI 投影视图，不删除历史；`/new` 创建新 session；`/resume` 列出最近 session；`/resume <session-id>` 在 TUI 中恢复历史。
-
-Permissioned session 还会保存只含元数据的 authorization envelope。只有当前 tenant、knowledge base、principal、authorization model、identity/ACL watermark、task scope 和 consistency preference 全部匹配时才允许 replay；缺失或变化都会在加载历史前 fail closed。撤权会阻止之后的 cache、citation 和 session replay，但无法收回用户已经查看或复制的内容。
-
-`KNOTE_PERMISSIONED_TELEMETRY_PATH` 是可选的无正文 operational JSONL sink。其封闭 schema 只包含固定事件分类、聚合计数、布尔值、耗时、比率和 percentile/budget 结果，不包含正文、标识符、路径、prompt、错误文本、endpoint 或 secret。sink 失败不会影响授权，也不会进入 TUI 或 session history。
-
-## Runtime 分层
-
-TUI 只调用 `internal/runtime`，不直接接触 KAG、Git、repository 或 KAG adapter。runtime 是 Eino-only：slash command 由 runtime 确定性路由，自然语言 turn 通过带 knote tools 的 Eino ADK ChatModelAgent 执行。
+<details>
+<summary>本地 CI 验收矩阵与发布规范</summary>
 
 ```bash
-KNOTE_EINO_PROVIDER=openai-compatible \
-KNOTE_EINO_MODEL=gpt-4o-mini \
-KNOTE_EINO_API_KEY=your-api-key \
-KNOTE_EINO_BASE_URL=https://api.openai.com/v1 \
-./bin/knote --workspace tests/fixtures/basic-kb
-```
-
-`KNOTE_EINO_MODEL_PROFILE` 用于选择 `.knote/config.yaml` 中的模型 profile，默认是 `default`。环境变量会覆盖被选中的 profile。也支持 `OPENAI_MODEL`、`OPENAI_API_KEY`、`OPENAI_BASE_URL`；存在这些覆盖时 provider 默认按 `openai-compatible` 处理。`KNOTE_EINO_REASONING_EFFORT` 支持 `low`、`medium`、`high`。`KNOTE_RUNTIME_MODE=direct` 会被拒绝。
-
-带副作用的 Eino tools 必须经过 runtime side-effect gate，这和 TUI 中 `/build`、`/commit`、`/release`、`/checkout` 的确认规则保持一致。
-
-本地 CLIProxyAPI/OpenAI-compatible smoke 可保持 proxy 运行后执行：
-
-```bash
-KNOTE_EINO_BASE_URL=http://127.0.0.1:8317/v1 \
-KNOTE_EINO_MODEL=gpt-5.3-codex-spark \
-KNOTE_EINO_REASONING_EFFORT=low \
-scripts/smoke_eino_local_proxy.sh
-```
-
-脚本会先探测 `/v1/models`，再启动 Eino-only TUI，要求模型调用 permissioned `knote_query` tool，并等待 evidence-bound 的 `knote-authorized-ok` 响应。可以显式设置 `KNOTE_EINO_API_KEY`，设置 `KNOTE_CLIPROXY_CONFIG`，或让脚本尝试 `~/.cli-proxy-api/config.yaml`、Homebrew `etc/cliproxyapi.conf` 等 CLIProxyAPI 默认配置路径。
-
-## 版本和评估
-
-`knote` 使用 Git commit 表示知识版本，Git tag 表示发布版本，branch 表示候选实验版本。
-
-- 未配置 authorization provider 时，`/diff` 显示 `.knote/config.yaml`、`sources/`、`artifacts/`、`evals/` 的当前知识变更。Permissioned runtime 会阻止 raw diff，因为其内容没有绑定授权上下文。
-- `/commit [message]` 只 stage 上述知识路径，并在确认后提交。
-- `/versions` 列出最近 commit、tag 和当前版本标记。
-- `/checkout <ref>` 必须确认，dirty workspace 时会显示额外警告。
-- Versioned service 可以读取 `evals/questions.jsonl` 并写入 `evals/results.jsonl`、`evals/report.md`，但当前 permissioned runtime 不暴露 `/eval`，因为旧 explain 依赖不在 authorized boundary 内。
-- `/release [tag]` 要求 workspace 干净，且最近 eval report 无 adapter error、没有过期。Permissioned evaluation 暂不可用期间，项目产品版本通过已评审的 GitHub release workflow 发布。
-
-## 验收
-
-默认验收命令：
-
-Python 门禁使用 Python 3.11，与 CI 保持一致。
-
-```bash
-KNOTE_KAG_FAKE=1 go test ./...
+KNOTE_KAG_FAKE=1 go test -count=1 ./...
 python3 -m unittest discover -s adapters/kag -p '*test*.py'
 GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml
 python3 tests/smoke/permissioned_graph_real_smoke.py --self-test
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
 scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
-PYTHON=/usr/bin/python3 KNOTE_SMOKE_FORCE_BIN=1 scripts/smoke_fake_mvp.sh
 ```
 
-`scripts/smoke_permissioned_binary.sh` 使用同一个已构建 binary，覆盖 authorized query/explain/resume、permission-bound 与 revoked resume、deny、empty result、telemetry sink failure、provider failure 和 OpenFGA backend failure。编译检查、`go run`、直接 Go service test 或 fake MVP smoke 都不能替代该门禁。
+项目采用单一 `main` 主干开发模式（Trunk-Based），通过 GitHub Actions 从已验证的 `main` 提交切出不可变 `release/vMAJOR.MINOR.PATCH` 归档分支完成发布。详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
-手动 Eino/OpenAI-compatible 验收：
+</details>
 
-```bash
-KNOTE_EINO_BASE_URL=http://127.0.0.1:8317/v1 \
-KNOTE_EINO_MODEL=gpt-5.3-codex-spark \
-KNOTE_EINO_REASONING_EFFORT=low \
-scripts/smoke_eino_local_proxy.sh
-```
+---
 
-真实 KAG 手动验收：
+## 文档索引
 
-```bash
-KNOTE_PYTHON=/path/to/python KNOTE_KAG_HOST=http://127.0.0.1:8887 scripts/smoke_real_kag.sh
-```
+- [`doc/architecture.md`](doc/architecture.md) — 详细检索流水线、模块拓扑与安全不变量
+- [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC 权限模型定义
+- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.5.0`）
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — 主干分支开发、PR 门禁与发版流程
+- [`AGENTS.md`](AGENTS.md) — 工程约束与包依赖边界（由 `tests/boundary/boundary_test.go` 强制校验）
+- [`docs/permissioned-kag-operations.md`](docs/permissioned-kag-operations.md) · [`docs/permissioned-kag-acceptance.md`](docs/permissioned-kag-acceptance.md) · [`docs/permissioned-kag-real-smoke.md`](docs/permissioned-kag-real-smoke.md) — 运维合约与 OpenSPG 联调文档
 
-Phase 2 permissioned graph 手动验收：
+---
 
-```bash
-KNOTE_PERMISSIONED_GRAPH_REAL_SMOKE=1 \
-KNOTE_PYTHON=/path/to/openspg-kag-0.8-python \
-scripts/smoke_permissioned_graph_real.sh
-```
+## 许可证
 
-## 当前范围
+`knote` 采用 **[Functional Source License, Version 1.1, MIT Future License (`FSL-1.1-MIT`)](LICENSE)** 协议：当前允许内部使用、非商业教育与科研、面向被许可方的专业服务及非竞争性再分发；每个版本自发布满两周年起自动转换为宽松的 **MIT License**。
 
-`v0.3.1` 包含 `v0.3.0` 的 OpenFGA 授权契约、确定性 catalog/projection bundle、精确 resource/graph/Claim binding、无正文 discover/retrieve/expand、只接收已授权 evidence 的 generate、有界逐跳 Claim traversal、可安全撤权的 cache/citation/session replay、受保护查询面、可选真实 operator composition、无正文 telemetry，以及确定性、built-binary 与真实 permissioned acceptance；同时修复 artifact-changing side effect 后的授权作用域刷新。
-
-`v0.3.1` 不包含 web UI、desktop app、cloud sync、多用户协作 UI、独立版本数据库、把 OpenSPG 作为 serving 授权边界、默认开启 permissioned mode、permissioned `/eval`，或 MCP 依赖。推进 `main` 和创建 release tag 仍必须分别经过评审和明确确认。
+Copyright (c) 2026 Ziqian Zhao.
