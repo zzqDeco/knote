@@ -4,23 +4,23 @@
 
 ## Version Status
 
-The latest published releases and checksums are listed on [GitHub Releases](https://github.com/zzqDeco/knote/releases). Starting with `v0.4.0`:
+The latest published releases and checksums are listed on [GitHub Releases](https://github.com/zzqDeco/knote/releases). Starting with `v0.4.0` and hardened in `v0.5.0`:
 
-- **Online MCP-First Gateway (`internal/gateway`, `knote serve`)**: Hosts immutable knowledge bundles centrally, authenticates callers per request via HS256 Bearer JWT (HTTP) or static OS credentials (`--mcp-stdio`), enforces server-side OpenFGA authorization before and after retrieval, and exposes **Evidence-First** tools (`knote_retrieve_evidence`, `knote_open_citation`, `knote_read_derived_artifact`, `knote_scope_status`) plus live `/v1/admin/refresh` and `/v1/admin/revoke` control endpoints.
-- **Pure-Go Hybrid Retrieval Default (`internal/knowledge/hybrid`)**: Executes paginated discovery, scoped zero-leakage BM25 ranking, optional pre-filtered Vector RRF scoring, and native Go `claim_bindings.jsonl` traversal completely in-process with zero Python subprocesses on the query hot path.
-- **Full Structural ReBAC Reconciliation (`internal/authz`)**: Projects deterministic structural OpenFGA tuples (`knowledge_base`, `document`, `entity`, `claim`) via `knote reconcile` without touching human or IdP ACL grants (`viewer`, `editor`, `restricted`, `member`).
+- **Online MCP-First Gateway (`internal/gateway`, `knote serve`)**: Hosts immutable knowledge bundles centrally, authenticates callers per request via HS256 Bearer JWT, OIDC/JWKS (`RS256` / `ES256`), or static OS credentials (`--mcp-stdio`), enforces per-principal rate limiting and HTTP concurrency limits, enforces server-side OpenFGA authorization before and after retrieval, and exposes **Evidence-First** tools (`knote_retrieve_evidence`, `knote_open_citation`, `knote_read_derived_artifact`, `knote_scope_status`) plus live audited `/v1/admin/refresh` and `/v1/admin/revoke` control endpoints.
+- **Pure-Go Hybrid Retrieval Default (`internal/knowledge/hybrid`)**: Executes pointer-cached paginated discovery (up to `10,000` resources), pre-indexed zero-leakage scoped BM25 ranking, bounded optional pre-filtered Vector RRF scoring, parallel OpenFGA `BatchCheck`, TTL-bounded `RetrieveEvidence` revalidation caching, and native Go `claim_bindings.jsonl` traversal completely in-process with zero Python subprocesses on the query hot path.
+- **Full Structural ReBAC Reconciliation (`internal/authz`)**: Projects deterministic structural OpenFGA tuples (`knowledge_base`, `document`, `entity`, `claim`) via `knote reconcile` with atomic local reconciliation state tracking real structural writes and deletions without touching human or IdP ACL grants (`viewer`, `editor`, `restricted`, `member`).
 - **Trunk-Based Release Governance**: Uses `main` as the sole ongoing development branch and cuts immutable `release/vMAJOR.MINOR.PATCH` archive branches; see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 Core packages:
 
 - `cmd/knote`: single binary composition root and CLI control plane (`serve`, `build`, `retrieve`, `reconcile`, `revoke`, `status`, `tui`)
-- `internal/gateway`: Streamable HTTP & stdio MCP (`2025-03-26`) server, HS256/static auth, scope/epoch manager, and admin handlers
-- `internal/knowledge/hybrid`: pure-Go scoped BM25 + optional pre-filtered vector RRF + native Go Claim traversal
-- `internal/knowledge/authorized`: fail-closed discovery, pre-ranking/per-hop authorization, `RetrieveEvidence`, manifest-keyed bundle cache, epoch-rotated query cache, and citation/derived-artifact gates
+- `internal/gateway`: Streamable HTTP & stdio MCP (`2025-03-26`) server, HS256 & OIDC/JWKS (`RS256`/`ES256`) auth, per-principal rate limiter, concurrency gate, scope/epoch manager, admin audit log, and admin handlers
+- `internal/knowledge/hybrid`: pure-Go pointer-cached inverted-index scoped BM25 + bounded optional pre-filtered vector RRF + native Go Claim traversal
+- `internal/knowledge/authorized`: fail-closed discovery, parallel pre-ranking/per-hop authorization, TTL-bounded `RetrieveEvidence` revalidation cache, pointer-keyed bundle cache, epoch-rotated query cache, and citation/derived-artifact gates
 - `internal/knowledge/versioned`: versioned build/query/explain/eval/diff/commit/release/checkout orchestration and catalog projection builds
-- `internal/authz`: OpenFGA 1.1 ReBAC model, local/OpenFGA clients, full structural & Claim tuple projection/reconciliation, and epoch revocation lifecycle
+- `internal/authz`: OpenFGA 1.1 ReBAC model, local/OpenFGA clients, full structural & Claim tuple projection/reconciliation with atomic delta state, and epoch revocation lifecycle
 - `internal/catalog`: deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe projection storage
-- `internal/repository/local`: workspace config, sessions, atomic artifact bundles, and Git version control
+- `internal/repository/local`: workspace config, sessions, atomic artifact bundles, bundle GC (`PruneOldArtifactBundles`), lightweight `current.json` pointer reads, and Git version control
 - `internal/protocol` & `internal/telemetry`: stable security/graph contracts and content-free closed-schema JSONL telemetry
 - `internal/tui`, `internal/runtime`, `internal/runtime/eino`, `internal/eino/tools`: optional interactive Bubble Tea workbench and Eino ADK runner
 - `internal/knowledge/kag` & `adapters/kag`: optional Python NDJSON bridge for OpenSPG/KAG
@@ -39,12 +39,14 @@ Place Markdown or `.txt` files under `<workspace>/sources/`, then build and insp
 
 ```bash
 ./bin/knote build --workspace ./my-kb --json
+# Retain a custom number of recent bundles (default 5; 0 disables GC)
+./bin/knote build --workspace ./my-kb --retain-bundles 5 --json
 ./bin/knote status --workspace ./my-kb --json
 ```
 
 ### 2. Project & Reconcile Structural OpenFGA Tuples
 
-Preview structural tuples (`knowledge_base`, `document`, `entity`, `claim`) derived from the published bundle, or apply them directly to an OpenFGA store:
+Preview structural tuples (`knowledge_base`, `document`, `entity`, `claim`) derived from the published bundle, or apply them directly to an OpenFGA store (`knote reconcile` persists local reconciliation state at `<workspace>/.knote/openfga_structural_state.json` by default so removed documents produce real OpenFGA tuple deletions on subsequent runs):
 
 ```bash
 ./bin/knote reconcile --workspace ./my-kb --org acme --dry-run --json
@@ -58,6 +60,8 @@ export KNOTE_OPENFGA_STORE_ID="<store-ulid>"
 export KNOTE_OPENFGA_MODEL_ID="<model-ulid>"
 export KNOTE_OPENFGA_API_TOKEN="<openfga-token>"
 ./bin/knote reconcile --workspace ./my-kb --org acme --json
+# Or force a full bootstrap write ignoring local state:
+./bin/knote reconcile --workspace ./my-kb --org acme --full --json
 ```
 
 ### 3. Start the Online Streamable HTTP MCP Gateway
@@ -67,19 +71,23 @@ export KNOTE_OPENFGA_ENDPOINT="http://127.0.0.1:8080"
 export KNOTE_OPENFGA_STORE_ID="<store-ulid>"
 export KNOTE_OPENFGA_MODEL_ID="<model-ulid>"
 export KNOTE_OPENFGA_API_TOKEN="<openfga-token>"
+# Configure either symmetric HS256 JWT or OIDC JWKS (mutually exclusive):
 export KNOTE_MCP_JWT_SECRET="<at-least-32-byte-hmac-secret>"
+# export KNOTE_MCP_JWKS_URL="https://idp.example.com/.well-known/jwks.json"
 export KNOTE_ADMIN_TOKEN="<operator-admin-bearer-token>"
 # Optional:
 # export KNOTE_MCP_JWT_ISSUER="https://auth.example.internal"
 # export KNOTE_MCP_JWT_AUDIENCE="knote-mcp"
+# export KNOTE_ADMIN_AUDIT_PATH="/var/log/knote/admin-audit.jsonl"
 
-./bin/knote serve --workspace ./my-kb --listen 127.0.0.1:8090
+./bin/knote serve --workspace ./my-kb --listen 127.0.0.1:8090 \
+  --rate-limit-rpm 300 --max-concurrent 64
 ```
 
 Endpoints exposed by `knote serve`:
 
 - `GET /healthz`: content-free health and bundle sync check
-- `POST /mcp`: Streamable HTTP MCP (`2025-03-26`) protected by HS256 Bearer JWT + optional `--allowed-origins`
+- `POST /mcp`: Streamable HTTP MCP (`2025-03-26`) protected by HS256 or OIDC/JWKS (`RS256`/`ES256`) Bearer JWT, per-principal rate limiting (`429` + `Retry-After`), concurrency gating (`503`), and optional `--allowed-origins`
 - `POST /v1/admin/revoke`: cache-epoch invalidation or global retirement (`./bin/knote revoke --endpoint http://127.0.0.1:8090 --resource res_...`)
 - `POST /v1/admin/refresh`: hot reload selected bundle scope without restart (`./bin/knote revoke --endpoint http://127.0.0.1:8090 --refresh`)
 
