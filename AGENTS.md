@@ -7,16 +7,16 @@
 ## Architecture
 
 - `cmd/knote` is the composition root: dispatches CLI control-plane and online gateway subcommands (`serve`, `build`, `retrieve`, `reconcile`, `revoke`, `status`, `tui`) while keeping root flag compatibility (`--workspace`, `--resume`, `--version`), and wires storage/authz/hybrid/Eino dependencies.
-- `internal/gateway` owns the online Streamable HTTP & stdio MCP (`2025-03-26`) gateway, HS256 JWT / static stdio authenticators, server-side scope/epoch manager, `/healthz`, `/mcp`, and `/v1/admin/{refresh,revoke}` endpoints (must not import `internal/tui`, `internal/runtime`, `internal/eino`, or `internal/repository/local`).
-- `internal/knowledge/hybrid` owns the pure-Go scoped BM25 + optional pre-filtered Vector RRF + native Claim traversal `PrimitiveBackend` with zero Python on the query hot path (must not import `internal/tui`, `internal/runtime`, or `internal/repository/local`).
+- `internal/gateway` owns the online Streamable HTTP & stdio MCP (`2025-03-26`) gateway, HS256 & OIDC/JWKS (`RS256`/`ES256`) / static stdio authenticators, per-principal rate limiting, concurrency gating, content-free admin audit emission, server-side scope/epoch manager, `/healthz`, `/mcp`, and `/v1/admin/{refresh,revoke}` endpoints (must not import `internal/tui`, `internal/runtime`, `internal/eino`, or `internal/repository/local`).
+- `internal/knowledge/hybrid` owns the pure-Go pointer-cached inverted-index scoped BM25 + FIFO-bounded pre-filtered Vector RRF + native Claim traversal `PrimitiveBackend` with zero Python on the query hot path (must not import `internal/tui`, `internal/runtime`, or `internal/repository/local`).
 - `internal/tui` owns Bubble Tea views and keyboard interaction only (must not import `internal/knowledge` or `internal/repository`).
 - `internal/runtime` owns Eino-only session/thread lifecycle, slash routing, side-effect confirmation state, authorization binding, and session replay filtering (must not import `internal/tui`, `internal/knowledge/kag`, or `internal/repository/local`).
 - `internal/runtime/eino` and `internal/eino/tools` bridge Eino ADK `ChatModelAgent` and shallow `InvokableTool` adapters.
 - `internal/knowledge/versioned` owns versioned build/query/explain/eval/diff/commit/release/checkout orchestration and catalog projection builds.
-- `internal/knowledge/authorized` owns the fail-closed permissioned query and Evidence-First (`RetrieveEvidence`) gateway, bounded per-hop Claim traversal, manifest-keyed bundle cache, epoch-rotated query cache, citations, and revocation handling.
-- `internal/authz` owns the OpenFGA 1.1 ReBAC model, local/OpenFGA clients, full structural Catalog tuple projection (`ProjectCatalogStructuralTuples`), Claim tuple reconciliation, and epoch-based revocation lifecycle.
+- `internal/knowledge/authorized` owns the fail-closed permissioned query and Evidence-First (`RetrieveEvidence`) gateway, bounded parallel `BatchCheck` & per-hop Claim traversal, pointer-keyed bundle cache, epoch-rotated & TTL-bounded query cache, citations, and revocation handling.
+- `internal/authz` owns the OpenFGA 1.1 ReBAC model, local/OpenFGA clients, full structural Catalog tuple projection (`ProjectCatalogStructuralTuples`), stateful delta tuple reconciliation (`StructuralReconcileState`), Claim tuple reconciliation, and epoch-based revocation lifecycle.
 - `internal/catalog` owns deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe cross-platform projection storage.
-- `internal/repository` (`local`, `remote`) owns workspace, config, session, eval, atomic artifact bundle, and Git version persistence.
+- `internal/repository` (`local`, `remote`) owns workspace, config, session, eval, lightweight artifact pointer reads, bundle GC (`PruneOldArtifactBundles`), atomic artifact bundle, and Git version persistence.
 - `internal/protocol` contains stable event, artifact, graph-query, and security contract types.
 - `internal/telemetry` owns the content-free closed-schema operational telemetry contract and JSONL sink.
 - `internal/knowledge/kag` and `adapters/kag` form the sole optional Python NDJSON stdio boundary for heavy OpenSPG/KAG extraction and sandboxed permissioned primitive providers.

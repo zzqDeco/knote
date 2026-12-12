@@ -3,6 +3,55 @@
 This project follows semantic versioning. GitHub Releases remains the source of
 truth for published tags and binary assets.
 
+## [0.5.0] - 2026-12-12
+
+### Added
+
+- **OIDC / JWKS Gateway Authentication (`internal/gateway`)**: Added pure-Go
+  stdlib `JWKSJWTAuthenticator` (`KNOTE_MCP_JWKS_URL`, mutually exclusive with
+  `KNOTE_MCP_JWT_SECRET`), supporting `RS256` and RFC 7515 `r||s` `ES256`
+  signatures, coalesced JWKS refresh on unknown `kid` with refresh cooldown,
+  HTTPS enforcement for non-loopback hosts, and `iss`/`aud`/`exp`/`nbf` checks.
+- **Gateway Abuse Protection & Admin Audit (`internal/gateway`, `cmd/knote/serve.go`)**:
+  Added bounded LRU per-principal token-bucket rate limiting (`PrincipalRateLimiter`,
+  `--rate-limit-rpm`, default `300`, returning HTTP `429` with `Retry-After`),
+  bounded HTTP request concurrency (`--max-concurrent`, default `64`, returning
+  HTTP `503`), and content-free structured JSONL audit logging for `/v1/admin/*`
+  (`AdminAuditEvent`, `KNOTE_ADMIN_AUDIT_PATH`).
+- **Stateful Structural OpenFGA Delta Deletes (`internal/authz`, `cmd/knote`)**:
+  Added cross-platform atomic `authz.StructuralReconcileState` persistence
+  (default `<workspace>/.knote/openfga_structural_state.json`) so `knote reconcile`
+  computes and applies real OpenFGA tuple deletions across builds (`writes_count`,
+  `deletes_count`, `--full`, `--state-file`).
+- **Artifact Bundle Retention / GC (`internal/repository/local`, `cmd/knote`)**:
+  Added publication-lock-serialized `(*local.Store).PruneOldArtifactBundles`
+  wired into `knote build --retain-bundles` (default `5`), pruning stale bundles
+  while always preserving the actively selected bundle.
+
+### Changed
+
+- **O(1) Pointer-Keyed Bundle & Hybrid Caches (`internal/repository`, `internal/knowledge/authorized`, `internal/knowledge/hybrid`)**:
+  Added `repository.SelectedArtifactPointerReader` (`ReadCurrentArtifactPointer`)
+  so warm reads in `BundleEvidenceLoader` and `hybrid.Engine` validate only the
+  lightweight `artifacts/current.json` pointer before reusing in-memory verified
+  indexes with fail-closed dual-pointer drift checks.
+- **Scoped BM25 Inverted Index (`internal/knowledge/hybrid`)**: Pre-built
+  per-bundle inverted-index postings once per selected bundle so
+  `scoreScopedBM25` scores only documents matching query terms without scanning
+  unrelated corpus documents while preserving zero unauthorized IDF leakage.
+- **Traversal & Check Scale Ceilings (`internal/protocol`, `cmd/knote`, `adapters/kag`, `internal/knowledge/authorized`)**:
+  Raised `MaxGraphTotalResources` to `10_000` and `MaxGraphBatchChecks` to `512`
+  across Go (`protocol/graph_query.go`, `productionTraversalConfig()`) and Python
+  (`adapters/kag/knote_kag_adapter.py`), and enabled bounded parallel OpenFGA
+  `BatchCheck` (`TraversalConfig.BatchCheckConcurrency = 4`).
+- **TTL-Bounded `RetrieveEvidence` Caching (`internal/knowledge/authorized`)**:
+  Extended `QueryCache` to cache authorized `RetrieveEvidence` results for `15s`
+  while keeping live `HIGHER_CONSISTENCY` boundary revalidation and immediate
+  epoch/resource revocation invalidation.
+- **Bounded Vector Scorer (`internal/knowledge/hybrid`)**: Replaced unbounded
+  cache growth in `EmbeddingVectorScorer` with a FIFO-bounded `10,000`-entry cap
+  and added `Precompute` for offline/startup document vector warm-up.
+
 ## [0.4.1] - 2026-12-11
 
 ### Fixed
