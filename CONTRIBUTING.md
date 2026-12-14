@@ -3,13 +3,13 @@
 Before changing behavior or security contracts, read:
 - [`AGENTS.md`](AGENTS.md) — non-negotiable engineering, architecture, and branching invariants
 - [`doc/architecture.md`](doc/architecture.md) — layered runtime, authorization, and storage architecture
-- [`doc/adr/`](doc/adr/) — Permissioned KAG security, interception, projection, and provider ADRs
+- [`doc/adr/`](doc/adr/) — Permissioned retrieval, authorization, projection, and architecture ADRs
 
 ---
 
 ## 1. Architecture & Package Boundaries
 
-`knote` is a Go-first enterprise/team permissioned knowledge foundation delivered as a single Go binary (`CGO_ENABLED=0`), with `adapters/kag` as the sole optional Python boundary.
+`knote` is a 100% pure-Go enterprise/team permissioned knowledge foundation delivered as a single static Go binary (`CGO_ENABLED=0`) with zero Python runtime dependencies.
 
 - Preserve the package import boundaries enforced by `tests/boundary/boundary_test.go`.
 - Keep all permissioned paths fail-closed: authorization contexts come exclusively from trusted transport/runtime boundaries, never from LLM tool arguments or untrusted payloads.
@@ -37,10 +37,8 @@ Before changing behavior or security contracts, read:
 Run these gates before merging to `main`:
 
 ```bash
-KNOTE_KAG_FAKE=1 go test ./...
+go test ./...
 GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml
-python3 -m unittest discover -s adapters/kag -p '*test*.py'
-python3 tests/smoke/permissioned_graph_real_smoke.py --self-test
 CGO_ENABLED=0 go build -o /tmp/knote-check ./cmd/knote
 scripts/smoke_permissioned_binary.sh --bin /tmp/knote-check --timeout 180
 ```

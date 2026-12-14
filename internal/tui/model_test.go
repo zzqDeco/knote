@@ -223,7 +223,6 @@ func newTestModelWithAuthorizationProvider(t *testing.T, provider runtime.Author
 	t.Helper()
 	workspace := t.TempDir()
 	mustRun(t, workspace, "git", "init")
-	t.Setenv("KNOTE_KAG_FAKE", "1")
 	rt, initial, err := newTestAgent(t, workspace, provider)
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +244,6 @@ func newTestAgent(t *testing.T, workspace string, provider runtime.Authorization
 	if err != nil {
 		return nil, nil, err
 	}
-	cfg.KAG.Fake = true
 	cfg.Workspace = workspace
 	if err := repo.SaveConfig(ctx, cfg); err != nil {
 		return nil, nil, err

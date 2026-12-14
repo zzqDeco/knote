@@ -14,7 +14,6 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository/local"
@@ -369,15 +368,11 @@ type permissionedAcceptanceHarness struct {
 
 func newPermissionedAcceptanceHarness(t *testing.T, principal, sessionID string) permissionedAcceptanceHarness {
 	t.Helper()
-	const invariant = "acceptance harness initializes deterministic fake KAG and local authorization"
+	const invariant = "acceptance harness initializes deterministic fake backend and local authorization"
 	workspace := t.TempDir()
 	cache, err := authorized.NewQueryCache(32)
 	permissionedAcceptanceNoError(t, invariant, err)
-	probe := &permissionedAcceptanceKAGProbe{backend: kag.Client{
-		AdapterPath: "adapters/kag/knote_kag_adapter.py",
-		Workspace:   workspace,
-		Fake:        true,
-	}}
+	probe := &permissionedAcceptanceKAGProbe{backend: fixture.NewFakeBackend()}
 	application, err := fixture.NewApplication(probe, fixture.ApplicationOptions{
 		Cache:            cache,
 		RetrieverVersion: permissionedAcceptanceRetrieverVersion,

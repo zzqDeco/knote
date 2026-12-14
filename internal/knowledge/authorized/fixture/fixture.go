@@ -3,6 +3,7 @@ package fixture
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +51,127 @@ type Application struct {
 	Service     *authorized.Service
 	coordinator *authorized.RevocationCoordinator
 	authorizer  *authz.LocalAuthorizer
+}
+
+// NewFakeBackend returns a deterministic pure-Go primitive.Backend backed by
+// the fixture resources for offline permissioned tests and local fake demos.
+func NewFakeBackend() primitive.Backend {
+	return fakeBackend{}
+}
+
+type fakeBackend struct{}
+
+func (fakeBackend) Discover(ctx context.Context, request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
+	if ctx == nil {
+		return primitive.DiscoverResult{}, fmt.Errorf("fixture discover requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return primitive.DiscoverResult{}, err
+	}
+	if err := request.Validate(); err != nil {
+		return primitive.DiscoverResult{}, err
+	}
+	allowedTypes := make(map[protocol.ResourceType]struct{}, len(request.ResourceTypes))
+	for _, rt := range request.ResourceTypes {
+		allowedTypes[rt] = struct{}{}
+	}
+	all := []protocol.ResourceHandle{
+		fixtureResource(introResourceID, introContent),
+		fixtureResource(deniedCanaryResourceID, deniedCanaryContent),
+		fixtureResource(overviewResourceID, overviewContent),
+	}
+	resources := make([]protocol.ResourceHandle, 0, len(all))
+	for _, handle := range all {
+		if _, ok := allowedTypes[handle.Type]; !ok {
+			continue
+		}
+		if request.AfterResourceID != "" && handle.ResourceID <= request.AfterResourceID {
+			continue
+		}
+		resources = append(resources, handle)
+	}
+	complete := true
+	if len(resources) > request.Limit {
+		resources = resources[:request.Limit]
+		complete = false
+	}
+	return primitive.DiscoverResult{
+		Mode:      "fake",
+		Resources: resources,
+		Complete:  complete,
+	}, nil
+}
+
+func (fakeBackend) Retrieve(ctx context.Context, request primitive.RetrieveRequest) (primitive.RetrieveResult, error) {
+	if ctx == nil {
+		return primitive.RetrieveResult{}, fmt.Errorf("fixture retrieve requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return primitive.RetrieveResult{}, err
+	}
+	if err := request.Validate(); err != nil {
+		return primitive.RetrieveResult{}, err
+	}
+	allowed := make(map[protocol.ResourceID]protocol.ResourceHandle, len(request.AllowedResources))
+	for _, resource := range request.AllowedResources {
+		allowed[resource.ResourceID] = resource
+	}
+	ranked := []primitive.CandidateHandle{
+		{Resource: fixtureResource(introResourceID, introContent), Score: 0.99},
+		{Resource: fixtureResource(deniedCanaryResourceID, deniedCanaryContent), Score: 0.98},
+		{Resource: fixtureResource(overviewResourceID, overviewContent), Score: 0.90},
+	}
+	candidates := make([]primitive.CandidateHandle, 0, len(ranked))
+	for _, candidate := range ranked {
+		resource, ok := allowed[candidate.Resource.ResourceID]
+		if !ok || resource != candidate.Resource {
+			continue
+		}
+		candidates = append(candidates, candidate)
+		if len(candidates) == request.Limit {
+			break
+		}
+	}
+	return primitive.RetrieveResult{
+		Mode:       "fake",
+		Candidates: candidates,
+	}, nil
+}
+
+func (fakeBackend) Expand(ctx context.Context, _ primitive.ExpandRequest) (primitive.ExpandResult, error) {
+	if ctx == nil {
+		return primitive.ExpandResult{}, fmt.Errorf("fixture expand requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return primitive.ExpandResult{}, err
+	}
+	return primitive.ExpandResult{}, primitive.ErrUnsupportedPrimitive
+}
+
+func (fakeBackend) Generate(ctx context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
+	if ctx == nil {
+		return primitive.GenerateResult{}, fmt.Errorf("fixture generate requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return primitive.GenerateResult{}, err
+	}
+	if err := request.Validate(); err != nil {
+		return primitive.GenerateResult{}, err
+	}
+	result := primitive.GenerateResult{Mode: "fake"}
+	contents := make([]string, len(request.Evidence))
+	for index, evidence := range request.Evidence {
+		contents[index] = evidence.Content
+		result.Citations = append(result.Citations, primitive.CitationHandle{
+			Handle:     evidence.CitationHandle,
+			ResourceID: evidence.Resource.ResourceID,
+		})
+		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
+		result.Trace.ResourceIDs = append(result.Trace.ResourceIDs, evidence.Resource.ResourceID)
+	}
+	result.Answer = "Fake authorized answer: " + strings.Join(contents, " ")
+	result.Trace.Count = len(result.Trace.ResourceIDs)
+	return result, nil
 }
 
 // New returns a deterministic service for the fake retrieve projection.

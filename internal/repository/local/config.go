@@ -17,13 +17,8 @@ func defaultConfig(workspace string) repository.Config {
 			BuildDefault: "confirm",
 			GitDefault:   "confirm",
 		},
-		KAG: repository.KAGConfig{
-			AdapterPath: "adapters/kag/knote_kag_adapter.py",
-			Host:        "http://127.0.0.1:8887",
-			ProjectID:   "1",
-			Namespace:   "KnoteKB",
-			Language:    "en",
-			RuntimeDir:  ".knote/kag-runtime",
+		Knowledge: repository.KnowledgeConfig{
+			Namespace: "KnoteKB",
 		},
 		Models: map[string]repository.ModelProfile{
 			"default": {Provider: "local", Model: "deterministic"},
@@ -70,23 +65,8 @@ func normalizeConfig(cfg repository.Config, workspace string) repository.Config 
 	if cfg.Permissions.GitDefault == "" {
 		cfg.Permissions.GitDefault = "confirm"
 	}
-	if cfg.KAG.Host == "" {
-		cfg.KAG.Host = "http://127.0.0.1:8887"
-	}
-	if cfg.KAG.AdapterPath == "" {
-		cfg.KAG.AdapterPath = "adapters/kag/knote_kag_adapter.py"
-	}
-	if cfg.KAG.ProjectID == "" {
-		cfg.KAG.ProjectID = "1"
-	}
-	if cfg.KAG.Namespace == "" {
-		cfg.KAG.Namespace = "KnoteKB"
-	}
-	if cfg.KAG.Language == "" {
-		cfg.KAG.Language = "en"
-	}
-	if cfg.KAG.RuntimeDir == "" {
-		cfg.KAG.RuntimeDir = ".knote/kag-runtime"
+	if cfg.Knowledge.Namespace == "" {
+		cfg.Knowledge.Namespace = "KnoteKB"
 	}
 	if cfg.Models == nil {
 		cfg.Models = map[string]repository.ModelProfile{

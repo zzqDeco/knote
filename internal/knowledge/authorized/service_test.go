@@ -722,7 +722,7 @@ func TestQueryRejectsExistingTombstoneBeforeGenerate(t *testing.T) {
 				t.Fatalf("query error = %v, want protected content unavailable", err)
 			}
 			if backend.retrieveCalls != 1 || backend.generateCalls != 0 {
-				t.Fatalf("KAG calls: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+				t.Fatalf("backend calls: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
 			}
 		})
 	}
@@ -731,7 +731,7 @@ func TestQueryRejectsExistingTombstoneBeforeGenerate(t *testing.T) {
 func TestQueryFailsClosedWithoutFallback(t *testing.T) {
 	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
 	t.Run("retrieve error", func(t *testing.T) {
-		backend := &queryTestKAG{retrieveErr: errors.New("KAG unavailable")}
+		backend := &queryTestKAG{retrieveErr: errors.New("backend unavailable")}
 		authorizer := &queryTestAuthorizer{}
 		loader := &queryTestLoader{}
 		service := queryTestService(t, backend, authorizer, loader, 0, 2)

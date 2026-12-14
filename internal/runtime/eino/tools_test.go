@@ -18,14 +18,14 @@ import (
 
 func TestSideEffectExecutorSurfacesBuildAdapterFailure(t *testing.T) {
 	exec := NewSideEffectExecutor(map[string]einotool.InvokableTool{
-		einotools.NameBuild: staticTool{name: einotools.NameBuild, out: `{"adapter_error":"KAG build failed","manifest":{"version":1}}`},
+		einotools.NameBuild: staticTool{name: einotools.NameBuild, out: `{"adapter_error":"projection build failed","manifest":{"version":1}}`},
 	})
 	events, err := exec(context.Background(), runtime.SideEffectRequest{
 		SessionID:       "sess_eino",
 		ToolName:        einotools.NameBuild,
 		ArgumentsInJSON: "{}",
 	})
-	if err == nil || !strings.Contains(err.Error(), "KAG build failed") {
+	if err == nil || !strings.Contains(err.Error(), "projection build failed") {
 		t.Fatalf("expected adapter failure, got err=%v events=%+v", err, events)
 	}
 	if !hasToolEvent(events, protocol.EventToolError) || !hasToolEvent(events, protocol.EventError) {
@@ -208,7 +208,7 @@ func TestPermissionedSideEffectOutputsHaveFixedShapes(t *testing.T) {
 			tool: einotools.NameBuild,
 			output: `{"manifest":{"path":"` + resultCanary + `","document_count":97},` +
 				`"bundle_manifest":{"hash":"` + resultCanary + `","namespace":"` + resultCanary + `","authz_object":"` + resultCanary + `","authz_version":"` + resultCanary + `"},` +
-				`"kag_data":{"mode":"` + resultCanary + `"}}`,
+				`"build_data":{"mode":"` + resultCanary + `"}}`,
 			eventType: protocol.EventBuildComplete,
 		},
 		{tool: einotools.NameCommit, output: `{"hash":"` + resultCanary + `","path":"` + resultCanary + `"}`, eventType: protocol.EventVersionChanged},
@@ -265,7 +265,7 @@ func TestPermissionedSlashBuildConfirmationKeepsSideEffectResultsFixed(t *testin
 			tool: staticTool{name: einotools.NameBuild, out: `{
 				"manifest":{"path":"SUCCESS_PRIVATE_PATH_CANARY","count":97},
 				"bundle_manifest":{"hash":"SUCCESS_HASH_CANARY","namespace":"SUCCESS_NAMESPACE_CANARY","authz_object":"SUCCESS_AUTHZ_CANARY"},
-				"kag_data":{"mode":"SUCCESS_KAG_CANARY"}
+				"build_data":{"mode":"SUCCESS_BUILD_CANARY"}
 			}`},
 		},
 		{

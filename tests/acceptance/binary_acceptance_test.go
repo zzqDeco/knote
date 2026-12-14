@@ -1,0 +1,620 @@
+package acceptancetest
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/zzqDeco/knote/internal/authz"
+	"github.com/zzqDeco/knote/internal/catalog"
+	"github.com/zzqDeco/knote/internal/knowledge/versioned"
+	"github.com/zzqDeco/knote/internal/protocol"
+	"github.com/zzqDeco/knote/internal/repository/local"
+)
+
+const (
+	acceptanceStoreID       = "01GXSA8YR785C4FYS3C0RTG7B1"
+	acceptanceModelID       = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	acceptanceOpenFGAToken  = "openfga-acceptance-secret-token"
+	acceptanceJWTSecret     = "acceptance-hs256-jwt-secret-at-least-32-bytes"
+	acceptanceAdminToken    = "acceptance-admin-secret-token"
+	acceptanceBackendSecret = "OPENFGA_BACKEND_SECRET_CANARY_999"
+	aliceCanary             = "ALICE_PRIVATE_CANARY_ALPHA_777"
+	sharedCanary            = "SHARED_TEAM_CANARY_BETA_444"
+)
+
+func TestBuiltBinaryPermissionedEndToEndAcceptance(t *testing.T) {
+	binPath := resolveAcceptanceBinary(t)
+
+	// 1. --version sanity check.
+	versionOut, versionErr, code := runBinary(t, binPath, []string{"--version"}, nil, "")
+	if code != 0 || !strings.Contains(versionOut, "version=") {
+		t.Fatalf("--version code=%d stdout=%q stderr=%q", code, versionOut, versionErr)
+	}
+
+	// 2. Start in-process OpenFGA 1.1 server backed by authz.LocalAuthorizer.
+	fga := newMockOpenFGAServer(t)
+	defer fga.Close()
+
+	// 3. Cold workspace native build (zero Python, zero LLM).
+	workspace := t.TempDir()
+	mustWriteFile(t, filepath.Join(workspace, "sources", "alice-secret.md"),
+		"# Alice Private Note\n\n"+aliceCanary+" confidential roadmap detail.\n")
+	mustWriteFile(t, filepath.Join(workspace, "sources", "shared-guide.md"),
+		"# Shared Engineering Guide\n\n"+sharedCanary+" team architecture handbook.\n")
+
+	buildOut, buildErr, code := runBinary(t, binPath, []string{"build", "--workspace", workspace, "--json"}, nil, "")
+	if code != 0 {
+		t.Fatalf("knote build failed code=%d stderr=%s", code, buildErr)
+	}
+	var buildRes versioned.BuildResult
+	if err := json.Unmarshal([]byte(buildOut), &buildRes); err != nil {
+		t.Fatalf("decode build JSON: %v\n%s", err, buildOut)
+	}
+	if buildRes.BundleManifest.ProjectionVersion == "" || buildRes.Manifest.DocumentCount != 2 {
+		t.Fatalf("unexpected build result: %+v", buildRes)
+	}
+	if got := buildRes.BuildData["mode"]; got != string(versioned.ModeNative) {
+		t.Fatalf("build_data.mode = %v, want %q", got, versioned.ModeNative)
+	}
+
+	// Status reports projection_ready=true.
+	statusOut, statusErr, code := runBinary(t, binPath, []string{"status", "--workspace", workspace, "--json"}, nil, "")
+	if code != 0 {
+		t.Fatalf("knote status failed code=%d stderr=%s", code, statusErr)
+	}
+	var statusPayload struct {
+		ProjectionReady   bool   `json:"projection_ready"`
+		ProjectionVersion string `json:"projection_version"`
+	}
+	if err := json.Unmarshal([]byte(statusOut), &statusPayload); err != nil {
+		t.Fatalf("decode status JSON: %v\n%s", err, statusOut)
+	}
+	if !statusPayload.ProjectionReady || statusPayload.ProjectionVersion != buildRes.BundleManifest.ProjectionVersion {
+		t.Fatalf("unexpected status payload: %+v", statusPayload)
+	}
+
+	// 4. Reconcile structural tuples into mock OpenFGA.
+	fgaEnv := map[string]string{
+		"KNOTE_OPENFGA_ENDPOINT":  fga.URL(),
+		"KNOTE_OPENFGA_STORE_ID":  acceptanceStoreID,
+		"KNOTE_OPENFGA_MODEL_ID":  acceptanceModelID,
+		"KNOTE_OPENFGA_API_TOKEN": acceptanceOpenFGAToken,
+	}
+	recOut, recErr, code := runBinary(t, binPath, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"}, fgaEnv, "")
+	if code != 0 {
+		t.Fatalf("knote reconcile failed code=%d stderr=%s", code, recErr)
+	}
+	var recPayload struct {
+		Applied     bool `json:"applied"`
+		WritesCount int  `json:"writes_count"`
+	}
+	if err := json.Unmarshal([]byte(recOut), &recPayload); err != nil {
+		t.Fatalf("decode reconcile JSON: %v\n%s", err, recOut)
+	}
+	if !recPayload.Applied || recPayload.WritesCount == 0 {
+		t.Fatalf("unexpected reconcile summary: %+v", recPayload)
+	}
+
+	// Inspect published projection to locate document resource IDs and grant subject ACLs.
+	aliceDoc, sharedDoc := findPublishedDocs(t, workspace)
+	aliceViewerTuple := authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: aliceDoc.AuthorizationObject}
+	for _, tuple := range []authz.Tuple{
+		{User: "user:alice", Relation: authz.RelationMember, Object: "organization:acme"},
+		{User: "user:bob", Relation: authz.RelationMember, Object: "organization:acme"},
+		aliceViewerTuple,
+		{User: "user:alice", Relation: authz.RelationViewer, Object: sharedDoc.AuthorizationObject},
+		{User: "user:bob", Relation: authz.RelationViewer, Object: sharedDoc.AuthorizationObject},
+	} {
+		if err := fga.authorizer.AddTuple(tuple); err != nil {
+			t.Fatalf("AddTuple(%+v): %v", tuple, err)
+		}
+	}
+
+	// 5. CLI retrieve: allowed vs denied vs backend failure.
+	aliceRetrieveEnv := mergeEnv(fgaEnv, map[string]string{
+		"KNOTE_PERMISSIONED_PRINCIPAL":          "alice",
+		"KNOTE_PERMISSIONED_IDENTITY_WATERMARK": "wm_alice_v1",
+	})
+	retOut, retErr, code := runBinary(t, binPath, []string{"retrieve", "--workspace", workspace, "--query", aliceCanary, "--json"}, aliceRetrieveEnv, "")
+	if code != 0 {
+		t.Fatalf("alice retrieve failed code=%d stderr=%s", code, retErr)
+	}
+	if !strings.Contains(retOut, aliceCanary) {
+		t.Fatalf("alice retrieve omitted authorized canary: %s", retOut)
+	}
+
+	bobRetrieveEnv := mergeEnv(fgaEnv, map[string]string{
+		"KNOTE_PERMISSIONED_PRINCIPAL":          "bob",
+		"KNOTE_PERMISSIONED_IDENTITY_WATERMARK": "wm_bob_v1",
+	})
+	bobOut, bobErr, code := runBinary(t, binPath, []string{"retrieve", "--workspace", workspace, "--query", aliceCanary, "--json"}, bobRetrieveEnv, "")
+	if strings.Contains(bobOut, aliceCanary) || strings.Contains(bobErr, aliceCanary) {
+		t.Fatalf("bob retrieve leaked alice canary! stdout=%s stderr=%s", bobOut, bobErr)
+	}
+	if code == 0 {
+		var bobPayload struct {
+			EvidencePackage protocol.EvidencePackage `json:"evidence_package"`
+		}
+		if err := json.Unmarshal([]byte(bobOut), &bobPayload); err != nil {
+			t.Fatalf("decode bob retrieve JSON: %v", err)
+		}
+		for _, item := range bobPayload.EvidencePackage.Items {
+			if item.Resource.ResourceID == aliceDoc.ResourceID {
+				t.Fatalf("bob received alice document in evidence package: %+v", item)
+			}
+		}
+	}
+
+	// OpenFGA 503 failure must fail closed and never leak backend error secrets.
+	fga.setFailBackend(true)
+	failOut, failErr, code := runBinary(t, binPath, []string{"retrieve", "--workspace", workspace, "--query", sharedCanary, "--json"}, aliceRetrieveEnv, "")
+	fga.setFailBackend(false)
+	if code == 0 {
+		t.Fatalf("retrieve succeeded while OpenFGA returned 503: %s", failOut)
+	}
+	if strings.Contains(failOut, acceptanceBackendSecret) || strings.Contains(failErr, acceptanceBackendSecret) {
+		t.Fatalf("backend 503 leaked secret canary! stdout=%s stderr=%s", failOut, failErr)
+	}
+
+	// 6. Online HTTP MCP server (`knote serve`) end-to-end: /healthz, /mcp, /v1/admin/{revoke,refresh}.
+	listenAddr := freeLocalAddr(t)
+	serveEnv := mergeEnv(fgaEnv, map[string]string{
+		"KNOTE_MCP_JWT_SECRET": acceptanceJWTSecret,
+		"KNOTE_ADMIN_TOKEN":    acceptanceAdminToken,
+	})
+	serveCmd := exec.Command(binPath, "serve", "--workspace", workspace, "--listen", listenAddr)
+	serveCmd.Env = buildEnvList(serveEnv)
+	var serveStderr bytes.Buffer
+	serveCmd.Stderr = &serveStderr
+	if err := serveCmd.Start(); err != nil {
+		t.Fatalf("start knote serve: %v", err)
+	}
+	t.Cleanup(func() {
+		if serveCmd.Process != nil {
+			_ = serveCmd.Process.Kill()
+			_, _ = serveCmd.Process.Wait()
+		}
+	})
+
+	baseURL := "http://" + listenAddr
+	waitForHealthz(t, baseURL, &serveStderr)
+
+	aliceJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "alice", "identity_watermark": "wm_alice_v1", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	bobJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "bob", "identity_watermark": "wm_bob_v1", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+
+	// tools/list returns MCP tools.
+	listResp := postMCP(t, baseURL+"/mcp", aliceJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+	})
+	for _, toolName := range []string{"knote_retrieve_evidence", "knote_open_citation", "knote_read_derived_artifact", "knote_scope_status"} {
+		if !strings.Contains(listResp, toolName) {
+			t.Fatalf("tools/list missing %s: %s", toolName, listResp)
+		}
+	}
+
+	// Alice retrieves alice-secret over HTTP MCP and opens its citation.
+	aliceMCP := postMCP(t, baseURL+"/mcp", aliceJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": aliceCanary},
+		},
+	})
+	if !strings.Contains(aliceMCP, aliceCanary) {
+		t.Fatalf("alice HTTP MCP did not return authorized canary: %s", aliceMCP)
+	}
+
+	// Bob querying aliceCanary over HTTP MCP must never see aliceCanary.
+	bobMCP := postMCP(t, baseURL+"/mcp", bobJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": aliceCanary},
+		},
+	})
+	if strings.Contains(bobMCP, aliceCanary) {
+		t.Fatalf("bob HTTP MCP leaked alice canary: %s", bobMCP)
+	}
+
+	// Revoke Alice's viewer tuple and call `knote revoke` against the live server.
+	if err := fga.authorizer.RemoveTuple(aliceViewerTuple); err != nil {
+		t.Fatalf("RemoveTuple: %v", err)
+	}
+	adminEnv := map[string]string{"KNOTE_ADMIN_TOKEN": acceptanceAdminToken}
+	revOut, revErr, code := runBinary(t, binPath, []string{
+		"revoke", "--endpoint", baseURL, "--resource", string(aliceDoc.ResourceID), "--json",
+	}, adminEnv, "")
+	if code != 0 {
+		t.Fatalf("knote revoke failed code=%d stderr=%s", code, revErr)
+	}
+	if !strings.Contains(revOut, `"revoked_count": 1`) && !strings.Contains(revOut, `"revoked_count":1`) {
+		t.Fatalf("unexpected revoke response: %s", revOut)
+	}
+
+	// Alice re-querying aliceCanary after revocation must no longer receive it.
+	aliceAfterRevoke := postMCP(t, baseURL+"/mcp", aliceJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": aliceCanary},
+		},
+	})
+	if strings.Contains(aliceAfterRevoke, aliceCanary) {
+		t.Fatalf("alice HTTP MCP still leaked revoked canary after revoke: %s", aliceAfterRevoke)
+	}
+
+	// Admin refresh succeeds with valid token and fails with bad token.
+	_, refErr, code := runBinary(t, binPath, []string{"revoke", "--endpoint", baseURL, "--refresh", "--json"}, adminEnv, "")
+	if code != 0 {
+		t.Fatalf("knote revoke --refresh failed code=%d stderr=%s", code, refErr)
+	}
+	_, _, badCode := runBinary(t, binPath, []string{"revoke", "--endpoint", baseURL, "--refresh"}, map[string]string{"KNOTE_ADMIN_TOKEN": "wrong-token"}, "")
+	if badCode == 0 {
+		t.Fatal("knote revoke --refresh with wrong admin token unexpectedly succeeded")
+	}
+
+	// 7. Stdio MCP mode (`knote serve --mcp-stdio`) end-to-end.
+	stdioInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"acceptance","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":%q}}}`, sharedCanary),
+	}, "\n") + "\n"
+	stdioOut, stdioErr, code := runBinary(t, binPath, []string{"serve", "--workspace", workspace, "--mcp-stdio"}, bobRetrieveEnv, stdioInput)
+	if code != 0 {
+		t.Fatalf("knote serve --mcp-stdio failed code=%d stderr=%s", code, stdioErr)
+	}
+	if !strings.Contains(stdioOut, `"protocolVersion":"2025-03-26"`) || !strings.Contains(stdioOut, sharedCanary) {
+		t.Fatalf("unexpected stdio MCP output: %s", stdioOut)
+	}
+	if strings.Contains(stdioOut, aliceCanary) {
+		t.Fatalf("stdio MCP leaked alice canary to bob: %s", stdioOut)
+	}
+}
+
+func resolveAcceptanceBinary(t *testing.T) string {
+	t.Helper()
+	if configured := strings.TrimSpace(os.Getenv("KNOTE_ACCEPTANCE_BIN")); configured != "" {
+		abs, err := filepath.Abs(configured)
+		if err != nil {
+			t.Fatalf("resolve KNOTE_ACCEPTANCE_BIN: %v", err)
+		}
+		if _, err := os.Stat(abs); err != nil {
+			t.Fatalf("KNOTE_ACCEPTANCE_BIN %s not found: %v", abs, err)
+		}
+		return abs
+	}
+	binName := "knote"
+	if runtime.GOOS == "windows" {
+		binName = "knote.exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", binPath, "./cmd/knote")
+	buildCmd.Dir = repoRoot
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build acceptance binary: %v\n%s", err, out)
+	}
+	return binPath
+}
+
+type mockOpenFGAServer struct {
+	server      *httptest.Server
+	authorizer  *authz.LocalAuthorizer
+	mu          sync.Mutex
+	failBackend bool
+}
+
+func newMockOpenFGAServer(t *testing.T) *mockOpenFGAServer {
+	t.Helper()
+	localAuthz, err := authz.NewLocalAuthorizer(acceptanceModelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &mockOpenFGAServer{authorizer: localAuthz}
+	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
+	return m
+}
+
+func (m *mockOpenFGAServer) URL() string { return m.server.URL }
+func (m *mockOpenFGAServer) Close()      { m.server.Close() }
+
+func (m *mockOpenFGAServer) setFailBackend(fail bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failBackend = fail
+}
+
+func (m *mockOpenFGAServer) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+acceptanceOpenFGAToken {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":"unauthenticated","message":"invalid token"}`))
+		return
+	}
+	m.mu.Lock()
+	shouldFail := m.failBackend
+	m.mu.Unlock()
+	if shouldFail {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(w, `{"code":"unavailable","message":%q}`, acceptanceBackendSecret)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/stores/" + acceptanceStoreID + "/write":
+		var body struct {
+			Writes struct {
+				TupleKeys []authz.Tuple `json:"tuple_keys"`
+			} `json:"writes"`
+			Deletes struct {
+				TupleKeys []authz.Tuple `json:"tuple_keys"`
+			} `json:"deletes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for _, tuple := range body.Writes.TupleKeys {
+			if err := m.authorizer.AddTuple(tuple); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		for _, tuple := range body.Deletes.TupleKeys {
+			_ = m.authorizer.RemoveTuple(tuple)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	case "/stores/" + acceptanceStoreID + "/check":
+		var body struct {
+			AuthorizationModelID string `json:"authorization_model_id"`
+			TupleKey             struct {
+				User     string `json:"user"`
+				Relation string `json:"relation"`
+				Object   string `json:"object"`
+			} `json:"tuple_key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		decision, err := m.authorizer.Check(r.Context(), authz.CheckRequest{
+			User:                 body.TupleKey.User,
+			Relation:             body.TupleKey.Relation,
+			Object:               body.TupleKey.Object,
+			AuthorizationModelID: body.AuthorizationModelID,
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"allowed": decision.Allowed})
+	case "/stores/" + acceptanceStoreID + "/batch-check":
+		var body struct {
+			AuthorizationModelID string `json:"authorization_model_id"`
+			Checks               []struct {
+				CorrelationID string `json:"correlation_id"`
+				TupleKey      struct {
+					User     string `json:"user"`
+					Relation string `json:"relation"`
+					Object   string `json:"object"`
+				} `json:"tuple_key"`
+			} `json:"checks"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		checks := make([]authz.BatchCheckItem, len(body.Checks))
+		for i, c := range body.Checks {
+			checks[i] = authz.BatchCheckItem{
+				CorrelationID: c.CorrelationID,
+				User:          c.TupleKey.User,
+				Relation:      c.TupleKey.Relation,
+				Object:        c.TupleKey.Object,
+			}
+		}
+		decisions, err := m.authorizer.BatchCheck(r.Context(), authz.BatchCheckRequest{
+			AuthorizationModelID: body.AuthorizationModelID,
+			Checks:               checks,
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		result := make(map[string]map[string]bool, len(decisions))
+		for _, d := range decisions {
+			result[d.CorrelationID] = map[string]bool{"allowed": d.Allowed}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": result})
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func findPublishedDocs(t *testing.T, workspace string) (catalog.ResourceMetadata, catalog.ResourceMetadata) {
+	t.Helper()
+	store := local.New(workspace)
+	raw, err := store.ReadCurrentProjection(context.Background())
+	if err != nil {
+		t.Fatalf("ReadCurrentProjection: %v", err)
+	}
+	var proj catalog.Projection
+	if err := json.Unmarshal(raw, &proj); err != nil {
+		t.Fatalf("unmarshal projection: %v", err)
+	}
+	var aliceDoc, sharedDoc catalog.ResourceMetadata
+	for _, r := range proj.Resources {
+		if r.Type != protocol.ResourceDocument || !r.IsServing() {
+			continue
+		}
+		switch r.SourceKey {
+		case "sources/alice-secret.md":
+			aliceDoc = r
+		case "sources/shared-guide.md":
+			sharedDoc = r
+		}
+	}
+	if aliceDoc.ResourceID == "" || sharedDoc.ResourceID == "" {
+		t.Fatalf("missing published docs: alice=%+v shared=%+v", aliceDoc, sharedDoc)
+	}
+	return aliceDoc, sharedDoc
+}
+
+func runBinary(t *testing.T, bin string, args []string, extraEnv map[string]string, stdin string) (string, string, int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = buildEnvList(extraEnv)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			code = exitErr.ExitCode()
+		} else {
+			t.Fatalf("exec %s %v: %v", bin, args, err)
+		}
+	}
+	return stdout.String(), stderr.String(), code
+}
+
+func buildEnvList(extra map[string]string) []string {
+	env := make([]string, 0, len(os.Environ())+len(extra))
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "KNOTE_") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	for k, v := range extra {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+func mergeEnv(base, overlay map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range overlay {
+		out[k] = v
+	}
+	return out
+}
+
+func freeLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func waitForHealthz(t *testing.T, baseURL string, stderr *bytes.Buffer) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(baseURL + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("knote serve did not become healthy at %s; stderr=%s", baseURL, stderr.String())
+}
+
+func postMCP(t *testing.T, url, bearer string, payload any) string {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(bufio.NewReader(resp.Body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %s status=%d body=%s", url, resp.StatusCode, string(body))
+	}
+	return string(body)
+}
+
+func signHS256(t *testing.T, secret string, claims map[string]any) string {
+	t.Helper()
+	headerRaw, err := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimsRaw, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding
+	signingInput := enc.EncodeToString(headerRaw) + "." + enc.EncodeToString(claimsRaw)
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(signingInput))
+	return signingInput + "." + enc.EncodeToString(mac.Sum(nil))
+}
+
+func mustWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

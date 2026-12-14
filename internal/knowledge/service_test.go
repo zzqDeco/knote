@@ -11,20 +11,18 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
 )
 
-func TestServiceBuildQueryAndEvalWithFakeBackend(t *testing.T) {
+func TestServiceBuildQueryAndEvalNative(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
-	repo.sources["sources/intro.md"] = "# Intro\n\nknote is local-first.\n"
+	repo.sources["sources/intro.md"] = "# Intro\n\nknote is a pure-Go permissioned knowledge foundation.\n"
 	svc := New(Options{
 		Workspace: repo.config.Workspace,
 		Repo:      repo,
-		Backend:   fakeBackend{},
-		Mode:      ModeFake,
+		Mode:      ModeNative,
 	})
 
 	build, err := svc.Build(ctx)
@@ -37,13 +35,16 @@ func TestServiceBuildQueryAndEvalWithFakeBackend(t *testing.T) {
 	if repo.artifacts.Manifest.DocumentCount != 1 {
 		t.Fatalf("artifacts were not written: %+v", repo.artifacts.Manifest)
 	}
+	if got := build.BuildData["mode"]; got != string(ModeNative) {
+		t.Fatalf("build_data.mode = %v, want %q", got, ModeNative)
+	}
 
 	answer, err := svc.Query(ctx, "what is knote?")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(answer.Answer, "Fake KAG answer") {
-		t.Fatalf("unexpected answer: %+v", answer)
+	if answer.Mode != string(ModeNative) || !strings.Contains(answer.Answer, "Built 1 documents and 1 chunks.") {
+		t.Fatalf("unexpected native answer: %+v", answer)
 	}
 
 	report, err := svc.Eval(ctx)
@@ -58,48 +59,19 @@ func TestServiceBuildQueryAndEvalWithFakeBackend(t *testing.T) {
 	}
 }
 
-func TestServiceQueryFallsBackToArtifacts(t *testing.T) {
+func TestServiceQueryWithoutArtifactsReportsGuidance(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
-	repo.sources["sources/intro.md"] = "hello\n"
 	svc := New(Options{
 		Workspace: repo.config.Workspace,
 		Repo:      repo,
-		Backend:   failingBackend{},
-		Mode:      ModeFake,
 	})
-	if _, err := svc.Build(ctx); err != nil {
-		t.Fatal(err)
-	}
 	answer, err := svc.Query(ctx, "what is here?")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(answer.Answer, "artifacts fallback") || answer.AdapterError == "" {
-		t.Fatalf("expected fallback answer with adapter error, got %+v", answer)
-	}
-}
-
-func TestServiceBuildFailsBeforeWritingArtifactsWhenBackendFails(t *testing.T) {
-	ctx := context.Background()
-	repo := newMemoryRepo()
-	repo.sources["sources/intro.md"] = "# Intro\n\nknote is local-first.\n"
-	svc := New(Options{
-		Workspace: repo.config.Workspace,
-		Repo:      repo,
-		Backend:   buildFailingBackend{},
-		Mode:      ModeReal,
-	})
-
-	build, err := svc.Build(ctx)
-	if err == nil {
-		t.Fatal("expected build to fail when backend build fails")
-	}
-	if build.AdapterError == "" {
-		t.Fatalf("expected adapter error in build result: %+v", build)
-	}
-	if repo.writeArtifactsCalls != 0 {
-		t.Fatalf("backend failure wrote artifacts %d time(s)", repo.writeArtifactsCalls)
+	if answer.Mode != string(ModeNative) || answer.Uncertainty == "" {
+		t.Fatalf("expected native empty guidance answer, got %+v", answer)
 	}
 }
 
@@ -111,8 +83,7 @@ func TestServiceBuildArtifactsAreStableAndClaimsAreSourceBacked(t *testing.T) {
 	svc := New(Options{
 		Workspace: repo.config.Workspace,
 		Repo:      repo,
-		Backend:   fakeBackend{},
-		Mode:      ModeFake,
+		Mode:      ModeNative,
 	})
 
 	first, err := svc.Build(ctx)
@@ -171,8 +142,7 @@ func TestServiceBuildUsesUTF8SafeChunksAndClaims(t *testing.T) {
 	svc := New(Options{
 		Workspace: repo.config.Workspace,
 		Repo:      repo,
-		Backend:   fakeBackend{},
-		Mode:      ModeFake,
+		Mode:      ModeNative,
 	})
 
 	if _, err := svc.Build(ctx); err != nil {
@@ -326,95 +296,4 @@ func (r *memoryRepo) EvalGate(context.Context) error {
 
 func (r *memoryRepo) KnowledgeHash(context.Context) (string, error) {
 	return r.hash, nil
-}
-
-type fakeBackend struct{}
-
-func (fakeBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"mode": "fake"}}, nil
-}
-
-func (fakeBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "Fake KAG answer", "mode": "fake"}}, nil
-}
-
-func (fakeBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "Fake KAG answer", "explanation": "because", "mode": "fake"}}, nil
-}
-
-func (b fakeBackend) BuildInNamespace(ctx context.Context, _, _ string) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b fakeBackend) BuildInNamespaceWithCorpus(ctx context.Context, _, _ string, _ []kag.CorpusRecord) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b fakeBackend) QueryInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Query(ctx, query)
-}
-func (b fakeBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Explain(ctx, query)
-}
-
-type failingBackend struct{}
-
-func (failingBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{}, nil
-}
-
-func (failingBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, errFakeUnavailable
-}
-
-func (failingBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, errFakeUnavailable
-}
-
-func (b failingBackend) BuildInNamespace(ctx context.Context, _, _ string) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b failingBackend) BuildInNamespaceWithCorpus(ctx context.Context, _, _ string, _ []kag.CorpusRecord) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b failingBackend) QueryInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Query(ctx, query)
-}
-func (b failingBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Explain(ctx, query)
-}
-
-var errFakeUnavailable = &fakeError{"fake unavailable"}
-
-type buildFailingBackend struct{}
-
-func (buildFailingBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{}, errFakeUnavailable
-}
-
-func (buildFailingBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, errFakeUnavailable
-}
-
-func (buildFailingBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, errFakeUnavailable
-}
-
-func (b buildFailingBackend) BuildInNamespace(ctx context.Context, _, _ string) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b buildFailingBackend) BuildInNamespaceWithCorpus(ctx context.Context, _, _ string, _ []kag.CorpusRecord) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b buildFailingBackend) QueryInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Query(ctx, query)
-}
-func (b buildFailingBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Explain(ctx, query)
-}
-
-type fakeError struct {
-	message string
-}
-
-func (e *fakeError) Error() string {
-	return e.message
 }

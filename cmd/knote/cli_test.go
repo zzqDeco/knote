@@ -47,7 +47,6 @@ func TestCLIVersionAndUnknownCommandCompatibility(t *testing.T) {
 
 func TestCLIBuildStatusAndReconcileDryRunZeroPython(t *testing.T) {
 	clearEinoEnv(t)
-	t.Setenv("KNOTE_KAG_FAKE", "")
 
 	workspace := t.TempDir()
 	emptyWS := t.TempDir()
@@ -91,7 +90,7 @@ func TestCLIBuildStatusAndReconcileDryRunZeroPython(t *testing.T) {
 	if buildRes.BundleManifest.ProjectionVersion == "" || buildRes.Manifest.DocumentCount != 1 {
 		t.Fatalf("unexpected build result: %+v", buildRes)
 	}
-	if got := buildRes.KAGData["mode"]; got != string(versioned.ModeNative) {
+	if got := buildRes.BuildData["mode"]; got != string(versioned.ModeNative) {
 		t.Fatalf("default build mode = %v, want %q", got, versioned.ModeNative)
 	}
 
@@ -145,34 +144,13 @@ func TestCLIBuildStatusAndReconcileDryRunZeroPython(t *testing.T) {
 	}
 }
 
-func TestCLIBuildDefaultHybridRemainsNativeWhenKAGFakeEnvSet(t *testing.T) {
-	clearEinoEnv(t)
-	t.Setenv("KNOTE_KAG_FAKE", "1")
-
-	workspace := t.TempDir()
-	mustWriteCLIFile(t, filepath.Join(workspace, "sources", "doc.md"), "# Doc\n\nnative mode ignores fake env for default hybrid backend.\n")
-
-	var buildOut, buildErr bytes.Buffer
-	if code := runCLI([]string{"build", "--workspace", workspace, "--json"}, strings.NewReader(""), &buildOut, &buildErr); code != 0 {
-		t.Fatalf("knote build failed code=%d stderr=%s", code, buildErr.String())
-	}
-	var buildRes versioned.BuildResult
-	if err := json.Unmarshal(buildOut.Bytes(), &buildRes); err != nil {
-		t.Fatalf("decode BuildResult: %v\n%s", err, buildOut.String())
-	}
-	if got := buildRes.KAGData["mode"]; got != string(versioned.ModeNative) {
-		t.Fatalf("default hybrid build mode with KNOTE_KAG_FAKE=1 = %v, want %q", got, versioned.ModeNative)
-	}
-}
-
 func TestCLIRetrieveFakeEvidenceOnly(t *testing.T) {
 	clearEinoEnv(t)
-	t.Setenv("KNOTE_KAG_FAKE", "1")
 	t.Setenv(permissionedPrincipalEnv, "alice")
 
 	workspace := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	if code := runCLI([]string{"retrieve", "--workspace", workspace, "--query", "local-first", "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+	if code := runCLI([]string{"retrieve", "--workspace", workspace, "--fake", "--query", "local-first", "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("knote retrieve failed code=%d stderr=%s", code, stderr.String())
 	}
 	if strings.Contains(stdout.String(), "DENIED CANARY") {
@@ -261,7 +239,7 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	httpOpts := serveOptions{Workspace: workspace, ListenAddr: "127.0.0.1:0", Backend: permissionedBackendHybrid}
+	httpOpts := serveOptions{Workspace: workspace, ListenAddr: "127.0.0.1:0"}
 
 	// Missing OpenFGA config fails closed.
 	if _, err := buildServeRuntime(ctx, httpOpts); err == nil {
@@ -296,7 +274,7 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 	}
 
 	// Stdio mode requires principal + identity watermark and builds cleanly when present.
-	stdioOpts := serveOptions{Workspace: workspace, MCPStdio: true, Backend: permissionedBackendHybrid}
+	stdioOpts := serveOptions{Workspace: workspace, MCPStdio: true}
 	if _, err := buildServeRuntime(ctx, stdioOpts); err == nil || !strings.Contains(err.Error(), permissionedPrincipalEnv) {
 		t.Fatalf("expected missing stdio principal error, got %v", err)
 	}
@@ -313,7 +291,6 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 
 func TestCLIReconcilePersistsStateAndPlansDeltaDeletes(t *testing.T) {
 	clearEinoEnv(t)
-	t.Setenv("KNOTE_KAG_FAKE", "")
 
 	const (
 		testStoreID = "01GXSA8YR785C4FYS3C0RTG7B1"
@@ -535,7 +512,6 @@ func TestCLIReconcilePersistsStateAndPlansDeltaDeletes(t *testing.T) {
 
 func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.T) {
 	clearEinoEnv(t)
-	t.Setenv("KNOTE_KAG_FAKE", "")
 
 	workspace := t.TempDir()
 

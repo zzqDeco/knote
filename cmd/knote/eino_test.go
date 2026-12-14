@@ -12,7 +12,7 @@ import (
 
 	"github.com/zzqDeco/knote/internal/authz"
 	einotools "github.com/zzqDeco/knote/internal/eino/tools"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
@@ -35,10 +35,10 @@ func TestValidateRuntimeModeRejectsDirect(t *testing.T) {
 	}
 }
 
-func TestNewRuntimeFakeEnvDoesNotPersistFakeToConfig(t *testing.T) {
+func TestNewRuntimeFakeEnvUsesPureGoFixture(t *testing.T) {
 	clearEinoEnv(t)
 	workspace := t.TempDir()
-	t.Setenv("KNOTE_KAG_FAKE", "1")
+	t.Setenv(permissionedFakeEnv, "1")
 	t.Setenv("KNOTE_EINO_PROVIDER", "openai-compatible")
 	t.Setenv("KNOTE_EINO_MODEL", "gpt-test")
 	t.Setenv("KNOTE_EINO_API_KEY", "test-key")
@@ -46,7 +46,7 @@ func TestNewRuntimeFakeEnvDoesNotPersistFakeToConfig(t *testing.T) {
 
 	rt, _, err := newRuntime(context.Background(), workspace, "")
 	if err != nil {
-		t.Fatalf("newRuntime with KNOTE_KAG_FAKE=1: %v", err)
+		t.Fatalf("newRuntime with %s=1: %v", permissionedFakeEnv, err)
 	}
 	if rt == nil {
 		t.Fatal("expected runtime")
@@ -55,8 +55,8 @@ func TestNewRuntimeFakeEnvDoesNotPersistFakeToConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if persisted.KAG.Fake {
-		t.Fatal("KNOTE_KAG_FAKE=1 must not persist kag.fake=true into .knote/config.yaml")
+	if persisted.Knowledge.Namespace != "KnoteKB" {
+		t.Fatalf("expected default namespace KnoteKB, got %+v", persisted.Knowledge)
 	}
 }
 
@@ -126,8 +126,8 @@ func TestPermissionedFixturePrincipalUsesTrustedRuntimeEnvironment(t *testing.T)
 
 func TestPermissionedRuntimeConfigIsExplicitAndComplete(t *testing.T) {
 	for _, name := range []string{
-		permissionedEnabledEnv, permissionedBackendEnv, permissionedPrincipalEnv, permissionedIdentityWatermarkEnv,
-		permissionedProviderEnv, openFGAEndpointEnv, openFGAStoreIDEnv, openFGAModelIDEnv,
+		permissionedEnabledEnv, permissionedFakeEnv, permissionedPrincipalEnv, permissionedIdentityWatermarkEnv,
+		openFGAEndpointEnv, openFGAStoreIDEnv, openFGAModelIDEnv,
 		openFGATimeoutEnv, openFGAConsistencyEnv, "KNOTE_OPENFGA_API_TOKEN",
 		permissionedTelemetryPathEnv,
 	} {
@@ -150,7 +150,6 @@ func TestPermissionedRuntimeConfigIsExplicitAndComplete(t *testing.T) {
 
 	t.Setenv(permissionedPrincipalEnv, "alice")
 	t.Setenv(permissionedIdentityWatermarkEnv, "identity_v1")
-	t.Setenv(permissionedProviderEnv, "permissioned_provider:create")
 	t.Setenv(openFGAEndpointEnv, "http://127.0.0.1:8080")
 	t.Setenv(openFGAStoreIDEnv, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
 	t.Setenv(openFGAModelIDEnv, "01ARZ3NDEKTSV4RRFFQ69G5FAW")
@@ -158,7 +157,7 @@ func TestPermissionedRuntimeConfigIsExplicitAndComplete(t *testing.T) {
 	telemetryPath := filepath.Join(t.TempDir(), "telemetry.jsonl")
 	t.Setenv(permissionedTelemetryPathEnv, telemetryPath)
 	config, err = loadPermissionedRuntimeConfig(false)
-	if err != nil || !config.Enabled || config.Fake || config.Provider != "permissioned_provider:create" {
+	if err != nil || !config.Enabled || config.Fake {
 		t.Fatalf("real config = %+v, %v", config, err)
 	}
 	if config.TelemetryPath != telemetryPath {
@@ -167,20 +166,6 @@ func TestPermissionedRuntimeConfigIsExplicitAndComplete(t *testing.T) {
 	t.Setenv(permissionedTelemetryPathEnv, "relative/telemetry.jsonl")
 	if _, err := loadPermissionedRuntimeConfig(false); err == nil || !strings.Contains(err.Error(), permissionedTelemetryPathEnv) {
 		t.Fatalf("relative telemetry path should fail closed, got %v", err)
-	}
-	t.Setenv(permissionedTelemetryPathEnv, telemetryPath)
-
-	// Pure-Go hybrid backend does not require KNOTE_KAG_PERMISSIONED_PROVIDER.
-	t.Setenv(permissionedProviderEnv, "")
-	t.Setenv(permissionedBackendEnv, permissionedBackendHybrid)
-	hybridCfg, err := loadPermissionedRuntimeConfig(false)
-	if err != nil || !hybridCfg.Enabled || hybridCfg.Backend != permissionedBackendHybrid || hybridCfg.Provider != "" {
-		t.Fatalf("hybrid config = %+v, %v", hybridCfg, err)
-	}
-
-	t.Setenv(permissionedBackendEnv, "unknown")
-	if _, err := loadPermissionedRuntimeConfig(false); err == nil || !strings.Contains(err.Error(), permissionedBackendEnv) {
-		t.Fatalf("unsupported backend should fail closed, got %v", err)
 	}
 	t.Setenv(permissionedTelemetryPathEnv, telemetryPath)
 	if _, err := loadPermissionedRuntimeConfig(true); err == nil {
@@ -195,7 +180,7 @@ func TestPermissionedApplicationOnlyWiresCachedRevocationPathInFakeMode(t *testi
 	}
 	application, err = newPermissionedApplication(context.Background(), permissionedRuntimeConfig{
 		Enabled: true, Fake: true, Principal: "alice",
-	}, kag.Client{Fake: true}, nil)
+	}, fixture.NewFakeBackend(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +202,7 @@ func TestFakeBuildAuthorizationMatchesWorkspaceMaterializationScope(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.KAG.Namespace = "Fixture_KB"
+	cfg.Knowledge.Namespace = "Fixture_KB"
 	if err := store.SaveConfig(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +210,7 @@ func TestFakeBuildAuthorizationMatchesWorkspaceMaterializationScope(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.KAG.Namespace = "Updated_Fixture_KB"
+	cfg.Knowledge.Namespace = "Updated_Fixture_KB"
 	if err := store.SaveConfig(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +268,7 @@ func TestPermissionedApplicationWiresRealSelectedBundleScope(t *testing.T) {
 		},
 		Consistency: protocol.ConsistencyHigherConsistency,
 	}
-	application, err := newPermissionedApplication(context.Background(), config, kag.Client{Fake: true}, store)
+	application, err := newPermissionedApplication(context.Background(), config, nil, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,17 +284,6 @@ func TestPermissionedApplicationWiresRealSelectedBundleScope(t *testing.T) {
 		authorization.AuthorizationModelID != config.OpenFGA.AuthorizationModelID ||
 		authorization.TenantID != "local" || authorization.KnowledgeBaseID == "" || authorization.ACLWatermark == "" {
 		t.Fatalf("unexpected real authorization context: %+v", authorization)
-	}
-
-	// Verify pure-Go hybrid backend also wires cleanly with zero Python provider.
-	hybridConfig := config
-	hybridConfig.Backend = permissionedBackendHybrid
-	hybridApp, err := newPermissionedApplication(context.Background(), hybridConfig, nil, store)
-	if err != nil {
-		t.Fatalf("hybrid permissioned application failed: %v", err)
-	}
-	if hybridApp.service == nil || hybridApp.revisionState == nil {
-		t.Fatalf("hybrid permissioned application incomplete: %#v", hybridApp)
 	}
 }
 
@@ -408,9 +382,9 @@ func clearEinoEnv(t *testing.T) {
 		"KNOTE_EINO_MODEL_PROFILE",
 		"KNOTE_RUNTIME_MODE",
 		permissionedEnabledEnv,
+		permissionedFakeEnv,
 		permissionedPrincipalEnv,
 		permissionedIdentityWatermarkEnv,
-		permissionedProviderEnv,
 		openFGAEndpointEnv,
 		openFGAStoreIDEnv,
 		openFGAModelIDEnv,

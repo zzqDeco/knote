@@ -14,6 +14,18 @@ func TestDirectAgentPackageRemoved(t *testing.T) {
 	}
 }
 
+func TestKAGAndAdaptersRemoved(t *testing.T) {
+	for _, rel := range []string{
+		filepath.Join("internal", "knowledge", "kag"),
+		filepath.Join("adapters", "kag"),
+		"adapters",
+	} {
+		if _, err := os.Stat(filepath.Join(repoRoot(), rel)); !os.IsNotExist(err) {
+			t.Fatalf("%s must remain removed in pure-Go knote, stat err=%v", rel, err)
+		}
+	}
+}
+
 func TestVersionedKnowledgePackageImportBoundary(t *testing.T) {
 	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/knowledge/versioned")
 	cmd.Dir = repoRoot()

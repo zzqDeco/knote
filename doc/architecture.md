@@ -4,15 +4,14 @@
 
 1. `cmd/knote` dispatches CLI subcommands (`serve`, `build`, `retrieve`, `reconcile`, `revoke`, `status`, `tui`) while keeping legacy root flag compatibility, and wires storage, authorization, retrieval, and optional Eino runtime dependencies.
 2. `internal/gateway` owns the online Streamable HTTP & stdio MCP (`2025-03-26`) server, per-request HS256 Bearer JWT, OIDC/JWKS (`RS256` / `ES256`) and static stdio authenticators, bounded per-principal rate limiting (`PrincipalRateLimiter`), HTTP concurrency gating, strict-schema tool decoding, server-side `ScopeManager` (atomic revisions + epoch revocation/refresh), content-free admin audit emission (`AdminAuditEvent`), and `/healthz` + `/v1/admin/*` endpoints.
-3. `internal/knowledge/primitive` defines the neutral retrieval, expansion, generation, and citation contract (`primitive.Backend`, error sentinels, request/result/path types) decoupled from Python KAG adapters.
-4. `internal/knowledge/authorized` owns the fail-closed pre-ranking authorization pipeline, paginated discovery up to 10,000 resources, parallel OpenFGA `BatchCheck`, bounded per-hop Claim traversal, Evidence-First `RetrieveEvidence` API, pointer-keyed O(1) manifest-verified bundle caching, epoch-rotated & TTL-bounded `QueryCache`, citation re-verification, and derived-artifact access checks (depends on `primitive`, with zero `internal/knowledge/kag` imports).
-5. `internal/knowledge/hybrid` implements `primitive.Backend` directly in Go over verified bundle files (ASCII/CJK-aware pre-indexed inverted BM25 with zero unauthorized corpus leakage, FIFO-bounded optional pre-filtered Vector RRF fusion, O(1) pointer-keyed snapshot caching, and native Go Claim traversal) so the default query hot path requires zero Python subprocesses and zero `internal/knowledge/kag` imports.
+3. `internal/knowledge/primitive` defines the neutral retrieval, expansion, generation, and citation contract (`primitive.Backend`, error sentinels, request/result/path types) shared across `authorized`, `hybrid`, and `gateway`.
+4. `internal/knowledge/authorized` owns the fail-closed pre-ranking authorization pipeline, paginated discovery up to 10,000 resources, parallel OpenFGA `BatchCheck`, bounded per-hop Claim traversal, Evidence-First `RetrieveEvidence` API, pointer-keyed O(1) manifest-verified bundle caching, epoch-rotated & TTL-bounded `QueryCache`, citation re-verification, and derived-artifact access checks.
+5. `internal/knowledge/hybrid` implements `primitive.Backend` directly in Go over verified bundle files (ASCII/CJK-aware pre-indexed inverted BM25 with zero unauthorized corpus leakage, FIFO-bounded optional pre-filtered Vector RRF fusion, O(1) pointer-keyed snapshot caching, and native Go Claim traversal).
 6. `internal/authz` owns OpenFGA 1.1 ReBAC checks and batch checks, full structural Catalog tuple projection (`ProjectCatalogStructuralTuples`), stateful delta Claim/structural tuple reconciliation (`StructuralReconcileState`), transactional per-batch tuple writes, atomic revision publishing, and epoch revocation lifecycle gates.
 7. `internal/catalog` owns deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe cross-platform projection storage.
-8. `internal/knowledge/versioned` owns versioned build/query/explain/eval/diff/commit/release/checkout orchestration and deterministic immutable bundle builds, including first-class `ModeNative` builds with zero Python dependencies alongside optional `ModeReal`/`ModeFake` KAG builds.
+8. `internal/knowledge/versioned` owns pure-Go `ModeNative` versioned build/query/explain/eval/diff/commit/release/checkout orchestration and deterministic immutable bundle builds.
 9. `internal/repository` defines workspace/session/version contracts (including `SelectedArtifactPointerReader`); `internal/repository/local` implements them over atomic filesystem bundles, bundle GC (`PruneOldArtifactBundles`), and the Git CLI.
 10. `internal/tui`, `internal/runtime`, `internal/runtime/eino`, and `internal/eino/tools` implement the optional interactive Bubble Tea workbench and Eino ADK agent bridge.
-11. `internal/knowledge/kag` and `adapters/kag` isolate the optional OpenSPG/KAG Python NDJSON subprocess bridge behind `primitive.Backend` and `knote`-owned artifact and security contracts.
 
 ## Dependency Flow
 
@@ -23,7 +22,6 @@ flowchart LR
   CLI --> Authz["internal/authz"]
   CLI --> Gateway
   CLI --> Hybrid
-  CLI -. "optional KAG plugin" .-> Kag["internal/knowledge/kag"]
   TUI["internal/tui (optional)"] --> Runtime["internal/runtime"]
   Runtime --> EinoRunner["internal/runtime/eino"]
   Runtime --> EinoTools["internal/eino/tools"]
@@ -37,19 +35,16 @@ flowchart LR
   Authorized --> Authz
   Authorized --> Catalog["internal/catalog"]
   Authorized --> Primitive
-  Hybrid["internal/knowledge/hybrid (default)"] --> Primitive
-  Kag --> Primitive
+  Hybrid["internal/knowledge/hybrid"] --> Primitive
   Versioned --> Catalog
   Versioned --> RepoIf
   Catalog --> RepoIf
-  Versioned -. "optional KAG build" .-> Kag
-  Kag --> Adapter["adapters/kag/knote_kag_adapter.py"]
   RepoIf -. "implemented by" .-> Local["internal/repository/local"]
   Local --> Artifacts["artifacts/bundles/ & .knote/"]
   Local --> Git["Git CLI"]
 ```
 
-Package import invariants across `internal/tui`, `internal/runtime`, `internal/runtime/eino`, `internal/knowledge/primitive`, `internal/knowledge/versioned`, `internal/knowledge/hybrid`, `internal/knowledge/authorized`, `internal/knowledge/authorized/fixture`, and `internal/gateway` (including zero `internal/knowledge/kag` imports in `primitive`, `hybrid`, `authorized`, `authorized/fixture`, and `gateway`) are continuously enforced by `tests/boundary/boundary_test.go`.
+Package import invariants across `internal/tui`, `internal/runtime`, `internal/runtime/eino`, `internal/knowledge/primitive`, `internal/knowledge/versioned`, `internal/knowledge/hybrid`, `internal/knowledge/authorized`, `internal/knowledge/authorized/fixture`, and `internal/gateway` (plus removal of legacy `internal/agent`, `internal/knowledge/kag`, and `adapters/`) are continuously enforced by `tests/boundary/boundary_test.go`.
 
 ## Gateway And Identity Boundary
 
@@ -57,7 +52,7 @@ In online mode (`knote serve`), caller identity (`PrincipalClaims`) is extracted
 
 All MCP tool payloads (`knote_retrieve_evidence`, `knote_open_citation`, `knote_read_derived_artifact`, `knote_scope_status`) are decoded with `DisallowUnknownFields`, failing closed with `-32602` on unknown/smuggled fields and collapsing downstream authorization, existence, cache-epoch, or scope-drift failures to anti-oracle messages (`protected content is unavailable` / `citation is unavailable`).
 
-## Knowledge Retrieval And KAG
+## Knowledge Retrieval And Bundle Builds
 
 `internal/knowledge/versioned` builds immutable, content-addressed artifact bundles (`documents.jsonl`, `chunks.jsonl`, `entities.jsonl`, `relations.jsonl`, `claims.jsonl`, `graph_bindings.jsonl`, `claim_bindings.jsonl`, `summaries.jsonl`, `projection.json`, `manifest.json`, `schema.yaml`, `build_report.md`) selected atomically via `artifacts/current.json`, with `knote build --retain-bundles` (default `5`) pruning stale bundles under publication lock. Pure-Go `knote build` runs via `versioned.ModeNative` and builds cold workspaces cleanly with zero Python or external LLM dependencies.
 
@@ -65,11 +60,9 @@ On the query hot path, `internal/knowledge/authorized.Service` executes:
 
 1. **Pointer-Keyed Cache & Bounded Evidence Reuse**: `BundleEvidenceLoader` and `hybrid.Engine` validate the lightweight `artifacts/current.json` pointer (`SelectedArtifactPointerReader`) before reusing verified in-memory indexes with fail-closed dual-pointer drift checks. Authorized `RetrieveEvidence` results can also be reused up to a `15s` TTL in `QueryCache` with live `HIGHER_CONSISTENCY` boundary revalidation and immediate epoch/resource revocation invalidation.
 2. **Paginated Discovery & Parallel Pre-Ranking Authorization**: Calls `Discover` using monotonic `AfterResourceID` cursors up to 10,000 resources (`MaxGraphTotalResources`) and batch-checks discovered boundaries (`MaxGraphBatchChecks = 512`, `BatchCheckConcurrency = 4`) via `internal/authz` before ranking; failed OpenFGA checks fail closed and record `OutcomeFailed` in closed-schema telemetry rather than being misclassified as policy denials.
-3. **Scoped Hybrid or Optional KAG Retrieval**: Calls `Retrieve` with only the pre-authorized `AllowedResources`. Default `hybrid.Engine` evaluates pre-built inverted-index BM25 postings strictly over those allowed resources and runs FIFO-bounded (`10,000` cap) optional pre-filtered vector RRF fusion in Go.
+3. **Scoped Pure-Go Hybrid Retrieval**: Calls `Retrieve` with only the pre-authorized `AllowedResources`. `hybrid.Engine` evaluates pre-built inverted-index BM25 postings strictly over those allowed resources and runs FIFO-bounded (`10,000` cap) optional pre-filtered vector RRF fusion in Go.
 4. **Bounded Per-Hop Traversal**: Expands `claim_bindings.jsonl` up to configured depth/frontier budgets, checking every frontier and participating source/entity/claim boundary live against OpenFGA.
 5. **Exact Load & Final Live Check**: Loads digest-verified content from `BundleEvidenceLoader`, resolves seed-narrowed `supporting_evidence` chunks, performs the final higher-consistency check, and verifies cache epoch continuity before returning `EvidenceResult` (Evidence-First) or passing evidence to optional `Generate`.
-
-When `--backend kag` is enabled, `internal/knowledge/kag` manages one-request Python subprocesses (`adapters/kag/knote_kag_adapter.py`, also synced to `10,000` resources / `512` batch checks) with isolated runner/guardian cleanup.
 
 ## Authorization, Structural Reconciliation, And Epoch Revocation
 
@@ -82,6 +75,6 @@ When `--backend kag` is enabled, `internal/knowledge/kag` manages one-request Py
 
 ## Local Repository, TUI, And Release Governance
 
-`internal/repository/local` persists sessions (`0700`/`0600` on POSIX), config, evals, and atomic artifact bundles, using `git status --porcelain=v1 -z` for runtime-path-aware dirtiness detection. Optional Eino/TUI mode keeps `KNOTE_KAG_FAKE=1` purely in memory without mutating `.knote/config.yaml`, protects interactive mutations via runtime confirmation gates, and rejects unpermissioned `/eval`.
+`internal/repository/local` persists sessions (`0700`/`0600` on POSIX), config, evals, and atomic artifact bundles, using `git status --porcelain=v1 -z` for runtime-path-aware dirtiness detection. Optional Eino/TUI mode supports `KNOTE_FAKE=1` purely in memory via `fixture.NewFakeBackend()` without mutating `.knote/config.yaml`, protects interactive mutations via runtime confirmation gates, and rejects unpermissioned `/eval`.
 
 Repository branching follows Trunk-Based Development targeting `main`, with releases cut exclusively by pushing a new immutable `release/vMAJOR.MINOR.PATCH` branch from verified `main` (see `CONTRIBUTING.md`).
