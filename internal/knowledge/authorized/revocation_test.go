@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -115,7 +115,7 @@ func TestAuthorizeProtectedContentReauthorizesIntermediateClaimWithoutLoadingIt(
 		return []protocol.EvidenceItem{queryTestItem(document)}, nil
 	}}
 	service, err := New(Options{
-		KAG: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
+		Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
 		RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 	})
 	if err != nil {
@@ -159,7 +159,7 @@ func TestIntermediateClaimRevocationFailsClosedAndTombstonesCache(t *testing.T) 
 			return nil, errors.New("authorization-only Claim denial should precede loading")
 		}}
 		service, err := New(Options{
-			KAG: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
+			Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
 			RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 		})
 		if err != nil {
@@ -190,7 +190,7 @@ func TestIntermediateClaimRevocationFailsClosedAndTombstonesCache(t *testing.T) 
 			return []protocol.EvidenceItem{queryTestItem(document)}, nil
 		}}
 		service, err := New(Options{
-			KAG: &queryTestKAG{}, Authorizer: authorizer, Loader: loader, Cache: cache,
+			Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: loader, Cache: cache,
 			RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 			RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 		})
@@ -263,7 +263,7 @@ func TestRevocationCoordinatorInvalidatesAndReportsMetadataOnly(t *testing.T) {
 	request := protocol.QueryRequest{Question: "REPORT_QUESTION_CANARY", Authorization: authorization}
 	key := cacheTestKey(request, "retriever-v1", "prompt-v1")
 	if !cache.put(key, QueryResult{
-		Generation: kag.GenerateResult{Answer: "REPORT_ANSWER_CANARY"},
+		Generation: primitive.GenerateResult{Answer: "REPORT_ANSWER_CANARY"},
 		Evidence:   protocol.EvidencePackage{Items: []protocol.EvidenceItem{{Resource: document}}},
 	}) {
 		t.Fatal("cache entry was not accepted before revocation")
@@ -343,7 +343,7 @@ func TestRevocationPreventsInFlightQueryResult(t *testing.T) {
 		document.ResourceID: queryTestItem(document),
 	}}
 	service, err := New(Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+		Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
 		RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1", RetrieveLimit: 10, EvidenceLimit: 2,
 		Now: func() time.Time { return time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC) },
 	})
@@ -389,7 +389,7 @@ func TestRevocationTombstoneDeniesReplayAndCitationWhenAuthorizationStillAllows(
 	cache := mustQueryCache(t, 4)
 	authorizer := &queryTestAuthorizer{}
 	service, err := New(Options{
-		KAG:        &queryTestKAG{retrieveResult: queryTestRetrieve(document)},
+		Backend:    &queryTestKAG{retrieveResult: queryTestRetrieve(document)},
 		Authorizer: authorizer,
 		Loader: &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 			document.ResourceID: queryTestItem(document),
@@ -441,7 +441,7 @@ func TestAuthorizeProtectedContentRejectsChangedExactResourceHandle(t *testing.T
 		document.ResourceID: queryTestItem(document),
 	}}
 	service, err := New(Options{
-		KAG: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
+		Backend: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
 		Cache: mustQueryCache(t, 2), RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 		RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 	})
@@ -468,7 +468,7 @@ func TestAuthorizeProtectedContentRejectsChangedChunkAuthorizationBoundaryHandle
 		chunk.ResourceID: queryTestChunkItem(chunk, parent),
 	}}
 	service, err := New(Options{
-		KAG: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
+		Backend: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
 		Cache: mustQueryCache(t, 2), RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 		RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 	})
@@ -614,7 +614,7 @@ func TestAuthorizeProtectedContentWithoutCacheRejectsExactHandleAndBoundaryDrift
 				test.original.Resource.ResourceID: test.loaded,
 			}}
 			service, err := New(Options{
-				KAG: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
+				Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
 				RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 			})
 			if err != nil {
@@ -651,7 +651,7 @@ func TestAuthorizeProtectedContentRechecksLiveAuthorizationAfterExactReload(t *t
 		},
 	}
 	service, err := New(Options{
-		KAG: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
+		Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: loader,
 		RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 	})
 	if err != nil {
@@ -678,7 +678,7 @@ func TestAuthorizeProtectedContentRejectsTombstoneIntroducedDuringExactLoad(t *t
 		return []protocol.EvidenceItem{queryTestItem(document)}, nil
 	}}
 	service, err := New(Options{
-		KAG: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
+		Backend: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
 		Cache: cache, RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 		RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 	})
@@ -737,25 +737,25 @@ type blockingGenerateKAG struct {
 	release  chan struct{}
 }
 
-func (b *blockingGenerateKAG) Discover(context.Context, kag.DiscoverRequest) (kag.DiscoverResult, error) {
-	return kag.DiscoverResult{
+func (b *blockingGenerateKAG) Discover(context.Context, primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
+	return primitive.DiscoverResult{
 		Mode: "fake", Resources: []protocol.ResourceHandle{b.document}, Complete: true,
 	}, nil
 }
 
-func (b *blockingGenerateKAG) Retrieve(context.Context, kag.RetrieveRequest) (kag.RetrieveResult, error) {
+func (b *blockingGenerateKAG) Retrieve(context.Context, primitive.RetrieveRequest) (primitive.RetrieveResult, error) {
 	return queryTestRetrieve(b.document), nil
 }
 
-func (*blockingGenerateKAG) Expand(context.Context, kag.ExpandRequest) (kag.ExpandResult, error) {
-	return kag.ExpandResult{}, nil
+func (*blockingGenerateKAG) Expand(context.Context, primitive.ExpandRequest) (primitive.ExpandResult, error) {
+	return primitive.ExpandResult{}, nil
 }
 
-func (b *blockingGenerateKAG) Generate(ctx context.Context, request kag.GenerateRequest) (kag.GenerateResult, error) {
+func (b *blockingGenerateKAG) Generate(ctx context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
 	close(b.started)
 	select {
 	case <-ctx.Done():
-		return kag.GenerateResult{}, ctx.Err()
+		return primitive.GenerateResult{}, ctx.Err()
 	case <-b.release:
 	}
 	fake := &queryTestKAG{}
@@ -882,7 +882,7 @@ func revocationTestChecksObject(request authz.BatchCheckRequest, object string) 
 func revocationTestServiceWithLoader(t *testing.T, loader EvidenceLoader) *Service {
 	t.Helper()
 	service, err := New(Options{
-		KAG: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
+		Backend: &queryTestKAG{}, Authorizer: &queryTestAuthorizer{}, Loader: loader,
 		RetrieveLimit: 10, EvidenceLimit: 2, Now: time.Now,
 	})
 	if err != nil {
@@ -904,7 +904,7 @@ func revocationTestService(
 		items[item.Resource.ResourceID] = item
 	}
 	service, err := New(Options{
-		KAG: &queryTestKAG{}, Authorizer: authorizer, Loader: &queryTestLoader{items: items}, Cache: cache,
+		Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: &queryTestLoader{items: items}, Cache: cache,
 		RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 		RetrieveLimit: 10, EvidenceLimit: 2, Now: now,
 	})

@@ -247,7 +247,7 @@ func TestFakeBuildAuthorizationMatchesWorkspaceMaterializationScope(t *testing.T
 		t.Fatal(err)
 	}
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: permissionedBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	result, err := service.Build(buildCtx)
 	if err != nil {
@@ -268,7 +268,7 @@ func TestPermissionedApplicationWiresRealSelectedBundleScope(t *testing.T) {
 	}
 	store := local.New(workspace)
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: permissionedBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := service.Build(context.Background()); err != nil {
 		t.Fatal(err)
@@ -425,34 +425,4 @@ func clearEinoEnv(t *testing.T) {
 	} {
 		t.Setenv(name, "")
 	}
-}
-
-type permissionedBuildBackend struct{}
-
-func (permissionedBuildBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"mode": "fake"}}, nil
-}
-
-func (permissionedBuildBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-
-func (permissionedBuildBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-
-func (b permissionedBuildBackend) BuildInNamespace(ctx context.Context, _, _ string) (kag.Response, error) {
-	return b.Build(ctx)
-}
-
-func (b permissionedBuildBackend) BuildInNamespaceWithCorpus(ctx context.Context, _, _ string, _ []kag.CorpusRecord) (kag.Response, error) {
-	return b.Build(ctx)
-}
-
-func (b permissionedBuildBackend) QueryInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Query(ctx, query)
-}
-
-func (b permissionedBuildBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Explain(ctx, query)
 }

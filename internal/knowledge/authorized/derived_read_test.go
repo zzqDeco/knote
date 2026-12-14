@@ -16,7 +16,6 @@ import (
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/catalog"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
@@ -385,7 +384,7 @@ func newDerivedReadFixture(t *testing.T, contents ...string) derivedReadFixture 
 	}
 	store := local.New(workspace)
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: derivedReadBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := service.Build(context.Background()); err != nil {
 		t.Fatal(err)
@@ -463,7 +462,7 @@ func newDerivedReadService(
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := New(Options{KAG: &queryTestKAG{}, Authorizer: authorizer, Loader: loader})
+	service, err := New(Options{Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: loader})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -666,46 +665,4 @@ func requireProtectedContentUnavailable(t *testing.T, err error) {
 		err.Error() != ErrProtectedContentUnavailable.Error() {
 		t.Fatalf("error = %v, want exact %v", err, ErrProtectedContentUnavailable)
 	}
-}
-
-type derivedReadBuildBackend struct{}
-
-func (derivedReadBuildBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"mode": "fake"}}, nil
-}
-
-func (derivedReadBuildBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-
-func (derivedReadBuildBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-
-func (b derivedReadBuildBackend) BuildInNamespace(ctx context.Context, _, _ string) (kag.Response, error) {
-	return b.Build(ctx)
-}
-
-func (b derivedReadBuildBackend) BuildInNamespaceWithCorpus(
-	ctx context.Context,
-	_, _ string,
-	_ []kag.CorpusRecord,
-) (kag.Response, error) {
-	return b.Build(ctx)
-}
-
-func (b derivedReadBuildBackend) QueryInNamespace(
-	ctx context.Context,
-	_ string,
-	query string,
-) (kag.Response, error) {
-	return b.Query(ctx, query)
-}
-
-func (b derivedReadBuildBackend) ExplainInNamespace(
-	ctx context.Context,
-	_ string,
-	query string,
-) (kag.Response, error) {
-	return b.Explain(ctx, query)
 }

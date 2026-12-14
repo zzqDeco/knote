@@ -15,6 +15,7 @@ import (
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
 	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository/local"
 )
@@ -512,16 +513,16 @@ func permissionedAcceptanceSurfaces(result authorized.QueryResult) map[string]an
 }
 
 type permissionedAcceptanceKAGProbe struct {
-	backend kag.PrimitiveBackend
+	backend primitive.Backend
 
 	mu               sync.Mutex
-	discovered       []kag.DiscoverResult
-	retrieveRequests []kag.RetrieveRequest
-	retrieved        []kag.RetrieveResult
-	generated        []kag.GenerateRequest
+	discovered       []primitive.DiscoverResult
+	retrieveRequests []primitive.RetrieveRequest
+	retrieved        []primitive.RetrieveResult
+	generated        []primitive.GenerateRequest
 }
 
-func (p *permissionedAcceptanceKAGProbe) Discover(ctx context.Context, request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+func (p *permissionedAcceptanceKAGProbe) Discover(ctx context.Context, request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 	result, err := p.backend.Discover(ctx, request)
 	if err != nil {
 		return result, err
@@ -533,13 +534,13 @@ func (p *permissionedAcceptanceKAGProbe) Discover(ctx context.Context, request k
 	return result, nil
 }
 
-func (p *permissionedAcceptanceKAGProbe) Retrieve(ctx context.Context, request kag.RetrieveRequest) (kag.RetrieveResult, error) {
+func (p *permissionedAcceptanceKAGProbe) Retrieve(ctx context.Context, request primitive.RetrieveRequest) (primitive.RetrieveResult, error) {
 	request.AllowedResources = append([]protocol.ResourceHandle(nil), request.AllowedResources...)
 	result, err := p.backend.Retrieve(ctx, request)
 	if err != nil {
 		return result, err
 	}
-	result.Candidates = append([]kag.CandidateHandle(nil), result.Candidates...)
+	result.Candidates = append([]primitive.CandidateHandle(nil), result.Candidates...)
 	p.mu.Lock()
 	p.retrieveRequests = append(p.retrieveRequests, request)
 	p.retrieved = append(p.retrieved, result)
@@ -547,23 +548,23 @@ func (p *permissionedAcceptanceKAGProbe) Retrieve(ctx context.Context, request k
 	return result, nil
 }
 
-func (p *permissionedAcceptanceKAGProbe) discoverSnapshots() []kag.DiscoverResult {
+func (p *permissionedAcceptanceKAGProbe) discoverSnapshots() []primitive.DiscoverResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]kag.DiscoverResult(nil), p.discovered...)
+	return append([]primitive.DiscoverResult(nil), p.discovered...)
 }
 
-func (p *permissionedAcceptanceKAGProbe) retrieveRequestSnapshots() []kag.RetrieveRequest {
+func (p *permissionedAcceptanceKAGProbe) retrieveRequestSnapshots() []primitive.RetrieveRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]kag.RetrieveRequest(nil), p.retrieveRequests...)
+	return append([]primitive.RetrieveRequest(nil), p.retrieveRequests...)
 }
 
-func (p *permissionedAcceptanceKAGProbe) Expand(ctx context.Context, request kag.ExpandRequest) (kag.ExpandResult, error) {
+func (p *permissionedAcceptanceKAGProbe) Expand(ctx context.Context, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 	return p.backend.Expand(ctx, request)
 }
 
-func (p *permissionedAcceptanceKAGProbe) Generate(ctx context.Context, request kag.GenerateRequest) (kag.GenerateResult, error) {
+func (p *permissionedAcceptanceKAGProbe) Generate(ctx context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
 	copy := request.Clone()
 	p.mu.Lock()
 	p.generated = append(p.generated, copy)
@@ -571,16 +572,16 @@ func (p *permissionedAcceptanceKAGProbe) Generate(ctx context.Context, request k
 	return p.backend.Generate(ctx, request)
 }
 
-func (p *permissionedAcceptanceKAGProbe) retrieveSnapshots() []kag.RetrieveResult {
+func (p *permissionedAcceptanceKAGProbe) retrieveSnapshots() []primitive.RetrieveResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]kag.RetrieveResult(nil), p.retrieved...)
+	return append([]primitive.RetrieveResult(nil), p.retrieved...)
 }
 
-func (p *permissionedAcceptanceKAGProbe) generateSnapshots() []kag.GenerateRequest {
+func (p *permissionedAcceptanceKAGProbe) generateSnapshots() []primitive.GenerateRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]kag.GenerateRequest(nil), p.generated...)
+	return append([]primitive.GenerateRequest(nil), p.generated...)
 }
 
 func permissionedAcceptanceEvidenceByID(result authorized.QueryResult, resourceID protocol.ResourceID) (protocol.EvidenceItem, bool) {
@@ -592,7 +593,7 @@ func permissionedAcceptanceEvidenceByID(result authorized.QueryResult, resourceI
 	return protocol.EvidenceItem{}, false
 }
 
-func permissionedAcceptanceCandidatesContain(candidates []kag.CandidateHandle, resourceID protocol.ResourceID) bool {
+func permissionedAcceptanceCandidatesContain(candidates []primitive.CandidateHandle, resourceID protocol.ResourceID) bool {
 	for _, candidate := range candidates {
 		if candidate.Resource.ResourceID == resourceID {
 			return true

@@ -129,7 +129,12 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 		return repository.ArtifactSet{}, projectionBuild{}, err
 	}
 	aclVersion := materializationScope.ACLWatermark
-	buildConfigVersion, err := kagBuildConfigVersion(s.workspace, cfg)
+	var buildConfigVersion string
+	if s.mode == ModeNative {
+		buildConfigVersion, err = nativeBuildConfigVersion(scope.KnowledgeBaseID)
+	} else {
+		buildConfigVersion, err = kagBuildConfigVersion(s.workspace, cfg)
+	}
 	if err != nil {
 		return repository.ArtifactSet{}, projectionBuild{}, err
 	}
@@ -631,6 +636,21 @@ func canonicalProjectionVersionForSchema(
 		return "", err
 	}
 	return "prj_" + fullHash(data)[:32], nil
+}
+
+func nativeBuildConfigVersion(namespace string) (string, error) {
+	payload := struct {
+		Schema    string `json:"schema"`
+		Namespace string `json:"namespace"`
+	}{
+		Schema:    "native-build-config-v1",
+		Namespace: namespace,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return "build_" + fullHash(encoded)[:24], nil
 }
 
 func kagBuildConfigVersion(workspace string, cfg repository.Config) (string, error) {
@@ -1266,16 +1286,22 @@ func projectionKAGBuildIdempotencyKey(projectionVersion string) string {
 }
 
 func (s service) executeProjectionBuild(ctx context.Context, artifacts repository.ArtifactSet, build projectionBuild) (map[string]any, error) {
-	if s.backend == nil {
+	if s.mode != ModeNative && s.backend == nil {
 		return nil, fmt.Errorf("KAG build failed: KAG backend is not configured")
 	}
 	if err := s.verifySelectedBaseProjection(ctx, build.base); err != nil {
 		return nil, err
 	}
 	if build.noop {
-		response, err := s.buildPreparedKAGCorpus(ctx, artifacts, build.corpus)
-		if err != nil {
-			return nil, err
+		var buildData map[string]any
+		if s.mode == ModeNative {
+			buildData = nativeBuildMetadata(artifacts, len(build.corpus))
+		} else {
+			response, err := s.buildPreparedKAGCorpus(ctx, artifacts, build.corpus)
+			if err != nil {
+				return nil, err
+			}
+			buildData = cloneMap(response.Data)
 		}
 		if err := s.repo.StageArtifacts(ctx, artifacts); err != nil {
 			return nil, err
@@ -1286,13 +1312,12 @@ func (s service) executeProjectionBuild(ctx context.Context, artifacts repositor
 		if err := s.repo.PublishArtifacts(ctx, build.publicationBase, artifacts.BundleManifest); err != nil {
 			return nil, err
 		}
-		data := cloneMap(response.Data)
-		if data == nil {
-			data = make(map[string]any)
+		if buildData == nil {
+			buildData = make(map[string]any)
 		}
-		data["projection_version"] = artifacts.BundleManifest.ProjectionVersion
-		data["idempotent_noop"] = true
-		return data, nil
+		buildData["projection_version"] = artifacts.BundleManifest.ProjectionVersion
+		buildData["idempotent_noop"] = true
+		return buildData, nil
 	}
 	var buildData map[string]any
 	var operationErr error
@@ -1305,12 +1330,16 @@ func (s service) executeProjectionBuild(ctx context.Context, artifacts repositor
 		switch operation.Kind {
 		case catalog.OperationProjectIndex:
 			if !kagBuilt {
-				response, err := s.buildPreparedKAGCorpus(ctx, artifacts, build.corpus)
-				if err != nil {
-					operationErr = err
-					return catalog.OperationResult{}, operationErr
+				if s.mode == ModeNative {
+					buildData = nativeBuildMetadata(artifacts, len(build.corpus))
+				} else {
+					response, err := s.buildPreparedKAGCorpus(ctx, artifacts, build.corpus)
+					if err != nil {
+						operationErr = err
+						return catalog.OperationResult{}, operationErr
+					}
+					buildData = cloneMap(response.Data)
 				}
-				buildData = cloneMap(response.Data)
 				kagBuilt = true
 			}
 		case catalog.OperationProjectArtifact:
@@ -1380,6 +1409,14 @@ func (s service) reconcileArtifactPublicationFailure(
 		return false, catalog.ErrStaleServingPointer
 	}
 	return false, nil
+}
+
+func nativeBuildMetadata(artifacts repository.ArtifactSet, docCount int) map[string]any {
+	return map[string]any{
+		"mode":      string(ModeNative),
+		"namespace": artifacts.BundleManifest.Namespace,
+		"documents": docCount,
+	}
 }
 
 func (s service) buildPreparedKAGCorpus(ctx context.Context, artifacts repository.ArtifactSet, corpus []kag.CorpusRecord) (kag.Response, error) {

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/telemetry"
 )
@@ -475,7 +475,7 @@ func traversalExternalCallError(budget *traversalBudget, callErr error) error {
 	if err := budget.check(); err != nil {
 		return err
 	}
-	if errors.Is(callErr, kag.ErrUnsupportedPrimitive) {
+	if errors.Is(callErr, primitive.ErrUnsupportedPrimitive) {
 		return errTraversalUnsupported
 	}
 	return errTraversalUnavailable
@@ -489,13 +489,13 @@ type traversalClaimBinding struct {
 }
 
 type traversalPath struct {
-	candidate kag.CandidateHandle
+	candidate primitive.CandidateHandle
 	resources []protocol.ResourceHandle
 	claims    []traversalClaimBinding
 	score     float64
 }
 
-func newTraversalPath(candidate kag.CandidateHandle) traversalPath {
+func newTraversalPath(candidate primitive.CandidateHandle) traversalPath {
 	return traversalPath{
 		candidate: candidate,
 		resources: []protocol.ResourceHandle{candidate.Resource},
@@ -503,11 +503,11 @@ func newTraversalPath(candidate kag.CandidateHandle) traversalPath {
 	}
 }
 
-func (path traversalPath) withClaim(candidate kag.CandidateHandle, edge kag.ExpansionHandle) traversalPath {
+func (path traversalPath) withClaim(candidate primitive.CandidateHandle, edge primitive.ExpansionHandle) traversalPath {
 	result := cloneTraversalPath(path)
 	result.resources = append(result.resources, candidate.Resource)
 	result.score *= candidate.Score
-	result.candidate = kag.CandidateHandle{Resource: candidate.Resource, Score: result.score}
+	result.candidate = primitive.CandidateHandle{Resource: candidate.Resource, Score: result.score}
 	result.claims = append(result.claims, traversalClaimBinding{
 		ParentResourceID: edge.FromResourceID,
 		ClaimResourceID:  edge.ClaimResourceID,
@@ -516,11 +516,11 @@ func (path traversalPath) withClaim(candidate kag.CandidateHandle, edge kag.Expa
 	return result
 }
 
-func (path traversalPath) withObject(candidate kag.CandidateHandle, edge kag.ExpansionHandle) traversalPath {
+func (path traversalPath) withObject(candidate primitive.CandidateHandle, edge primitive.ExpansionHandle) traversalPath {
 	result := cloneTraversalPath(path)
 	result.resources = append(result.resources, candidate.Resource)
 	result.score *= candidate.Score
-	result.candidate = kag.CandidateHandle{Resource: candidate.Resource, Score: result.score}
+	result.candidate = primitive.CandidateHandle{Resource: candidate.Resource, Score: result.score}
 	result.claims[len(result.claims)-1].ObjectResourceID = edge.ToResourceID
 	return result
 }
@@ -555,7 +555,7 @@ type traversalResult struct {
 }
 
 type traversalTerminalGroup struct {
-	candidate kag.CandidateHandle
+	candidate primitive.CandidateHandle
 	paths     []traversalPath
 }
 
@@ -625,26 +625,26 @@ func digestTraversalPaths(paths []traversalPath) (traversalPlanDigest, error) {
 	return traversalPlanDigest(sha256.Sum256(encoded)), nil
 }
 
-func traversalGroupCandidates(groups []traversalTerminalGroup) []kag.CandidateHandle {
-	candidates := make([]kag.CandidateHandle, len(groups))
+func traversalGroupCandidates(groups []traversalTerminalGroup) []primitive.CandidateHandle {
+	candidates := make([]primitive.CandidateHandle, len(groups))
 	for index, group := range groups {
 		candidates[index] = group.candidate
 	}
 	return candidates
 }
 
-func generateTraversalPaths(paths []traversalPath) ([]kag.GeneratePath, error) {
+func generateTraversalPaths(paths []traversalPath) ([]primitive.GeneratePath, error) {
 	if len(paths) == 0 {
 		return nil, errInvalidTraversalResponse
 	}
-	result := make([]kag.GeneratePath, len(paths))
+	result := make([]primitive.GeneratePath, len(paths))
 	for index, path := range paths {
-		generated := kag.GeneratePath{
+		generated := primitive.GeneratePath{
 			Resources:     append([]protocol.ResourceHandle(nil), path.resources...),
-			ClaimBindings: make([]kag.GeneratePathClaimBinding, len(path.claims)),
+			ClaimBindings: make([]primitive.GeneratePathClaimBinding, len(path.claims)),
 		}
 		for claimIndex, claim := range path.claims {
-			generated.ClaimBindings[claimIndex] = kag.GeneratePathClaimBinding{
+			generated.ClaimBindings[claimIndex] = primitive.GeneratePathClaimBinding{
 				ParentResourceID: claim.ParentResourceID,
 				ClaimResourceID:  claim.ClaimResourceID,
 				ObjectResourceID: claim.ObjectResourceID,
@@ -662,7 +662,7 @@ func generateTraversalPaths(paths []traversalPath) ([]kag.GeneratePath, error) {
 func (s *Service) executeTraversal(
 	ctx context.Context,
 	authorization protocol.AuthorizationContext,
-	retrieved []kag.CandidateHandle,
+	retrieved []primitive.CandidateHandle,
 	budget *traversalBudget,
 ) (traversalResult, error) {
 	if err := budget.addResources(candidateResources(retrieved)); err != nil {
@@ -673,7 +673,7 @@ func (s *Service) executeTraversal(
 		return traversalResult{}, err
 	}
 	budget.recordHop(0, TraversalPhaseStart, candidateResources(retrieved), startChecks)
-	approved := make([]kag.CandidateHandle, 0, len(retrieved))
+	approved := make([]primitive.CandidateHandle, 0, len(retrieved))
 	for _, candidate := range retrieved {
 		if !startChecks[candidate.Resource.AuthorizationID].allowed {
 			continue
@@ -743,10 +743,10 @@ func (s *Service) executeTraversal(
 		if err != nil {
 			return traversalResult{}, err
 		}
-		claimRequest := kag.ExpandRequest{
+		claimRequest := primitive.ExpandRequest{
 			Authorization: authorization,
 			Operation:     operation,
-			Phase:         kag.ExpandPhaseEntityToClaim,
+			Phase:         primitive.ExpandPhaseEntityToClaim,
 			Frontier:      claimFrontier,
 			// Scan body-free handles at the fixed provider bound. The trusted
 			// candidate limit is applied only after authorization below.
@@ -786,10 +786,10 @@ func (s *Service) executeTraversal(
 		if err != nil {
 			return traversalResult{}, err
 		}
-		objectRequest := kag.ExpandRequest{
+		objectRequest := primitive.ExpandRequest{
 			Authorization: authorization,
 			Operation:     operation,
-			Phase:         kag.ExpandPhaseClaimToObject,
+			Phase:         primitive.ExpandPhaseClaimToObject,
 			Frontier:      claimFrontier,
 			Limit:         maxPrimitiveLimit,
 		}
@@ -838,35 +838,35 @@ func (s *Service) executeTraversal(
 
 func (s *Service) callTraversalExpand(
 	ctx context.Context,
-	request kag.ExpandRequest,
+	request primitive.ExpandRequest,
 	budget *traversalBudget,
-) (kag.ExpandResult, error) {
+) (primitive.ExpandResult, error) {
 	if len(request.Frontier) > budget.limits.MaxFrontierWidth {
-		return kag.ExpandResult{}, errTraversalBudgetExceeded
+		return primitive.ExpandResult{}, errTraversalBudgetExceeded
 	}
 	if err := budget.check(); err != nil {
-		return kag.ExpandResult{}, err
+		return primitive.ExpandResult{}, err
 	}
-	result, err := s.kag.Expand(ctx, request)
+	result, err := s.backend.Expand(ctx, request)
 	if err != nil {
-		return kag.ExpandResult{}, traversalExternalCallError(budget, err)
+		return primitive.ExpandResult{}, traversalExternalCallError(budget, err)
 	}
 	if err := budget.check(); err != nil {
-		return kag.ExpandResult{}, err
+		return primitive.ExpandResult{}, err
 	}
 	if len(result.Candidates) > request.Limit {
-		return kag.ExpandResult{}, errTraversalBudgetExceeded
+		return primitive.ExpandResult{}, errTraversalBudgetExceeded
 	}
 	if err := validateTraversalCandidateSet(result.Candidates, request); err != nil {
-		return kag.ExpandResult{}, errInvalidTraversalResponse
+		return primitive.ExpandResult{}, errInvalidTraversalResponse
 	}
 	if err := budget.addResources(candidateResources(result.Candidates)); err != nil {
-		return kag.ExpandResult{}, err
+		return primitive.ExpandResult{}, err
 	}
 	return result, nil
 }
 
-func validateTraversalCandidateSet(candidates []kag.CandidateHandle, request kag.ExpandRequest) error {
+func validateTraversalCandidateSet(candidates []primitive.CandidateHandle, request primitive.ExpandRequest) error {
 	for _, candidate := range candidates {
 		if err := candidate.Validate(); err != nil {
 			return err
@@ -879,11 +879,11 @@ func validateTraversalCandidateSet(candidates []kag.CandidateHandle, request kag
 }
 
 func filterTraversalExpandResult(
-	result kag.ExpandResult,
+	result primitive.ExpandResult,
 	checks map[string]objectCheck,
-) kag.ExpandResult {
+) primitive.ExpandResult {
 	allowed := make(map[protocol.ResourceID]struct{}, len(result.Candidates))
-	filtered := kag.ExpandResult{Mode: result.Mode}
+	filtered := primitive.ExpandResult{Mode: result.Mode}
 	for _, candidate := range result.Candidates {
 		if !checks[candidate.Resource.AuthorizationID].allowed {
 			continue
@@ -901,7 +901,7 @@ func filterTraversalExpandResult(
 
 func bindClaimPaths(
 	frontier []traversalPath,
-	result kag.ExpandResult,
+	result primitive.ExpandResult,
 ) ([]traversalPath, map[protocol.ResourceID]protocol.ResourceID, error) {
 	byParent := make(map[protocol.ResourceID][]traversalPath, len(frontier))
 	for _, path := range frontier {
@@ -911,7 +911,7 @@ func bindClaimPaths(
 		}
 		byParent[resourceID] = append(byParent[resourceID], path)
 	}
-	byClaim := make(map[protocol.ResourceID]kag.CandidateHandle, len(result.Candidates))
+	byClaim := make(map[protocol.ResourceID]primitive.CandidateHandle, len(result.Candidates))
 	for _, candidate := range result.Candidates {
 		byClaim[candidate.Resource.ResourceID] = candidate
 	}
@@ -948,7 +948,7 @@ func bindClaimPaths(
 func bindObjectPaths(
 	claimPaths []traversalPath,
 	parents map[protocol.ResourceID]protocol.ResourceID,
-	result kag.ExpandResult,
+	result primitive.ExpandResult,
 	visited map[protocol.ResourceID]struct{},
 ) ([]traversalPath, map[string]struct{}, error) {
 	byClaim := make(map[protocol.ResourceID][]traversalPath, len(claimPaths))
@@ -959,7 +959,7 @@ func bindObjectPaths(
 		}
 		byClaim[resourceID] = append(byClaim[resourceID], path)
 	}
-	byObject := make(map[protocol.ResourceID]kag.CandidateHandle, len(result.Candidates))
+	byObject := make(map[protocol.ResourceID]primitive.CandidateHandle, len(result.Candidates))
 	for _, candidate := range result.Candidates {
 		byObject[candidate.Resource.ResourceID] = candidate
 	}
@@ -1035,8 +1035,8 @@ func traversalPathLess(left, right traversalPath) bool {
 	return left.key() < right.key()
 }
 
-func pathCandidates(paths []traversalPath) ([]kag.CandidateHandle, error) {
-	byResource := make(map[protocol.ResourceID]kag.CandidateHandle, len(paths))
+func pathCandidates(paths []traversalPath) ([]primitive.CandidateHandle, error) {
+	byResource := make(map[protocol.ResourceID]primitive.CandidateHandle, len(paths))
 	for _, path := range paths {
 		resourceID := path.candidate.Resource.ResourceID
 		if existing, duplicate := byResource[resourceID]; duplicate {
@@ -1050,7 +1050,7 @@ func pathCandidates(paths []traversalPath) ([]kag.CandidateHandle, error) {
 		}
 		byResource[resourceID] = path.candidate
 	}
-	candidates := make([]kag.CandidateHandle, 0, len(byResource))
+	candidates := make([]primitive.CandidateHandle, 0, len(byResource))
 	for _, candidate := range byResource {
 		candidates = append(candidates, candidate)
 	}
@@ -1071,7 +1071,7 @@ func traversalResourcePathKey(resources []protocol.ResourceHandle) string {
 	return strings.Join(parts, "\x00")
 }
 
-func candidateResources(candidates []kag.CandidateHandle) []protocol.ResourceHandle {
+func candidateResources(candidates []primitive.CandidateHandle) []protocol.ResourceHandle {
 	resources := make([]protocol.ResourceHandle, len(candidates))
 	for index, candidate := range candidates {
 		resources[index] = candidate.Resource

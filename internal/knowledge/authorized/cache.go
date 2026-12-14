@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -484,7 +484,7 @@ func cloneEvidenceResult(source EvidenceResult) EvidenceResult {
 	clone.Traversal = nil
 	clone.Evidence = cloneEvidencePackage(source.Evidence)
 	if source.Paths != nil {
-		clone.Paths = make([]kag.GeneratePath, len(source.Paths))
+		clone.Paths = make([]primitive.GeneratePath, len(source.Paths))
 		for index, path := range source.Paths {
 			clone.Paths[index] = path.Clone()
 		}
@@ -502,10 +502,10 @@ func cloneEvidencePackage(source protocol.EvidencePackage) protocol.EvidencePack
 	return clone
 }
 
-func cloneGeneration(source kag.GenerateResult) kag.GenerateResult {
+func cloneGeneration(source primitive.GenerateResult) primitive.GenerateResult {
 	clone := source
 	if source.Citations != nil {
-		clone.Citations = append([]kag.CitationHandle(nil), source.Citations...)
+		clone.Citations = append([]primitive.CitationHandle(nil), source.Citations...)
 	}
 	if source.EvidenceResourceIDs != nil {
 		clone.EvidenceResourceIDs = append([]protocol.ResourceID(nil), source.EvidenceResourceIDs...)

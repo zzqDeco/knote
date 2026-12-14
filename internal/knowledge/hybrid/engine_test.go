@@ -18,7 +18,7 @@ import (
 	"github.com/zzqDeco/knote/internal/catalog"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
@@ -33,7 +33,7 @@ func TestHybridEngineEndToEndWithAuthorizedServiceAndTraversalZeroPython(t *test
 
 	store := local.New(workspace)
 	versionedSvc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	buildRes, err := versionedSvc.Build(ctx)
 	if err != nil {
@@ -55,7 +55,7 @@ func TestHybridEngineEndToEndWithAuthorizedServiceAndTraversalZeroPython(t *test
 	synthCalls := 0
 	engine, err := hybrid.New(hybrid.Options{
 		Reader: store,
-		Synthesizer: func(_ context.Context, req kag.GenerateRequest) (string, error) {
+		Synthesizer: func(_ context.Context, req primitive.GenerateRequest) (string, error) {
 			synthCalls++
 			return "synthesized: " + req.Evidence[0].Content, nil
 		},
@@ -64,7 +64,7 @@ func TestHybridEngineEndToEndWithAuthorizedServiceAndTraversalZeroPython(t *test
 		t.Fatal(err)
 	}
 	svc, err := authorized.New(authorized.Options{
-		KAG:              engine,
+		Backend:          engine,
 		Authorizer:       authorizer,
 		Loader:           loader,
 		RetrieverVersion: "hybrid-v1",
@@ -175,7 +175,7 @@ func TestHybridRetrieveBM25HasZeroUnauthorizedIDFLeakage(t *testing.T) {
 			AuthorizationModelID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IdentityWatermark: "id_v1",
 			ACLWatermark: bundle.Manifest.AuthorizationVersion, Consistency: protocol.ConsistencyHigherConsistency,
 		}
-		discovered, err := engine.Discover(ctx, kag.DiscoverRequest{
+		discovered, err := engine.Discover(ctx, primitive.DiscoverRequest{
 			Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 		})
 		if err != nil {
@@ -194,7 +194,7 @@ func TestHybridRetrieveBM25HasZeroUnauthorizedIDFLeakage(t *testing.T) {
 		if alphaHandle.ResourceID == "" {
 			t.Fatal("missing alpha chunk handle")
 		}
-		retrieved, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+		retrieved, err := engine.Retrieve(ctx, primitive.RetrieveRequest{
 			Authorization: auth, Query: "quasar", AllowedResources: []protocol.ResourceHandle{alphaHandle}, Limit: 10,
 		})
 		if err != nil {
@@ -249,7 +249,7 @@ func TestHybridRetrievePreFilteredVectorScorerAndRRFFusion(t *testing.T) {
 
 	idA, _ := protocol.NewStableResourceID(scope.TenantID, scope.KnowledgeBaseID, protocol.ResourceChunk, "sources/allowed-a.md#chunk:0")
 	idB, _ := protocol.NewStableResourceID(scope.TenantID, scope.KnowledgeBaseID, protocol.ResourceChunk, "sources/allowed-b.md#chunk:0")
-	discovered, err := engine.Discover(ctx, kag.DiscoverRequest{
+	discovered, err := engine.Discover(ctx, primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 	})
 	if err != nil {
@@ -262,7 +262,7 @@ func TestHybridRetrievePreFilteredVectorScorerAndRRFFusion(t *testing.T) {
 		}
 	}
 
-	res, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+	res, err := engine.Retrieve(ctx, primitive.RetrieveRequest{
 		Authorization: auth, Query: "neural storage", AllowedResources: allowed, Limit: 10,
 	})
 	if err != nil {
@@ -278,7 +278,7 @@ func TestHybridRetrievePreFilteredVectorScorerAndRRFFusion(t *testing.T) {
 	}
 	// Second Retrieve should reuse cached document vectors and only embed the query.
 	callsBefore := len(embedder.batches)
-	if _, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+	if _, err := engine.Retrieve(ctx, primitive.RetrieveRequest{
 		Authorization: auth, Query: "neural storage", AllowedResources: allowed, Limit: 10,
 	}); err != nil {
 		t.Fatal(err)
@@ -335,7 +335,7 @@ func TestHybridEnginePaginatesPast100ResourcesAndRefreshesOnRebuild(t *testing.T
 	var cursor protocol.ResourceID
 	pages := 0
 	for {
-		page, err := engine.Discover(ctx, kag.DiscoverRequest{
+		page, err := engine.Discover(ctx, primitive.DiscoverRequest{
 			Authorization: auth, ResourceTypes: allTypes,
 			Limit: 100, AfterResourceID: cursor,
 		})
@@ -356,7 +356,7 @@ func TestHybridEnginePaginatesPast100ResourcesAndRefreshesOnRebuild(t *testing.T
 	// Rebuild with a new source and ensure hybrid snapshot refreshes automatically.
 	mustWriteSource(t, workspace, "doc-fresh.md", "# Fresh\n\nbrandnewtoken\n")
 	svc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := svc.Build(ctx); err != nil {
 		t.Fatal(err)
@@ -366,7 +366,7 @@ func TestHybridEnginePaginatesPast100ResourcesAndRefreshesOnRebuild(t *testing.T
 		t.Fatal(err)
 	}
 	auth.ACLWatermark = refreshedBundle.Manifest.AuthorizationVersion
-	page1, err := engine.Discover(ctx, kag.DiscoverRequest{
+	page1, err := engine.Discover(ctx, primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: allTypes, Limit: 100,
 	})
 	if err != nil {
@@ -407,7 +407,7 @@ func TestHybridEngineFailClosedContracts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	discovered, err := engine.Discover(ctx, kag.DiscoverRequest{
+	discovered, err := engine.Discover(ctx, primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 	})
 	if err != nil {
@@ -419,22 +419,22 @@ func TestHybridEngineFailClosedContracts(t *testing.T) {
 	}
 
 	// Nil Synthesizer -> ErrUnsupportedPrimitive.
-	if _, err := engine.Generate(ctx, kag.GenerateRequest{
+	if _, err := engine.Generate(ctx, primitive.GenerateRequest{
 		Authorization: auth,
 		Question:      "q",
-		Evidence: []kag.AuthorizedEvidence{{
+		Evidence: []primitive.AuthorizedEvidence{{
 			Resource: items[0].Resource, Content: items[0].Content, CitationHandle: items[0].Citation.Handle,
 		}},
-	}); !errors.Is(err, kag.ErrUnsupportedPrimitive) {
+	}); !errors.Is(err, primitive.ErrUnsupportedPrimitive) {
 		t.Fatalf("Generate without synthesizer = %v, want ErrUnsupportedPrimitive", err)
 	}
 
 	// Stale handle in Retrieve -> ErrInvalidGraphBinding.
 	stale := discovered.Resources[0]
 	stale.ContentDigest = protocol.NewContentDigest("tampered")
-	if _, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+	if _, err := engine.Retrieve(ctx, primitive.RetrieveRequest{
 		Authorization: auth, Query: "hello", AllowedResources: []protocol.ResourceHandle{stale}, Limit: 5,
-	}); !errors.Is(err, kag.ErrInvalidGraphBinding) {
+	}); !errors.Is(err, primitive.ErrInvalidGraphBinding) {
 		t.Fatalf("stale Retrieve handle error = %v, want ErrInvalidGraphBinding", err)
 	}
 }
@@ -453,7 +453,7 @@ func buildWorkspaceFromSources(t *testing.T, ctx context.Context, files map[stri
 	}
 	store := local.New(workspace)
 	svc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := svc.Build(ctx); err != nil {
 		t.Fatalf("build workspace: %v", err)
@@ -573,30 +573,6 @@ func (s *spyEmbedder) Embed(_ context.Context, texts []string) ([][]float64, err
 	return vectors, nil
 }
 
-type noopBuildBackend struct{}
-
-func (noopBuildBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"mode": "fake"}}, nil
-}
-func (noopBuildBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-func (noopBuildBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-func (b noopBuildBackend) BuildInNamespace(ctx context.Context, _, _ string) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b noopBuildBackend) BuildInNamespaceWithCorpus(ctx context.Context, _, _ string, _ []kag.CorpusRecord) (kag.Response, error) {
-	return b.Build(ctx)
-}
-func (b noopBuildBackend) QueryInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Query(ctx, query)
-}
-func (b noopBuildBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Explain(ctx, query)
-}
-
 func setupHybridAuthorizedTestService(
 	t *testing.T,
 	files map[string]string,
@@ -611,7 +587,7 @@ func setupHybridAuthorizedTestService(
 	}
 	store := local.New(workspace)
 	versionedSvc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	buildRes, err := versionedSvc.Build(ctx)
 	if err != nil {
@@ -636,7 +612,7 @@ func setupHybridAuthorizedTestService(
 	synthCalls := 0
 	engine, err := hybrid.New(hybrid.Options{
 		Reader: store,
-		Synthesizer: func(_ context.Context, req kag.GenerateRequest) (string, error) {
+		Synthesizer: func(_ context.Context, req primitive.GenerateRequest) (string, error) {
 			synthCalls++
 			return "synthesized: " + req.Evidence[0].Content, nil
 		},
@@ -645,7 +621,7 @@ func setupHybridAuthorizedTestService(
 		t.Fatal(err)
 	}
 	svc, err := authorized.New(authorized.Options{
-		KAG:              engine,
+		Backend:          engine,
 		Authorizer:       authorizer,
 		Loader:           loader,
 		Cache:            cache,
@@ -809,7 +785,7 @@ func TestHybridEnginePointerCacheHitsAndInvalidation(t *testing.T) {
 
 	mustWriteSource(t, workspace, "alpha.md", "# Alpha V2\n\npointer cache beta updated signal\n")
 	svc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := svc.Build(ctx); err != nil {
 		t.Fatal(err)
@@ -840,7 +816,7 @@ func TestHybridEnginePointerCacheHitsAndInvalidation(t *testing.T) {
 	}
 
 	// Cold Discover: reads pointer twice (before + verify) and bundle once, zero metadata reads.
-	discovered1, err := engine.Discover(ctx, kag.DiscoverRequest{
+	discovered1, err := engine.Discover(ctx, primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 	})
 	if err != nil {
@@ -851,12 +827,12 @@ func TestHybridEnginePointerCacheHitsAndInvalidation(t *testing.T) {
 	}
 
 	// Warm Discover + Retrieve: reads pointer only, zero metadata/bundle reads.
-	if _, err := engine.Discover(ctx, kag.DiscoverRequest{
+	if _, err := engine.Discover(ctx, primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	retrieved1, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+	retrieved1, err := engine.Retrieve(ctx, primitive.RetrieveRequest{
 		Authorization: auth, Query: "alpha signal", AllowedResources: discovered1.Resources, Limit: 10,
 	})
 	if err != nil {
@@ -872,7 +848,7 @@ func TestHybridEnginePointerCacheHitsAndInvalidation(t *testing.T) {
 	// Pointer swap invalidates cache cleanly and serves v2.
 	spy.setState(v2Pointer, v2Bundle)
 	auth.ACLWatermark = v2Bundle.Manifest.AuthorizationVersion
-	discovered2, err := engine.Discover(ctx, kag.DiscoverRequest{
+	discovered2, err := engine.Discover(ctx, primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 	})
 	if err != nil {
@@ -884,7 +860,7 @@ func TestHybridEnginePointerCacheHitsAndInvalidation(t *testing.T) {
 	if spy.pointerReads != 6 || spy.metadataReads != 0 || spy.bundleReads != 2 {
 		t.Fatalf("after post-swap Discover: pointer=%d metadata=%d bundle=%d", spy.pointerReads, spy.metadataReads, spy.bundleReads)
 	}
-	retrieved2, err := engine.Retrieve(ctx, kag.RetrieveRequest{
+	retrieved2, err := engine.Retrieve(ctx, primitive.RetrieveRequest{
 		Authorization: auth, Query: "beta updated", AllowedResources: discovered2.Resources, Limit: 10,
 	})
 	if err != nil {
@@ -919,7 +895,7 @@ func TestHybridEnginePointerFailClosedOnDriftAndMismatch(t *testing.T) {
 
 	mustWriteSource(t, workspace, "a.md", "# A\n\nsecond\n")
 	svc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := svc.Build(ctx); err != nil {
 		t.Fatal(err)
@@ -935,7 +911,7 @@ func TestHybridEnginePointerFailClosedOnDriftAndMismatch(t *testing.T) {
 		AuthorizationModelID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IdentityWatermark: "id_v1",
 		ACLWatermark: v1Bundle.Manifest.AuthorizationVersion, Consistency: protocol.ConsistencyHigherConsistency,
 	}
-	discoverReq := kag.DiscoverRequest{
+	discoverReq := primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 	}
 
@@ -946,7 +922,7 @@ func TestHybridEnginePointerFailClosedOnDriftAndMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := invalidEngine.Discover(ctx, discoverReq); !errors.Is(err, kag.ErrInvalidGraphBinding) {
+	if _, err := invalidEngine.Discover(ctx, discoverReq); !errors.Is(err, primitive.ErrInvalidGraphBinding) {
 		t.Fatalf("invalid pointer Discover err = %v, want ErrInvalidGraphBinding", err)
 	}
 
@@ -957,7 +933,7 @@ func TestHybridEnginePointerFailClosedOnDriftAndMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mismatchEngine.Discover(ctx, discoverReq); !errors.Is(err, kag.ErrInvalidGraphBinding) {
+	if _, err := mismatchEngine.Discover(ctx, discoverReq); !errors.Is(err, primitive.ErrInvalidGraphBinding) {
 		t.Fatalf("mismatch Discover err = %v, want ErrInvalidGraphBinding", err)
 	}
 
@@ -974,7 +950,7 @@ func TestHybridEnginePointerFailClosedOnDriftAndMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := driftEngine.Discover(ctx, discoverReq); !errors.Is(err, kag.ErrInvalidGraphBinding) {
+	if _, err := driftEngine.Discover(ctx, discoverReq); !errors.Is(err, primitive.ErrInvalidGraphBinding) {
 		t.Fatalf("drifted pointer Discover err = %v, want ErrInvalidGraphBinding", err)
 	}
 }
@@ -1017,7 +993,7 @@ func TestHybridInvertedIndexBM25EquivalenceAndIDFIsolation(t *testing.T) {
 			AuthorizationModelID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IdentityWatermark: "id_v1",
 			ACLWatermark: bundle.Manifest.AuthorizationVersion, Consistency: protocol.ConsistencyHigherConsistency,
 		}
-		discovered, err := engine.Discover(ctx, kag.DiscoverRequest{
+		discovered, err := engine.Discover(ctx, primitive.DiscoverRequest{
 			Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 		})
 		if err != nil {
@@ -1087,13 +1063,13 @@ func TestHybridInvertedIndexBM25EquivalenceAndIDFIsolation(t *testing.T) {
 		cleanAllowed := orderedHandles(cleanHandles, subset...)
 		pollutedAllowed := orderedHandles(pollutedHandles, subset...)
 		for _, query := range queries {
-			cleanRes, err := cleanEngine.Retrieve(ctx, kag.RetrieveRequest{
+			cleanRes, err := cleanEngine.Retrieve(ctx, primitive.RetrieveRequest{
 				Authorization: cleanAuth, Query: query, AllowedResources: cleanAllowed, Limit: 20,
 			})
 			if err != nil {
 				t.Fatalf("clean Retrieve(%q): %v", query, err)
 			}
-			pollutedRes, err := pollutedEngine.Retrieve(ctx, kag.RetrieveRequest{
+			pollutedRes, err := pollutedEngine.Retrieve(ctx, primitive.RetrieveRequest{
 				Authorization: pollutedAuth, Query: query, AllowedResources: pollutedAllowed, Limit: 20,
 			})
 			if err != nil {

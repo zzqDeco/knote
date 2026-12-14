@@ -100,6 +100,7 @@ func TestHybridKnowledgePackageImportBoundary(t *testing.T) {
 	for _, forbidden := range []string{
 		"/internal/tui",
 		"/internal/runtime",
+		"/internal/knowledge/" + "kag",
 		"/internal/repository/" + "local",
 	} {
 		if strings.Contains(string(out), forbidden) {
@@ -119,10 +120,53 @@ func TestGatewayPackageImportBoundary(t *testing.T) {
 		"/internal/tui",
 		"/internal/runtime",
 		"/internal/eino",
+		"/internal/knowledge/" + "kag",
 		"/internal/repository/" + "local",
 	} {
 		if strings.Contains(string(out), forbidden) {
 			t.Fatalf("gateway imports forbidden package %s:\n%s", forbidden, out)
+		}
+	}
+}
+
+func TestAuthorizedKnowledgePackageImportBoundary(t *testing.T) {
+	forbidden := []string{
+		"/internal/knowledge/" + "kag",
+		"/internal/tui",
+		"/internal/runtime",
+		"/internal/eino",
+		"/internal/repository/" + "local",
+	}
+	for _, pkg := range []string{"./internal/knowledge/authorized", "./internal/knowledge/authorized/fixture"} {
+		assertPackageImportsForbid(t, pkg, forbidden)
+	}
+}
+
+func TestPrimitiveKnowledgePackageImportBoundary(t *testing.T) {
+	assertPackageImportsForbid(t, "./internal/knowledge/primitive", []string{
+		"/internal/knowledge/" + "kag",
+		"/internal/knowledge/" + "hybrid",
+		"/internal/knowledge/" + "authorized",
+		"/internal/knowledge/" + "versioned",
+		"/internal/authz",
+		"/internal/gateway",
+		"/internal/runtime",
+		"/internal/tui",
+		"/internal/repository",
+	})
+}
+
+func assertPackageImportsForbid(t *testing.T, pkg string, forbidden []string) {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", pkg)
+	cmd.Dir = repoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list %s imports: %v", pkg, err)
+	}
+	for _, item := range forbidden {
+		if strings.Contains(string(out), item) {
+			t.Fatalf("%s imports forbidden package %s:\n%s", pkg, item, out)
 		}
 	}
 }

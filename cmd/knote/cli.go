@@ -20,67 +20,11 @@ import (
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
 	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
-	"github.com/zzqDeco/knote/internal/repository"
 	"github.com/zzqDeco/knote/internal/repository/local"
 )
-
-type hybridBuildBackend struct{}
-
-func (hybridBuildBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{Type: "response", Data: map[string]any{"mode": hybrid.Mode}}, nil
-}
-
-func (hybridBuildBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("hybrid build backend does not support Query")
-}
-
-func (hybridBuildBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("hybrid build backend does not support Explain")
-}
-
-func (hybridBuildBackend) BuildInNamespace(_ context.Context, namespace, idempotencyKey string) (kag.Response, error) {
-	return kag.Response{
-		Type: "response",
-		Data: map[string]any{"mode": hybrid.Mode, "namespace": namespace, "idempotency_key": idempotencyKey},
-	}, nil
-}
-
-func (hybridBuildBackend) BuildInNamespaceWithCorpus(_ context.Context, namespace, idempotencyKey string, corpus []kag.CorpusRecord) (kag.Response, error) {
-	return kag.Response{
-		Type: "response",
-		Data: map[string]any{
-			"mode":            hybrid.Mode,
-			"namespace":       namespace,
-			"idempotency_key": idempotencyKey,
-			"documents":       len(corpus),
-		},
-	}, nil
-}
-
-func (hybridBuildBackend) QueryInNamespace(context.Context, string, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("hybrid build backend does not support QueryInNamespace")
-}
-
-func (hybridBuildBackend) ExplainInNamespace(context.Context, string, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("hybrid build backend does not support ExplainInNamespace")
-}
-
-// hybridBuildRepo wraps local.Store so pure-Go hybrid CLI builds work on cold
-// standalone workspaces without requiring adapters/kag/knote_kag_adapter.py.
-type hybridBuildRepo struct {
-	local.Store
-}
-
-func (r hybridBuildRepo) Config(ctx context.Context) (repository.Config, error) {
-	cfg, err := r.Store.Config(ctx)
-	if err != nil {
-		return cfg, err
-	}
-	cfg.KAG.AdapterPath = ""
-	return cfg, nil
-}
 
 func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
@@ -112,20 +56,17 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	store := local.New(workspace)
-	repoCfg, err := store.Config(ctx)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	effectiveFake := os.Getenv("KNOTE_KAG_FAKE") == "1" || repoCfg.KAG.Fake
-
 	var (
-		repo    repository.ProjectionWorkspace = hybridBuildRepo{Store: store}
-		backend versioned.Backend              = hybridBuildBackend{}
-		mode                                   = versioned.ModeFake
+		backend versioned.Backend
+		mode    = versioned.ModeNative
 	)
-	if backendName == permissionedBackendKAG || effectiveFake {
-		repo = store
+	if backendName == permissionedBackendKAG {
+		repoCfg, err := store.Config(ctx)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		effectiveFake := os.Getenv("KNOTE_KAG_FAKE") == "1" || repoCfg.KAG.Fake
 		backend = kag.Client{
 			AdapterPath: repoCfg.KAG.AdapterPath,
 			Workspace:   workspace,
@@ -137,14 +78,16 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 			Language:    repoCfg.KAG.Language,
 			RuntimeDir:  repoCfg.KAG.RuntimeDir,
 		}
-		if !effectiveFake {
+		if effectiveFake {
+			mode = versioned.ModeFake
+		} else {
 			mode = versioned.ModeReal
 		}
 	}
 
 	svc := versioned.New(versioned.Options{
 		Workspace: workspace,
-		Repo:      repo,
+		Repo:      store,
 		Versions:  store,
 		Backend:   backend,
 		Mode:      mode,
@@ -287,9 +230,9 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		var primitive kag.PrimitiveBackend
+		var primBackend primitive.Backend
 		if backendName == permissionedBackendHybrid {
-			primitive, err = hybrid.New(hybrid.Options{Reader: store})
+			primBackend, err = hybrid.New(hybrid.Options{Reader: store})
 			if err != nil {
 				fmt.Fprintln(stderr, err)
 				return 1
@@ -300,7 +243,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stderr, err)
 				return 1
 			}
-			primitive = kag.Client{
+			primBackend = kag.Client{
 				AdapterPath:          repoCfg.KAG.AdapterPath,
 				Workspace:            workspace,
 				Host:                 repoCfg.KAG.Host,
@@ -318,7 +261,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		authSvc, err = authorized.New(authorized.Options{
-			KAG:              primitive,
+			Backend:          primBackend,
 			Authorizer:       authorizer,
 			Loader:           loader,
 			Cache:            cache,
@@ -363,7 +306,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 		ProjectionVersion     string                   `json:"projection_version"`
 		VisibilityFingerprint string                   `json:"visibility_fingerprint"`
 		EvidencePackage       protocol.EvidencePackage `json:"evidence_package"`
-		Paths                 []kag.GeneratePath       `json:"paths,omitempty"`
+		Paths                 []primitive.GeneratePath `json:"paths,omitempty"`
 	}{
 		Mode:                  "evidence_only",
 		ProjectionVersion:     res.Evidence.ProjectionVersion,

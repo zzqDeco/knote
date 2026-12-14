@@ -1675,3 +1675,42 @@ type fakeError struct {
 func (e *fakeError) Error() string {
 	return e.message
 }
+
+
+func TestModeNativeBuildWithoutKAGBackendOrAdapter(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemoryRepo()
+	repo.sources["sources/guide.md"] = "# Guide\n\nPure Go native build.\n"
+	repo.config.KAG.AdapterPath = filepath.Join(repo.config.Workspace, "nonexistent", "knote_kag_adapter.py")
+
+	t.Setenv("KNOTE_CHAT_LLM_MODEL", "model-a")
+	svc := New(Options{
+		Workspace: repo.config.Workspace,
+		Repo:      repo,
+		Mode:      ModeNative,
+	})
+	first, err := svc.Build(ctx)
+	if err != nil {
+		t.Fatalf("first ModeNative Build failed: %v", err)
+	}
+	if first.BundleManifest.ProjectionVersion == "" {
+		t.Fatal("expected non-empty projection_version")
+	}
+	if got := first.KAGData["mode"]; got != string(ModeNative) {
+		t.Fatalf("KAGData[mode] = %v, want %q", got, ModeNative)
+	}
+
+	// Changing KAG LLM env vars must not invalidate native build_config_version.
+	t.Setenv("KNOTE_CHAT_LLM_MODEL", "model-b")
+	second, err := svc.Build(ctx)
+	if err != nil {
+		t.Fatalf("second ModeNative Build failed: %v", err)
+	}
+	if second.BundleManifest.ProjectionVersion != first.BundleManifest.ProjectionVersion {
+		t.Fatalf("projection drifted across KNOTE_CHAT_LLM_MODEL change: %s vs %s",
+			first.BundleManifest.ProjectionVersion, second.BundleManifest.ProjectionVersion)
+	}
+	if second.KAGData["idempotent_noop"] != true {
+		t.Fatalf("expected idempotent_noop=true on repeat native build, got %+v", second.KAGData)
+	}
+}

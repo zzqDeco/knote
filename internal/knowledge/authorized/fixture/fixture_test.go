@@ -10,7 +10,7 @@ import (
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -95,9 +95,9 @@ func TestServiceRejectsChangedFakeRetrieveHandle(t *testing.T) {
 	changed := fixtureResource(introResourceID, introContent)
 	changed.Versions.Content = "content_fake_v2"
 	backend := &fakePrimitiveBackend{
-		retrieveResult: &kag.RetrieveResult{
+		retrieveResult: &primitive.RetrieveResult{
 			Mode:       "fake",
-			Candidates: []kag.CandidateHandle{{Resource: changed, Score: 0.99}},
+			Candidates: []primitive.CandidateHandle{{Resource: changed, Score: 0.99}},
 		},
 		bypassRetrieveScope: true,
 	}
@@ -178,17 +178,17 @@ func TestApplicationRevocationHidesRevokedEvidenceWithoutPoisoningUnrelatedResou
 }
 
 type fakePrimitiveBackend struct {
-	discoverRequests    []kag.DiscoverRequest
-	retrieveResult      *kag.RetrieveResult
+	discoverRequests    []primitive.DiscoverRequest
+	retrieveResult      *primitive.RetrieveResult
 	bypassRetrieveScope bool
-	retrieveRequests    []kag.RetrieveRequest
-	generateRequests    []kag.GenerateRequest
+	retrieveRequests    []primitive.RetrieveRequest
+	generateRequests    []primitive.GenerateRequest
 	expandCalls         int
 }
 
-func (b *fakePrimitiveBackend) Discover(_ context.Context, request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+func (b *fakePrimitiveBackend) Discover(_ context.Context, request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 	b.discoverRequests = append(b.discoverRequests, request)
-	return kag.DiscoverResult{
+	return primitive.DiscoverResult{
 		Mode: "fake",
 		Resources: []protocol.ResourceHandle{
 			fixtureResource(introResourceID, introContent),
@@ -199,15 +199,15 @@ func (b *fakePrimitiveBackend) Discover(_ context.Context, request kag.DiscoverR
 	}, nil
 }
 
-func (b *fakePrimitiveBackend) Retrieve(_ context.Context, request kag.RetrieveRequest) (kag.RetrieveResult, error) {
+func (b *fakePrimitiveBackend) Retrieve(_ context.Context, request primitive.RetrieveRequest) (primitive.RetrieveResult, error) {
 	b.retrieveRequests = append(b.retrieveRequests, request)
-	var result kag.RetrieveResult
+	var result primitive.RetrieveResult
 	if b.retrieveResult != nil {
 		result = *b.retrieveResult
 	} else {
-		result = kag.RetrieveResult{
+		result = primitive.RetrieveResult{
 			Mode: "fake",
-			Candidates: []kag.CandidateHandle{
+			Candidates: []primitive.CandidateHandle{
 				{Resource: fixtureResource(introResourceID, introContent), Score: 0.99},
 				{Resource: fixtureResource(deniedCanaryResourceID, deniedCanaryContent), Score: 0.98},
 				{Resource: fixtureResource(overviewResourceID, overviewContent), Score: 0.90},
@@ -231,18 +231,18 @@ func (b *fakePrimitiveBackend) Retrieve(_ context.Context, request kag.RetrieveR
 	return filtered, nil
 }
 
-func (b *fakePrimitiveBackend) Expand(context.Context, kag.ExpandRequest) (kag.ExpandResult, error) {
+func (b *fakePrimitiveBackend) Expand(context.Context, primitive.ExpandRequest) (primitive.ExpandResult, error) {
 	b.expandCalls++
-	return kag.ExpandResult{}, errors.New("fixture expansion must be disabled")
+	return primitive.ExpandResult{}, errors.New("fixture expansion must be disabled")
 }
 
-func (b *fakePrimitiveBackend) Generate(_ context.Context, request kag.GenerateRequest) (kag.GenerateResult, error) {
+func (b *fakePrimitiveBackend) Generate(_ context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
 	b.generateRequests = append(b.generateRequests, request.Clone())
-	result := kag.GenerateResult{Mode: "fake"}
+	result := primitive.GenerateResult{Mode: "fake"}
 	contents := make([]string, len(request.Evidence))
 	for index, evidence := range request.Evidence {
 		contents[index] = evidence.Content
-		result.Citations = append(result.Citations, kag.CitationHandle{
+		result.Citations = append(result.Citations, primitive.CitationHandle{
 			Handle:     evidence.CitationHandle,
 			ResourceID: evidence.Resource.ResourceID,
 		})

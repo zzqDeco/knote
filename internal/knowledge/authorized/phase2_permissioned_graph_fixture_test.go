@@ -11,7 +11,7 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/telemetry"
 )
@@ -179,7 +179,7 @@ func newPhase2PermissionedGraphFixture() *phase2PermissionedGraphFixture {
 		clock:            clock,
 	}
 	graph.backend = &phase2GraphBackend{
-		acceptanceBackend: newAcceptanceBackend(kag.CandidateHandle{Resource: graph.start, Score: 1}),
+		acceptanceBackend: newAcceptanceBackend(primitive.CandidateHandle{Resource: graph.start, Score: 1}),
 		fixture:           graph,
 		clock:             clock,
 	}
@@ -258,7 +258,7 @@ func (f *phase2PermissionedGraphFixture) newServiceWithTelemetry(
 ) *authorized.Service {
 	t.Helper()
 	options := authorized.Options{
-		KAG: f.backend, Authorizer: oracle, Loader: f.loader, Cache: cache,
+		Backend: f.backend, Authorizer: oracle, Loader: f.loader, Cache: cache,
 		RetrieverVersion: "phase2_retriever_v1", PromptVersion: "phase2_prompt_v1",
 		RetrieveLimit: 1, EvidenceLimit: 4, Traversal: config, Now: f.clock.Now, Telemetry: sink,
 	}
@@ -386,7 +386,7 @@ func (o *phase2PolicyOracle) removeViewer(
 }
 
 type phase2ExpandObservation struct {
-	phase    kag.ExpandPhase
+	phase    primitive.ExpandPhase
 	frontier []protocol.ResourceHandle
 }
 
@@ -396,7 +396,7 @@ type phase2GraphBackendStats struct {
 	expands       []phase2ExpandObservation
 }
 
-type phase2ExpandHook func(context.Context, int, kag.ExpandRequest) error
+type phase2ExpandHook func(context.Context, int, primitive.ExpandRequest) error
 
 type phase2GraphBackend struct {
 	*acceptanceBackend
@@ -411,13 +411,13 @@ type phase2GraphBackend struct {
 
 func (b *phase2GraphBackend) Discover(
 	ctx context.Context,
-	request kag.DiscoverRequest,
-) (kag.DiscoverResult, error) {
+	request primitive.DiscoverRequest,
+) (primitive.DiscoverResult, error) {
 	if err := ctx.Err(); err != nil {
-		return kag.DiscoverResult{}, err
+		return primitive.DiscoverResult{}, err
 	}
 	if err := request.Validate(); err != nil {
-		return kag.DiscoverResult{}, err
+		return primitive.DiscoverResult{}, err
 	}
 	b.clock.Advance(phase2DiscoverDuration)
 	b.graphMu.Lock()
@@ -431,15 +431,15 @@ func (b *phase2GraphBackend) Discover(
 		}
 	}
 	sort.Slice(resources, func(i, j int) bool { return resources[i].ResourceID < resources[j].ResourceID })
-	return kag.DiscoverResult{Mode: "phase2-fixture", Resources: resources, Complete: true}, nil
+	return primitive.DiscoverResult{Mode: "phase2-fixture", Resources: resources, Complete: true}, nil
 }
 
 func (b *phase2GraphBackend) Retrieve(
 	ctx context.Context,
-	request kag.RetrieveRequest,
-) (kag.RetrieveResult, error) {
+	request primitive.RetrieveRequest,
+) (primitive.RetrieveResult, error) {
 	if err := ctx.Err(); err != nil {
-		return kag.RetrieveResult{}, err
+		return primitive.RetrieveResult{}, err
 	}
 	b.clock.Advance(phase2RetrieveDuration)
 	return b.acceptanceBackend.Retrieve(ctx, request)
@@ -447,10 +447,10 @@ func (b *phase2GraphBackend) Retrieve(
 
 func (b *phase2GraphBackend) Expand(
 	ctx context.Context,
-	request kag.ExpandRequest,
-) (kag.ExpandResult, error) {
+	request primitive.ExpandRequest,
+) (primitive.ExpandResult, error) {
 	if err := ctx.Err(); err != nil {
-		return kag.ExpandResult{}, err
+		return primitive.ExpandResult{}, err
 	}
 	b.clock.Advance(phase2ExpandDuration)
 	observation := phase2ExpandObservation{phase: request.Phase, frontier: make([]protocol.ResourceHandle, len(request.Frontier))}
@@ -467,7 +467,7 @@ func (b *phase2GraphBackend) Expand(
 	b.acceptanceBackend.mu.Unlock()
 	if hook != nil {
 		if err := hook(ctx, call, request); err != nil {
-			return kag.ExpandResult{}, err
+			return primitive.ExpandResult{}, err
 		}
 	}
 
@@ -475,33 +475,33 @@ func (b *phase2GraphBackend) Expand(
 	for _, candidate := range request.Frontier {
 		frontier[candidate.Resource.ResourceID] = struct{}{}
 	}
-	candidates := make(map[protocol.ResourceID]kag.CandidateHandle)
-	expansions := make([]kag.ExpansionHandle, 0)
+	candidates := make(map[protocol.ResourceID]primitive.CandidateHandle)
+	expansions := make([]primitive.ExpansionHandle, 0)
 	predicate := request.Operation.Parameters.PredicateKeys[0]
 	for _, edge := range b.fixture.edges {
-		var candidate kag.CandidateHandle
-		var expansion kag.ExpansionHandle
+		var candidate primitive.CandidateHandle
+		var expansion primitive.ExpansionHandle
 		switch request.Phase {
-		case kag.ExpandPhaseEntityToClaim:
+		case primitive.ExpandPhaseEntityToClaim:
 			if _, ok := frontier[edge.from.ResourceID]; !ok {
 				continue
 			}
-			candidate = kag.CandidateHandle{Resource: edge.claim, Score: edge.claimScore}
-			expansion = kag.ExpansionHandle{
+			candidate = primitive.CandidateHandle{Resource: edge.claim, Score: edge.claimScore}
+			expansion = primitive.ExpansionHandle{
 				FromResourceID: edge.from.ResourceID, ToResourceID: edge.claim.ResourceID,
 				ClaimResourceID: edge.claim.ResourceID, PredicateKey: predicate, Hop: 1,
 			}
-		case kag.ExpandPhaseClaimToObject:
+		case primitive.ExpandPhaseClaimToObject:
 			if _, ok := frontier[edge.claim.ResourceID]; !ok {
 				continue
 			}
-			candidate = kag.CandidateHandle{Resource: edge.to, Score: edge.objectScore}
-			expansion = kag.ExpansionHandle{
+			candidate = primitive.CandidateHandle{Resource: edge.to, Score: edge.objectScore}
+			expansion = primitive.ExpansionHandle{
 				FromResourceID: edge.claim.ResourceID, ToResourceID: edge.to.ResourceID,
 				ClaimResourceID: edge.claim.ResourceID, PredicateKey: predicate, Hop: 1,
 			}
 		default:
-			return kag.ExpandResult{}, fmt.Errorf("unsupported Phase 2 expansion phase %q", request.Phase)
+			return primitive.ExpandResult{}, fmt.Errorf("unsupported Phase 2 expansion phase %q", request.Phase)
 		}
 		if previous, ok := candidates[candidate.Resource.ResourceID]; !ok || candidate.Score > previous.Score {
 			candidates[candidate.Resource.ResourceID] = candidate
@@ -509,7 +509,7 @@ func (b *phase2GraphBackend) Expand(
 		expansions = append(expansions, expansion)
 	}
 
-	orderedCandidates := make([]kag.CandidateHandle, 0, len(candidates))
+	orderedCandidates := make([]primitive.CandidateHandle, 0, len(candidates))
 	for _, candidate := range candidates {
 		orderedCandidates = append(orderedCandidates, candidate)
 	}
@@ -532,15 +532,15 @@ func (b *phase2GraphBackend) Expand(
 		}
 		return left.PredicateKey < right.PredicateKey
 	})
-	return kag.ExpandResult{Mode: "phase2-fixture", Candidates: orderedCandidates, Expansions: expansions}, nil
+	return primitive.ExpandResult{Mode: "phase2-fixture", Candidates: orderedCandidates, Expansions: expansions}, nil
 }
 
 func (b *phase2GraphBackend) Generate(
 	ctx context.Context,
-	request kag.GenerateRequest,
-) (kag.GenerateResult, error) {
+	request primitive.GenerateRequest,
+) (primitive.GenerateResult, error) {
 	if err := ctx.Err(); err != nil {
-		return kag.GenerateResult{}, err
+		return primitive.GenerateResult{}, err
 	}
 	b.clock.Advance(phase2GenerateDuration)
 	return b.acceptanceBackend.Generate(ctx, request)
@@ -585,7 +585,7 @@ func (l *phase2GraphLoader) Load(
 	return l.acceptanceLoader.Load(ctx, handles)
 }
 
-func phase2PathResourceIDs(path kag.GeneratePath) []protocol.ResourceID {
+func phase2PathResourceIDs(path primitive.GeneratePath) []protocol.ResourceID {
 	result := make([]protocol.ResourceID, len(path.Resources))
 	for index, resource := range path.Resources {
 		result[index] = resource.ResourceID

@@ -12,7 +12,7 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -415,7 +415,7 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 
 	t.Run("wall-clock budget cancels a blocked graph primitive", func(t *testing.T) {
 		graph := newPhase2PermissionedGraphFixture()
-		graph.backend.setExpandHook(func(ctx context.Context, _ int, _ kag.ExpandRequest) error {
+		graph.backend.setExpandHook(func(ctx context.Context, _ int, _ primitive.ExpandRequest) error {
 			<-ctx.Done()
 			return ctx.Err()
 		})
@@ -672,7 +672,7 @@ type phase2CohortFingerprint struct {
 	batchRPCs      int
 	batchLatency   time.Duration
 	queryLatency   time.Duration
-	expandPhases   []kag.ExpandPhase
+	expandPhases   []primitive.ExpandPhase
 	expandFrontier [][]protocol.ResourceID
 }
 
@@ -703,7 +703,7 @@ func phase2Fingerprint(
 	return fingerprint
 }
 
-func phase2GeneratePathIDs(paths []kag.GeneratePath) [][]protocol.ResourceID {
+func phase2GeneratePathIDs(paths []primitive.GeneratePath) [][]protocol.ResourceID {
 	result := make([][]protocol.ResourceID, len(paths))
 	for index, path := range paths {
 		result[index] = phase2PathResourceIDs(path)
@@ -715,7 +715,7 @@ func phase2AssertProtectedCanariesAbsent(
 	t testing.TB,
 	invariant string,
 	result authorized.QueryResult,
-	generate kag.GenerateRequest,
+	generate primitive.GenerateRequest,
 ) {
 	t.Helper()
 	encoded := fmt.Sprintf("%+v %+v", result, generate)
@@ -773,7 +773,7 @@ func phase2AssertFilteredExpansionFrontiers(
 	alternateSeen := false
 	cycleSeen := false
 	for _, observation := range expands {
-		if observation.phase != kag.ExpandPhaseClaimToObject {
+		if observation.phase != primitive.ExpandPhaseClaimToObject {
 			continue
 		}
 		if phase2FrontierContains(observation, phase2HiddenClaimID) ||

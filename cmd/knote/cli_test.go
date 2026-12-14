@@ -91,6 +91,9 @@ func TestCLIBuildStatusAndReconcileDryRunZeroPython(t *testing.T) {
 	if buildRes.BundleManifest.ProjectionVersion == "" || buildRes.Manifest.DocumentCount != 1 {
 		t.Fatalf("unexpected build result: %+v", buildRes)
 	}
+	if got := buildRes.KAGData["mode"]; got != string(versioned.ModeNative) {
+		t.Fatalf("default build mode = %v, want %q", got, versioned.ModeNative)
+	}
 
 	// Status reports projection_ready=true on the built non-git workspace.
 	var statusOut, statusErr bytes.Buffer
@@ -139,6 +142,26 @@ func TestCLIBuildStatusAndReconcileDryRunZeroPython(t *testing.T) {
 		if !seenTypes[want] {
 			t.Fatalf("missing structural object type %s in reconcile tuples: %+v", want, seenTypes)
 		}
+	}
+}
+
+func TestCLIBuildDefaultHybridRemainsNativeWhenKAGFakeEnvSet(t *testing.T) {
+	clearEinoEnv(t)
+	t.Setenv("KNOTE_KAG_FAKE", "1")
+
+	workspace := t.TempDir()
+	mustWriteCLIFile(t, filepath.Join(workspace, "sources", "doc.md"), "# Doc\n\nnative mode ignores fake env for default hybrid backend.\n")
+
+	var buildOut, buildErr bytes.Buffer
+	if code := runCLI([]string{"build", "--workspace", workspace, "--json"}, strings.NewReader(""), &buildOut, &buildErr); code != 0 {
+		t.Fatalf("knote build failed code=%d stderr=%s", code, buildErr.String())
+	}
+	var buildRes versioned.BuildResult
+	if err := json.Unmarshal(buildOut.Bytes(), &buildRes); err != nil {
+		t.Fatalf("decode BuildResult: %v\n%s", err, buildOut.String())
+	}
+	if got := buildRes.KAGData["mode"]; got != string(versioned.ModeNative) {
+		t.Fatalf("default hybrid build mode with KNOTE_KAG_FAKE=1 = %v, want %q", got, versioned.ModeNative)
 	}
 }
 

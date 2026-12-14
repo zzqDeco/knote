@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -24,26 +24,26 @@ const (
 )
 
 type queryTestKAG struct {
-	discoverResult *kag.DiscoverResult
-	discoverFunc   func(kag.DiscoverRequest) (kag.DiscoverResult, error)
+	discoverResult *primitive.DiscoverResult
+	discoverFunc   func(primitive.DiscoverRequest) (primitive.DiscoverResult, error)
 	discoverErr    error
-	retrieveResult kag.RetrieveResult
+	retrieveResult primitive.RetrieveResult
 	retrieveErr    error
-	expandResult   kag.ExpandResult
+	expandResult   primitive.ExpandResult
 	expandErr      error
 	generateErr    error
 	discoverCalls  int
 	retrieveCalls  int
 	expandCalls    int
 	generateCalls  int
-	lastDiscover   kag.DiscoverRequest
-	lastRetrieve   kag.RetrieveRequest
-	lastExpand     kag.ExpandRequest
-	lastGenerate   kag.GenerateRequest
+	lastDiscover   primitive.DiscoverRequest
+	lastRetrieve   primitive.RetrieveRequest
+	lastExpand     primitive.ExpandRequest
+	lastGenerate   primitive.GenerateRequest
 	events         *[]string
 }
 
-func (f *queryTestKAG) Discover(_ context.Context, request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+func (f *queryTestKAG) Discover(_ context.Context, request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 	f.discoverCalls++
 	f.lastDiscover = request
 	f.event("discover")
@@ -73,10 +73,10 @@ func (f *queryTestKAG) Discover(_ context.Context, request kag.DiscoverRequest) 
 	if len(resources) > request.Limit {
 		resources = resources[:request.Limit]
 	}
-	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: complete}, f.discoverErr
+	return primitive.DiscoverResult{Mode: "fake", Resources: resources, Complete: complete}, f.discoverErr
 }
 
-func (f *queryTestKAG) Retrieve(_ context.Context, request kag.RetrieveRequest) (kag.RetrieveResult, error) {
+func (f *queryTestKAG) Retrieve(_ context.Context, request primitive.RetrieveRequest) (primitive.RetrieveResult, error) {
 	f.retrieveCalls++
 	f.lastRetrieve = request
 	f.event("retrieve")
@@ -94,23 +94,23 @@ func (f *queryTestKAG) Retrieve(_ context.Context, request kag.RetrieveRequest) 
 	return result, f.retrieveErr
 }
 
-func (f *queryTestKAG) Expand(_ context.Context, request kag.ExpandRequest) (kag.ExpandResult, error) {
+func (f *queryTestKAG) Expand(_ context.Context, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 	f.expandCalls++
 	f.lastExpand = request
 	f.event("expand")
 	return f.expandResult, f.expandErr
 }
 
-func (f *queryTestKAG) Generate(_ context.Context, request kag.GenerateRequest) (kag.GenerateResult, error) {
+func (f *queryTestKAG) Generate(_ context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
 	f.generateCalls++
 	f.lastGenerate = request.Clone()
 	f.event("generate")
 	if f.generateErr != nil {
-		return kag.GenerateResult{}, f.generateErr
+		return primitive.GenerateResult{}, f.generateErr
 	}
-	result := kag.GenerateResult{Mode: "fake", Answer: "authorized answer"}
+	result := primitive.GenerateResult{Mode: "fake", Answer: "authorized answer"}
 	for _, evidence := range request.Evidence {
-		result.Citations = append(result.Citations, kag.CitationHandle{
+		result.Citations = append(result.Citations, primitive.CitationHandle{
 			Handle: evidence.CitationHandle, ResourceID: evidence.Resource.ResourceID,
 		})
 		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
@@ -254,7 +254,7 @@ func TestQueryFailsClosedBeforeRankingWhenDiscoveryIsIncomplete(t *testing.T) {
 			"projection-v1",
 		)
 	}
-	backend := &queryTestKAG{discoverResult: &kag.DiscoverResult{
+	backend := &queryTestKAG{discoverResult: &primitive.DiscoverResult{
 		Mode: "fake", Resources: resources, Complete: false,
 	}}
 	authorizer := &queryTestAuthorizer{}
@@ -279,7 +279,7 @@ func TestQueryFailsClosedBeforeRankingWhenDiscoveryIsIncomplete(t *testing.T) {
 func TestQueryPaginatesDiscoveryBeyond100Resources(t *testing.T) {
 	const totalDocs = 250
 	const allowedDocs = 150
-	candidates := make([]kag.CandidateHandle, totalDocs)
+	candidates := make([]primitive.CandidateHandle, totalDocs)
 	items := make(map[protocol.ResourceID]protocol.EvidenceItem, totalDocs)
 	allowedSet := make(map[string]bool, allowedDocs)
 	for index := 0; index < totalDocs; index++ {
@@ -288,7 +288,7 @@ func TestQueryPaginatesDiscoveryBeyond100Resources(t *testing.T) {
 			"content",
 			"projection-v1",
 		)
-		candidates[index] = kag.CandidateHandle{Resource: doc, Score: 1.0 - float64(index)/1000.0}
+		candidates[index] = primitive.CandidateHandle{Resource: doc, Score: 1.0 - float64(index)/1000.0}
 		items[doc.ResourceID] = queryTestItem(doc)
 		if index < allowedDocs {
 			allowedSet[doc.AuthorizationID] = true
@@ -296,9 +296,9 @@ func TestQueryPaginatesDiscoveryBeyond100Resources(t *testing.T) {
 	}
 	var cursors []protocol.ResourceID
 	backend := &queryTestKAG{
-		retrieveResult: kag.RetrieveResult{Mode: "fake", Candidates: candidates[:3]},
+		retrieveResult: primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:3]},
 	}
-	backend.discoverFunc = func(req kag.DiscoverRequest) (kag.DiscoverResult, error) {
+	backend.discoverFunc = func(req primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 		cursors = append(cursors, req.AfterResourceID)
 		filtered := make([]protocol.ResourceHandle, 0, totalDocs)
 		for _, candidate := range candidates {
@@ -311,7 +311,7 @@ func TestQueryPaginatesDiscoveryBeyond100Resources(t *testing.T) {
 		if len(filtered) > req.Limit {
 			filtered = filtered[:req.Limit]
 		}
-		return kag.DiscoverResult{Mode: "fake", Resources: filtered, Complete: complete}, nil
+		return primitive.DiscoverResult{Mode: "fake", Resources: filtered, Complete: complete}, nil
 	}
 	authorizer := &queryTestAuthorizer{decide: func(_ int, batch authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(batch, func(check authz.BatchCheckItem) bool {
@@ -365,11 +365,11 @@ func TestQueryFailsClosedOnCrossPageProjectionDriftAndStuckCursor(t *testing.T) 
 
 	t.Run("projection drift", func(t *testing.T) {
 		backend := &queryTestKAG{
-			discoverFunc: func(req kag.DiscoverRequest) (kag.DiscoverResult, error) {
+			discoverFunc: func(req primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 				if req.AfterResourceID == "" {
-					return kag.DiscoverResult{Mode: "fake", Resources: pageOne, Complete: false}, nil
+					return primitive.DiscoverResult{Mode: "fake", Resources: pageOne, Complete: false}, nil
 				}
-				return kag.DiscoverResult{Mode: "fake", Resources: driftedPageTwo, Complete: true}, nil
+				return primitive.DiscoverResult{Mode: "fake", Resources: driftedPageTwo, Complete: true}, nil
 			},
 		}
 		authorizer := &queryTestAuthorizer{}
@@ -387,7 +387,7 @@ func TestQueryFailsClosedOnCrossPageProjectionDriftAndStuckCursor(t *testing.T) 
 
 	t.Run("non-advancing cursor", func(t *testing.T) {
 		backend := &queryTestKAG{
-			discoverResult: &kag.DiscoverResult{Mode: "fake", Resources: pageOne, Complete: false},
+			discoverResult: &primitive.DiscoverResult{Mode: "fake", Resources: pageOne, Complete: false},
 		}
 		authorizer := &queryTestAuthorizer{}
 		service := queryTestService(t, backend, authorizer, &queryTestLoader{}, 0, 4)
@@ -604,15 +604,15 @@ func TestQueryRejectsInvalidRetrievalBeforeAuthorization(t *testing.T) {
 	otherProjection := queryTestDocument(queryTestOtherID, "b", "projection-v2")
 	tests := []struct {
 		name       string
-		candidates []kag.CandidateHandle
+		candidates []primitive.CandidateHandle
 	}{
-		{name: "cross tenant", candidates: []kag.CandidateHandle{{Resource: crossTenant, Score: 0.9}}},
-		{name: "non serving", candidates: []kag.CandidateHandle{{Resource: nonServing, Score: 0.9}}},
-		{name: "mixed projection", candidates: []kag.CandidateHandle{{Resource: valid, Score: 0.9}, {Resource: otherProjection, Score: 0.8}}},
+		{name: "cross tenant", candidates: []primitive.CandidateHandle{{Resource: crossTenant, Score: 0.9}}},
+		{name: "non serving", candidates: []primitive.CandidateHandle{{Resource: nonServing, Score: 0.9}}},
+		{name: "mixed projection", candidates: []primitive.CandidateHandle{{Resource: valid, Score: 0.9}, {Resource: otherProjection, Score: 0.8}}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			backend := &queryTestKAG{retrieveResult: kag.RetrieveResult{Mode: "fake", Candidates: test.candidates}}
+			backend := &queryTestKAG{retrieveResult: primitive.RetrieveResult{Mode: "fake", Candidates: test.candidates}}
 			authorizer := &queryTestAuthorizer{}
 			loader := &queryTestLoader{}
 			service := queryTestService(t, backend, authorizer, loader, 0, 4)
@@ -630,7 +630,7 @@ func TestQueryRejectsInvalidRetrievalBeforeAuthorization(t *testing.T) {
 
 func TestNewRejectsLegacyUntypedExpandLimit(t *testing.T) {
 	_, err := New(Options{
-		KAG:           &queryTestKAG{},
+		Backend:       &queryTestKAG{},
 		Authorizer:    &queryTestAuthorizer{},
 		Loader:        &queryTestLoader{},
 		RetrieveLimit: 10,
@@ -1071,7 +1071,7 @@ func TestRetrieveEvidenceCacheTTLExpirationAndDisabledTTL(t *testing.T) {
 			t.Fatal(err)
 		}
 		service, err := New(Options{
-			KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+			Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
 			RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 			RetrieveLimit: 10, EvidenceLimit: 4,
 			Now: func() time.Time { return now },
@@ -1118,7 +1118,7 @@ func TestRetrieveEvidenceCacheTTLExpirationAndDisabledTTL(t *testing.T) {
 			t.Fatal(err)
 		}
 		service, err := New(Options{
-			KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+			Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
 			RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 			RetrieveLimit: 10, EvidenceLimit: 4, EvidenceCacheTTL: -1,
 			Now: func() time.Time { return now },
@@ -1299,7 +1299,7 @@ func TestServiceRejectsNilContextAndMissingDependencies(t *testing.T) {
 func queryTestService(t *testing.T, backend *queryTestKAG, authorizer *queryTestAuthorizer, loader *queryTestLoader, expandLimit, evidenceLimit int) *Service {
 	t.Helper()
 	service, err := New(Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader,
+		Backend: backend, Authorizer: authorizer, Loader: loader,
 		RetrieveLimit: 10, EvidenceLimit: evidenceLimit, ExpandLimit: expandLimit,
 		Now: func() time.Time { return time.Date(2026, 7, 13, 1, 0, 0, 0, time.UTC) },
 	})
@@ -1372,10 +1372,10 @@ func queryTestContent(resource protocol.ResourceHandle) string {
 	panic(fmt.Sprintf("unknown test content digest %s", resource.ContentDigest))
 }
 
-func queryTestRetrieve(resources ...protocol.ResourceHandle) kag.RetrieveResult {
-	result := kag.RetrieveResult{Mode: "fake"}
+func queryTestRetrieve(resources ...protocol.ResourceHandle) primitive.RetrieveResult {
+	result := primitive.RetrieveResult{Mode: "fake"}
 	for index, resource := range resources {
-		result.Candidates = append(result.Candidates, kag.CandidateHandle{Resource: resource, Score: 0.9 - float64(index)*0.1})
+		result.Candidates = append(result.Candidates, primitive.CandidateHandle{Resource: resource, Score: 0.9 - float64(index)*0.1})
 	}
 	return result
 }

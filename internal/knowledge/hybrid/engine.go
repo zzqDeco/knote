@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
 )
@@ -26,9 +26,9 @@ const (
 )
 
 // Synthesizer optionally synthesizes an answer from already-authorized and
-// digest-verified evidence. When nil, Generate returns kag.ErrUnsupportedPrimitive
+// digest-verified evidence. When nil, Generate returns primitive.ErrUnsupportedPrimitive
 // so Evidence-First callers (such as MCP clients) never require inner LLM calls.
-type Synthesizer func(ctx context.Context, req kag.GenerateRequest) (string, error)
+type Synthesizer func(ctx context.Context, req primitive.GenerateRequest) (string, error)
 
 // Options configures a pure-Go hybrid primitive engine over a verified
 // SelectedArtifactReader.
@@ -38,7 +38,7 @@ type Options struct {
 	Synthesizer  Synthesizer
 }
 
-// Engine implements kag.PrimitiveBackend directly in Go over the selected,
+// Engine implements primitive.Backend directly in Go over the selected,
 // digest-verified immutable artifact bundle with zero Python subprocesses on the
 // query hot path.
 type Engine struct {
@@ -87,13 +87,13 @@ func New(opts Options) (*Engine, error) {
 
 // Discover returns a sorted, paginated slice of body-free resource handles
 // directly from the verified selected graph bindings.
-func (e *Engine) Discover(ctx context.Context, req kag.DiscoverRequest) (kag.DiscoverResult, error) {
+func (e *Engine) Discover(ctx context.Context, req primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 	if err := req.Validate(); err != nil {
-		return kag.DiscoverResult{}, err
+		return primitive.DiscoverResult{}, err
 	}
 	snap, err := e.loadSnapshot(ctx)
 	if err != nil {
-		return kag.DiscoverResult{}, err
+		return primitive.DiscoverResult{}, err
 	}
 	typeAllowed := make(map[protocol.ResourceType]struct{}, len(req.ResourceTypes))
 	for _, resourceType := range req.ResourceTypes {
@@ -111,7 +111,7 @@ func (e *Engine) Discover(ctx context.Context, req kag.DiscoverRequest) (kag.Dis
 		}
 		if resource.TenantID != req.Authorization.TenantID ||
 			resource.KnowledgeBaseID != req.Authorization.KnowledgeBaseID {
-			return kag.DiscoverResult{}, fmt.Errorf("%w: discovered resource is outside authorization scope", kag.ErrInvalidGraphBinding)
+			return primitive.DiscoverResult{}, fmt.Errorf("%w: discovered resource is outside authorization scope", primitive.ErrInvalidGraphBinding)
 		}
 		if len(matched) == req.Limit {
 			complete = false
@@ -120,13 +120,13 @@ func (e *Engine) Discover(ctx context.Context, req kag.DiscoverRequest) (kag.Dis
 		matched = append(matched, resource)
 	}
 
-	result := kag.DiscoverResult{
+	result := primitive.DiscoverResult{
 		Mode:      Mode,
 		Resources: matched,
 		Complete:  complete,
 	}
 	if err := result.ValidateFor(req); err != nil {
-		return kag.DiscoverResult{}, err
+		return primitive.DiscoverResult{}, err
 	}
 	return result, nil
 }
@@ -134,13 +134,13 @@ func (e *Engine) Discover(ctx context.Context, req kag.DiscoverRequest) (kag.Dis
 // Retrieve scores and ranks ONLY the pre-authorized req.AllowedResources using
 // scoped BM25 (computing N, avgdl, and df exclusively over req.AllowedResources)
 // and optional pre-filtered vector RRF fusion.
-func (e *Engine) Retrieve(ctx context.Context, req kag.RetrieveRequest) (kag.RetrieveResult, error) {
+func (e *Engine) Retrieve(ctx context.Context, req primitive.RetrieveRequest) (primitive.RetrieveResult, error) {
 	if err := req.Validate(); err != nil {
-		return kag.RetrieveResult{}, err
+		return primitive.RetrieveResult{}, err
 	}
 	snap, err := e.loadSnapshot(ctx)
 	if err != nil {
-		return kag.RetrieveResult{}, err
+		return primitive.RetrieveResult{}, err
 	}
 
 	allowedIDs := make([]protocol.ResourceID, len(req.AllowedResources))
@@ -148,7 +148,7 @@ func (e *Engine) Retrieve(ctx context.Context, req kag.RetrieveRequest) (kag.Ret
 	for index, handle := range req.AllowedResources {
 		selected, ok := snap.byResourceID[handle.ResourceID]
 		if !ok || selected != handle {
-			return kag.RetrieveResult{}, fmt.Errorf("%w: allowed resource %s is stale or absent", kag.ErrInvalidGraphBinding, handle.ResourceID)
+			return primitive.RetrieveResult{}, fmt.Errorf("%w: allowed resource %s is stale or absent", primitive.ErrInvalidGraphBinding, handle.ResourceID)
 		}
 		allowedIDs[index] = handle.ResourceID
 		if text, exists := snap.textByID[handle.ResourceID]; exists {
@@ -161,14 +161,14 @@ func (e *Engine) Retrieve(ctx context.Context, req kag.RetrieveRequest) (kag.Ret
 	if e.vectorScorer != nil {
 		vectorScores, err := e.vectorScorer.Score(ctx, req.Query, req.AllowedResources, scopedTexts)
 		if err != nil {
-			return kag.RetrieveResult{}, fmt.Errorf("%w: vector scoring failed", kag.ErrPrimitiveUnavailable)
+			return primitive.RetrieveResult{}, fmt.Errorf("%w: vector scoring failed", primitive.ErrPrimitiveUnavailable)
 		}
 		if len(vectorScores) > 0 {
 			finalScores = FuseRRF(bm25Scores, vectorScores, allowedIDs)
 		}
 	}
 
-	candidates := make([]kag.CandidateHandle, 0, len(allowedIDs))
+	candidates := make([]primitive.CandidateHandle, 0, len(allowedIDs))
 	for _, handle := range req.AllowedResources {
 		score := finalScores[handle.ResourceID]
 		if score <= 0 {
@@ -177,7 +177,7 @@ func (e *Engine) Retrieve(ctx context.Context, req kag.RetrieveRequest) (kag.Ret
 		if score > 1 {
 			score = 1
 		}
-		candidates = append(candidates, kag.CandidateHandle{
+		candidates = append(candidates, primitive.CandidateHandle{
 			Resource: handle,
 			Score:    score,
 		})
@@ -192,38 +192,38 @@ func (e *Engine) Retrieve(ctx context.Context, req kag.RetrieveRequest) (kag.Ret
 		candidates = candidates[:req.Limit]
 	}
 
-	result := kag.RetrieveResult{
+	result := primitive.RetrieveResult{
 		Mode:       Mode,
 		Candidates: candidates,
 	}
 	if err := result.ValidateFor(req); err != nil {
-		return kag.RetrieveResult{}, err
+		return primitive.RetrieveResult{}, err
 	}
 	return result, nil
 }
 
 // Expand executes one deterministic structural hop over the verified selected
 // claim bindings matching the compiled GraphOperationDescriptor plan.
-func (e *Engine) Expand(ctx context.Context, req kag.ExpandRequest) (kag.ExpandResult, error) {
+func (e *Engine) Expand(ctx context.Context, req primitive.ExpandRequest) (primitive.ExpandResult, error) {
 	if err := req.Validate(); err != nil {
-		return kag.ExpandResult{}, err
+		return primitive.ExpandResult{}, err
 	}
 	snap, err := e.loadSnapshot(ctx)
 	if err != nil {
-		return kag.ExpandResult{}, err
+		return primitive.ExpandResult{}, err
 	}
 
 	plan := req.Operation.Parameters
 	if plan.ProjectionVersion != snap.projectionVersion ||
 		plan.IdentityVersion != protocol.GraphBindingContractVersion {
-		return kag.ExpandResult{}, fmt.Errorf("%w: expand operation projection or identity version mismatch", kag.ErrInvalidGraphBinding)
+		return primitive.ExpandResult{}, fmt.Errorf("%w: expand operation projection or identity version mismatch", primitive.ErrInvalidGraphBinding)
 	}
 
 	frontierScores := make(map[protocol.ResourceID]float64, len(req.Frontier))
 	for _, candidate := range req.Frontier {
 		selected, ok := snap.byResourceID[candidate.Resource.ResourceID]
 		if !ok || selected != candidate.Resource {
-			return kag.ExpandResult{}, fmt.Errorf("%w: frontier resource %s is stale or absent", kag.ErrInvalidGraphBinding, candidate.Resource.ResourceID)
+			return primitive.ExpandResult{}, fmt.Errorf("%w: frontier resource %s is stale or absent", primitive.ErrInvalidGraphBinding, candidate.Resource.ResourceID)
 		}
 		frontierScores[candidate.Resource.ResourceID] = candidate.Score
 	}
@@ -248,12 +248,12 @@ func (e *Engine) Expand(ctx context.Context, req kag.ExpandRequest) (kag.ExpandR
 		claimRes, okClaim := snap.byResourceID[claim.ClaimResourceID]
 		objRes, okObj := snap.byResourceID[claim.ObjectResourceID]
 		if !okClaim || !okObj {
-			return kag.ExpandResult{}, fmt.Errorf("%w: selected source-backed Claim binding is incomplete", kag.ErrInvalidGraphBinding)
+			return primitive.ExpandResult{}, fmt.Errorf("%w: selected source-backed Claim binding is incomplete", primitive.ErrInvalidGraphBinding)
 		}
 		if claimRes.Type != protocol.ResourceClaim || objRes.Type != protocol.ResourceEntity {
-			return kag.ExpandResult{}, fmt.Errorf("%w: selected source-backed Claim binding has an unsupported edge shape", kag.ErrInvalidGraphBinding)
+			return primitive.ExpandResult{}, fmt.Errorf("%w: selected source-backed Claim binding has an unsupported edge shape", primitive.ErrInvalidGraphBinding)
 		}
-		if req.Phase == kag.ExpandPhaseEntityToClaim {
+		if req.Phase == primitive.ExpandPhaseEntityToClaim {
 			if _, ok := frontierScores[claim.SubjectResourceID]; !ok {
 				continue
 			}
@@ -280,24 +280,24 @@ func (e *Engine) Expand(ctx context.Context, req kag.ExpandRequest) (kag.ExpandR
 	selectedTargets := make(map[protocol.ResourceID]struct{})
 	for _, claim := range matching {
 		targetID := claim.ObjectResourceID
-		if req.Phase == kag.ExpandPhaseEntityToClaim {
+		if req.Phase == primitive.ExpandPhaseEntityToClaim {
 			targetID = claim.ClaimResourceID
 		}
 		if _, seen := selectedTargets[targetID]; seen {
 			continue
 		}
 		if len(selectedTargets) == req.Limit {
-			return kag.ExpandResult{}, fmt.Errorf("%w: expansion candidate limit exceeded", kag.ErrInvalidPrimitiveResponse)
+			return primitive.ExpandResult{}, fmt.Errorf("%w: expansion candidate limit exceeded", primitive.ErrInvalidPrimitiveResponse)
 		}
 		selectedTargets[targetID] = struct{}{}
 	}
 
 	candidateScores := make(map[protocol.ResourceID]float64, len(selectedTargets))
-	expansions := make([]kag.ExpansionHandle, 0, len(matching))
+	expansions := make([]primitive.ExpansionHandle, 0, len(matching))
 	for _, claim := range matching {
 		sourceID := claim.ClaimResourceID
 		targetID := claim.ObjectResourceID
-		if req.Phase == kag.ExpandPhaseEntityToClaim {
+		if req.Phase == primitive.ExpandPhaseEntityToClaim {
 			sourceID = claim.SubjectResourceID
 			targetID = claim.ClaimResourceID
 		}
@@ -308,7 +308,7 @@ func (e *Engine) Expand(ctx context.Context, req kag.ExpandRequest) (kag.ExpandR
 		if existing, ok := candidateScores[targetID]; !ok || score > existing {
 			candidateScores[targetID] = score
 		}
-		expansions = append(expansions, kag.ExpansionHandle{
+		expansions = append(expansions, primitive.ExpansionHandle{
 			FromResourceID:  sourceID,
 			ToResourceID:    targetID,
 			ClaimResourceID: claim.ClaimResourceID,
@@ -317,9 +317,9 @@ func (e *Engine) Expand(ctx context.Context, req kag.ExpandRequest) (kag.ExpandR
 		})
 	}
 
-	candidates := make([]kag.CandidateHandle, 0, len(candidateScores))
+	candidates := make([]primitive.CandidateHandle, 0, len(candidateScores))
 	for targetID, score := range candidateScores {
-		candidates = append(candidates, kag.CandidateHandle{
+		candidates = append(candidates, primitive.CandidateHandle{
 			Resource: snap.byResourceID[targetID],
 			Score:    score,
 		})
@@ -347,13 +347,13 @@ func (e *Engine) Expand(ctx context.Context, req kag.ExpandRequest) (kag.ExpandR
 		return left.PredicateKey < right.PredicateKey
 	})
 
-	result := kag.ExpandResult{
+	result := primitive.ExpandResult{
 		Mode:       Mode,
 		Candidates: candidates,
 		Expansions: expansions,
 	}
 	if err := result.ValidateFor(req); err != nil {
-		return kag.ExpandResult{}, err
+		return primitive.ExpandResult{}, err
 	}
 	return result, nil
 }
@@ -361,48 +361,48 @@ func (e *Engine) Expand(ctx context.Context, req kag.ExpandRequest) (kag.ExpandR
 // Generate synthesizes an answer from already-authorized evidence if a
 // Synthesizer was configured, reconstructing Citations, EvidenceResourceIDs,
 // and Trace solely from the validated request evidence.
-func (e *Engine) Generate(ctx context.Context, req kag.GenerateRequest) (kag.GenerateResult, error) {
+func (e *Engine) Generate(ctx context.Context, req primitive.GenerateRequest) (primitive.GenerateResult, error) {
 	if err := req.Validate(); err != nil {
-		return kag.GenerateResult{}, err
+		return primitive.GenerateResult{}, err
 	}
 	if e.synthesizer == nil {
-		return kag.GenerateResult{}, kag.ErrUnsupportedPrimitive
+		return primitive.GenerateResult{}, primitive.ErrUnsupportedPrimitive
 	}
 	answer, err := e.synthesizer(ctx, req.Clone())
 	if err != nil || strings.TrimSpace(answer) == "" {
-		return kag.GenerateResult{}, kag.ErrPrimitiveUnavailable
+		return primitive.GenerateResult{}, primitive.ErrPrimitiveUnavailable
 	}
-	citations := make([]kag.CitationHandle, len(req.Evidence))
+	citations := make([]primitive.CitationHandle, len(req.Evidence))
 	evidenceIDs := make([]protocol.ResourceID, len(req.Evidence))
 	for index, item := range req.Evidence {
-		citations[index] = kag.CitationHandle{
+		citations[index] = primitive.CitationHandle{
 			Handle:     item.CitationHandle,
 			ResourceID: item.Resource.ResourceID,
 		}
 		evidenceIDs[index] = item.Resource.ResourceID
 	}
-	result := kag.GenerateResult{
+	result := primitive.GenerateResult{
 		Mode:                Mode,
 		Answer:              answer,
 		Citations:           citations,
 		EvidenceResourceIDs: evidenceIDs,
-		Trace: kag.GenerationTrace{
+		Trace: primitive.GenerationTrace{
 			ResourceIDs: append([]protocol.ResourceID(nil), evidenceIDs...),
 			Count:       len(evidenceIDs),
 		},
 	}
 	if err := result.ValidateFor(req); err != nil {
-		return kag.GenerateResult{}, err
+		return primitive.GenerateResult{}, err
 	}
 	return result, nil
 }
 
 func (e *Engine) loadSnapshot(ctx context.Context) (verifiedBundleSnapshot, error) {
 	if e == nil || e.reader == nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: hybrid engine is unavailable", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: hybrid engine is unavailable", primitive.ErrInvalidGraphBinding)
 	}
 	if ctx == nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: context is required", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: context is required", primitive.ErrInvalidGraphBinding)
 	}
 	if err := ctx.Err(); err != nil {
 		return verifiedBundleSnapshot{}, err
@@ -419,10 +419,10 @@ func (e *Engine) loadSnapshotByPointer(
 ) (verifiedBundleSnapshot, error) {
 	pointer, err := pointerReader.ReadCurrentArtifactPointer(ctx)
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer unavailable", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer unavailable", primitive.ErrInvalidGraphBinding)
 	}
 	if err := pointer.Validate(); err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer invalid", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer invalid", primitive.ErrInvalidGraphBinding)
 	}
 
 	e.mu.RLock()
@@ -435,14 +435,14 @@ func (e *Engine) loadSnapshotByPointer(
 
 	snapshot, err := e.reader.ReadCurrentArtifactBundle(ctx)
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle unavailable", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle unavailable", primitive.ErrInvalidGraphBinding)
 	}
 	if err := snapshot.Validate(); err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle validation failed", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle validation failed", primitive.ErrInvalidGraphBinding)
 	}
 	if snapshot.Manifest.ProjectionID != pointer.ProjectionID ||
 		snapshot.Manifest.ProjectionVersion != pointer.ProjectionVersion {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", primitive.ErrInvalidGraphBinding)
 	}
 	built, err := buildVerifiedBundleSnapshot(snapshot)
 	if err != nil {
@@ -454,10 +454,10 @@ func (e *Engine) loadSnapshotByPointer(
 	}
 	pointer2, err := pointerReader.ReadCurrentArtifactPointer(ctx)
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer unavailable", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected pointer unavailable", primitive.ErrInvalidGraphBinding)
 	}
 	if pointer2 != pointer {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", primitive.ErrInvalidGraphBinding)
 	}
 
 	e.mu.Lock()
@@ -473,10 +473,10 @@ func (e *Engine) loadSnapshotByPointer(
 func (e *Engine) loadSnapshotByMetadata(ctx context.Context) (verifiedBundleSnapshot, error) {
 	metadata, err := e.reader.ReadCurrentArtifactMetadata(ctx)
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected metadata unavailable", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected metadata unavailable", primitive.ErrInvalidGraphBinding)
 	}
 	if err := metadata.Validate(); err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected metadata invalid", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected metadata invalid", primitive.ErrInvalidGraphBinding)
 	}
 	key, err := manifestFingerprint(metadata.Manifest)
 	if err != nil {
@@ -493,17 +493,17 @@ func (e *Engine) loadSnapshotByMetadata(ctx context.Context) (verifiedBundleSnap
 
 	snapshot, err := e.reader.ReadCurrentArtifactBundle(ctx)
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle unavailable", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle unavailable", primitive.ErrInvalidGraphBinding)
 	}
 	if err := snapshot.Validate(); err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle validation failed", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle validation failed", primitive.ErrInvalidGraphBinding)
 	}
 	bundleKey, err := manifestFingerprint(snapshot.Manifest)
 	if err != nil {
 		return verifiedBundleSnapshot{}, err
 	}
 	if bundleKey != key {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle changed during verification", primitive.ErrInvalidGraphBinding)
 	}
 
 	built, err := buildVerifiedBundleSnapshot(snapshot)
@@ -522,28 +522,28 @@ func (e *Engine) loadSnapshotByMetadata(ctx context.Context) (verifiedBundleSnap
 
 func buildVerifiedBundleSnapshot(snapshot repository.SelectedArtifactBundle) (verifiedBundleSnapshot, error) {
 	if !protocol.IsSupportedGraphBindingContractVersion(snapshot.Manifest.GraphBindingContractVersion) {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle has no graph binding contract", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: selected bundle has no graph binding contract", primitive.ErrInvalidGraphBinding)
 	}
 
 	graphBindings, err := decodeJSONL[protocol.GraphResourceBinding](snapshot.Files[protocol.GraphBindingsArtifactPath])
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: decode graph bindings", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: decode graph bindings", primitive.ErrInvalidGraphBinding)
 	}
 	claimBindings, err := decodeJSONL[protocol.ClaimTripleBinding](snapshot.Files[protocol.ClaimBindingsArtifactPath])
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: decode claim bindings", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: decode claim bindings", primitive.ErrInvalidGraphBinding)
 	}
 	if snapshot.Manifest.GraphBindingContractVersion == protocol.GraphBindingContractVersionV1 {
 		graphBindings, claimBindings, err = protocol.UpgradeGraphBindingContract(graphBindings, claimBindings)
 		if err != nil {
-			return verifiedBundleSnapshot{}, fmt.Errorf("%w: upgrade v1 graph contract", kag.ErrInvalidGraphBinding)
+			return verifiedBundleSnapshot{}, fmt.Errorf("%w: upgrade v1 graph contract", primitive.ErrInvalidGraphBinding)
 		}
 	}
 	if err := protocol.ValidateGraphResourceBindings(graphBindings); err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: invalid graph bindings", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: invalid graph bindings", primitive.ErrInvalidGraphBinding)
 	}
 	if err := protocol.ValidateClaimTripleBindings(graphBindings, claimBindings); err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: invalid claim bindings", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: invalid claim bindings", primitive.ErrInvalidGraphBinding)
 	}
 
 	byResourceID := make(map[protocol.ResourceID]protocol.ResourceHandle, len(graphBindings))
@@ -562,7 +562,7 @@ func buildVerifiedBundleSnapshot(snapshot repository.SelectedArtifactBundle) (ve
 	for _, binding := range claimBindings {
 		claimHandle, ok := byGraphID[binding.Claim]
 		if !ok {
-			return verifiedBundleSnapshot{}, fmt.Errorf("%w: claim binding missing graph object", kag.ErrInvalidGraphBinding)
+			return verifiedBundleSnapshot{}, fmt.Errorf("%w: claim binding missing graph object", primitive.ErrInvalidGraphBinding)
 		}
 		claims = append(claims, claimRow{
 			ClaimResourceID:          claimHandle.ResourceID,
@@ -576,7 +576,7 @@ func buildVerifiedBundleSnapshot(snapshot repository.SelectedArtifactBundle) (ve
 
 	textByID, err := extractResourceTexts(snapshot.Files)
 	if err != nil {
-		return verifiedBundleSnapshot{}, fmt.Errorf("%w: extract bundle text", kag.ErrInvalidGraphBinding)
+		return verifiedBundleSnapshot{}, fmt.Errorf("%w: extract bundle text", primitive.ErrInvalidGraphBinding)
 	}
 	resourceIDs := make([]protocol.ResourceID, 0, len(textByID))
 	for resourceID := range textByID {

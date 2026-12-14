@@ -19,8 +19,9 @@ import (
 type Mode string
 
 const (
-	ModeFake Mode = "fake"
-	ModeReal Mode = "real"
+	ModeFake   Mode = "fake"
+	ModeReal   Mode = "real"
+	ModeNative Mode = "native"
 )
 
 type Backend interface {
