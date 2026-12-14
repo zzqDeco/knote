@@ -12,7 +12,7 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -150,8 +150,8 @@ func TestPermissionedAcceptanceVisibleEntityHiddenClaim(t *testing.T) {
 	entity := acceptanceResource(acceptanceEntityID, protocol.ResourceEntity, entityContent)
 	claim := acceptanceResource(acceptanceDeniedID, protocol.ResourceClaim, claimContent)
 	backend := newAcceptanceBackend(
-		kag.CandidateHandle{Resource: entity, Score: 0.95},
-		kag.CandidateHandle{Resource: claim, Score: 0.90},
+		primitive.CandidateHandle{Resource: entity, Score: 0.95},
+		primitive.CandidateHandle{Resource: claim, Score: 0.90},
 	)
 	loader := &acceptanceLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 		entity.ResourceID: acceptanceEvidenceItem(entity, entityContent, protocol.DerivationAnySupport, []protocol.ProvenanceSupport{{
@@ -292,7 +292,7 @@ func TestPermissionedAcceptanceProvenancePathSemantics(t *testing.T) {
 	var retrievalLatencies []time.Duration
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			backend := newAcceptanceBackend(kag.CandidateHandle{Resource: derived, Score: 0.99})
+			backend := newAcceptanceBackend(primitive.CandidateHandle{Resource: derived, Score: 0.99})
 			loader := &acceptanceLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 				derived.ResourceID: acceptanceEvidenceItem(derived, derivedContent, test.mode, test.supports),
 			}}
@@ -377,7 +377,7 @@ func TestPermissionedAcceptanceAuthorizationFailuresFailClosed(t *testing.T) {
 	const invariant = "authorization timeout or partial decision fails closed"
 	first := acceptanceResource(acceptanceSourceID, protocol.ResourceDocument, "first document")
 	second := acceptanceResource(acceptanceSecondDocID, protocol.ResourceDocument, "second document")
-	candidates := []kag.CandidateHandle{{Resource: first, Score: 0.9}, {Resource: second, Score: 0.8}}
+	candidates := []primitive.CandidateHandle{{Resource: first, Score: 0.9}, {Resource: second, Score: 0.8}}
 
 	tests := []struct {
 		name      string
@@ -442,7 +442,7 @@ func TestPermissionedAcceptanceCrossTenantStopsBeforeContentBoundaries(t *testin
 	const invariant = "cross-tenant candidate never reaches authorization, loader, or generator"
 	crossTenant := acceptanceResource(acceptanceSourceID, protocol.ResourceDocument, "cross tenant")
 	crossTenant.TenantID = "tenant_other"
-	backend := newAcceptanceBackend(kag.CandidateHandle{Resource: crossTenant, Score: 0.99})
+	backend := newAcceptanceBackend(primitive.CandidateHandle{Resource: crossTenant, Score: 0.99})
 	loader := &acceptanceLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 		crossTenant.ResourceID: selfEvidenceItem(crossTenant, "cross tenant"),
 	}}

@@ -11,7 +11,7 @@ import (
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository/local"
 )
@@ -41,7 +41,7 @@ func TestPhase2GraphReplayAcceptanceRevocationClosesTraversalCacheCitationAndSes
 	}
 	fixedNow := time.Date(2026, time.July, 15, 10, 0, 0, 0, time.UTC)
 	service, err := authorized.New(authorized.Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+		Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
 		RetrieverVersion: phase2GraphRetriever, PromptVersion: phase2GraphPrompt,
 		RetrieveLimit: 8, EvidenceLimit: 8,
 		Traversal: authorized.TraversalConfig{
@@ -387,40 +387,40 @@ func (b *phase2GraphBackend) stats() phase2GraphBackendStats {
 
 func (b *phase2GraphBackend) Discover(
 	_ context.Context,
-	_ kag.DiscoverRequest,
-) (kag.DiscoverResult, error) {
+	_ primitive.DiscoverRequest,
+) (primitive.DiscoverResult, error) {
 	b.mu.Lock()
 	b.statsValue.discoverCalls++
 	b.mu.Unlock()
-	return kag.DiscoverResult{
+	return primitive.DiscoverResult{
 		Mode: "fake", Resources: []protocol.ResourceHandle{b.fixture.start}, Complete: true,
 	}, nil
 }
 
 func (b *phase2GraphBackend) Retrieve(
 	_ context.Context,
-	request kag.RetrieveRequest,
-) (kag.RetrieveResult, error) {
+	request primitive.RetrieveRequest,
+) (primitive.RetrieveResult, error) {
 	b.mu.Lock()
 	b.statsValue.retrieveCalls++
 	b.mu.Unlock()
 	for _, allowed := range request.AllowedResources {
 		if allowed == b.fixture.start {
-			return kag.RetrieveResult{Mode: "fake", Candidates: []kag.CandidateHandle{{
+			return primitive.RetrieveResult{Mode: "fake", Candidates: []primitive.CandidateHandle{{
 				Resource: b.fixture.start, Score: 1,
 			}}}, nil
 		}
 	}
-	return kag.RetrieveResult{Mode: "fake"}, nil
+	return primitive.RetrieveResult{Mode: "fake"}, nil
 }
 
 func (b *phase2GraphBackend) Expand(
 	ctx context.Context,
-	request kag.ExpandRequest,
-) (kag.ExpandResult, error) {
+	request primitive.ExpandRequest,
+) (primitive.ExpandResult, error) {
 	b.mu.Lock()
 	b.statsValue.expandCalls++
-	block := request.Phase == kag.ExpandPhaseClaimToObject && b.blockObjectExpansion
+	block := request.Phase == primitive.ExpandPhaseClaimToObject && b.blockObjectExpansion
 	started := b.objectExpansionStarted
 	release := b.releaseObjectExpansion
 	if block {
@@ -431,24 +431,24 @@ func (b *phase2GraphBackend) Expand(
 		close(started)
 		select {
 		case <-ctx.Done():
-			return kag.ExpandResult{}, ctx.Err()
+			return primitive.ExpandResult{}, ctx.Err()
 		case <-release:
 		}
 	}
-	if request.Phase == kag.ExpandPhaseEntityToClaim {
-		return kag.ExpandResult{
+	if request.Phase == primitive.ExpandPhaseEntityToClaim {
+		return primitive.ExpandResult{
 			Mode:       "fake",
-			Candidates: []kag.CandidateHandle{{Resource: b.fixture.claim, Score: 0.9}},
-			Expansions: []kag.ExpansionHandle{{
+			Candidates: []primitive.CandidateHandle{{Resource: b.fixture.claim, Score: 0.9}},
+			Expansions: []primitive.ExpansionHandle{{
 				FromResourceID: b.fixture.start.ResourceID, ToResourceID: b.fixture.claim.ResourceID,
 				ClaimResourceID: b.fixture.claim.ResourceID, PredicateKey: b.fixture.predicate, Hop: 1,
 			}},
 		}, nil
 	}
-	return kag.ExpandResult{
+	return primitive.ExpandResult{
 		Mode:       "fake",
-		Candidates: []kag.CandidateHandle{{Resource: b.fixture.terminal, Score: 0.8}},
-		Expansions: []kag.ExpansionHandle{{
+		Candidates: []primitive.CandidateHandle{{Resource: b.fixture.terminal, Score: 0.8}},
+		Expansions: []primitive.ExpansionHandle{{
 			FromResourceID: b.fixture.claim.ResourceID, ToResourceID: b.fixture.terminal.ResourceID,
 			ClaimResourceID: b.fixture.claim.ResourceID, PredicateKey: b.fixture.predicate, Hop: 1,
 		}},
@@ -457,14 +457,14 @@ func (b *phase2GraphBackend) Expand(
 
 func (b *phase2GraphBackend) Generate(
 	_ context.Context,
-	request kag.GenerateRequest,
-) (kag.GenerateResult, error) {
+	request primitive.GenerateRequest,
+) (primitive.GenerateResult, error) {
 	b.mu.Lock()
 	b.statsValue.generateCalls++
 	b.mu.Unlock()
-	result := kag.GenerateResult{Mode: "fake", Answer: phase2GraphAnswerCanary}
+	result := primitive.GenerateResult{Mode: "fake", Answer: phase2GraphAnswerCanary}
 	for _, evidence := range request.Evidence {
-		result.Citations = append(result.Citations, kag.CitationHandle{
+		result.Citations = append(result.Citations, primitive.CitationHandle{
 			Handle: evidence.CitationHandle, ResourceID: evidence.Resource.ResourceID,
 		})
 		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)

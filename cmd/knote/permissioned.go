@@ -16,7 +16,7 @@ import (
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
@@ -186,7 +186,7 @@ func requiredPermissionedEnv(name string) (string, error) {
 func newPermissionedApplication(
 	ctx context.Context,
 	config permissionedRuntimeConfig,
-	backend kag.PrimitiveBackend,
+	backend primitive.Backend,
 	reader repository.SelectedArtifactReader,
 ) (*permissionedApplication, error) {
 	if !config.Enabled {
@@ -244,7 +244,7 @@ func newPermissionedApplication(
 		primitiveBackend = hybridEngine
 	}
 	service, err := authorized.New(authorized.Options{
-		KAG: primitiveBackend, Authorizer: authorizer, Loader: loader, Cache: cache,
+		Backend: primitiveBackend, Authorizer: authorizer, Loader: loader, Cache: cache,
 		RetrieverVersion: permissionedRetrieverVersion, PromptVersion: permissionedPromptVersion,
 		RetrieveLimit: 20, EvidenceLimit: 8, Traversal: productionTraversalConfig(),
 		Telemetry: telemetrySink,
@@ -323,7 +323,7 @@ func fakeBuildAuthorizationProvider(
 	}, nil
 }
 
-func permissionedHybridSynthesizer(_ context.Context, req kag.GenerateRequest) (string, error) {
+func permissionedHybridSynthesizer(_ context.Context, req primitive.GenerateRequest) (string, error) {
 	if len(req.Evidence) == 0 {
 		return "", fmt.Errorf("authorized evidence is required")
 	}

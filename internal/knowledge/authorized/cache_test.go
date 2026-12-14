@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -485,7 +485,7 @@ func TestQueryCacheInvalidationMeasuresLatencyAndCoversProvenance(t *testing.T) 
 	chunk := queryTestChunk(queryTestModelID, parent, "chunk")
 	request := protocol.QueryRequest{Question: "sensitive question", Authorization: queryTestAuthorization("alice", "request-invalidate")}
 	cache.put(cacheTestKey(request, "retriever-v1", "prompt-v1"), QueryResult{
-		Generation: kag.GenerateResult{Answer: "sensitive answer"},
+		Generation: primitive.GenerateResult{Answer: "sensitive answer"},
 		Evidence: protocol.EvidencePackage{Items: []protocol.EvidenceItem{
 			queryTestChunkItem(chunk, parent),
 		}},
@@ -528,11 +528,11 @@ func TestQueryCacheClonesValuesAndEvictsOldestDeterministically(t *testing.T) {
 	cache := mustQueryCache(t, 2)
 	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
 	result := QueryResult{
-		Generation: kag.GenerateResult{
+		Generation: primitive.GenerateResult{
 			Answer:              "answer",
-			Citations:           []kag.CitationHandle{{Handle: "citation", ResourceID: document.ResourceID}},
+			Citations:           []primitive.CitationHandle{{Handle: "citation", ResourceID: document.ResourceID}},
 			EvidenceResourceIDs: []protocol.ResourceID{document.ResourceID},
-			Trace:               kag.GenerationTrace{ResourceIDs: []protocol.ResourceID{document.ResourceID}, Count: 1},
+			Trace:               primitive.GenerationTrace{ResourceIDs: []protocol.ResourceID{document.ResourceID}, Count: 1},
 		},
 		Evidence: protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
 	}
@@ -573,7 +573,7 @@ func TestQueryCacheConcurrentAccess(t *testing.T) {
 	cache := mustQueryCache(t, 16)
 	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
 	result := QueryResult{
-		Generation: kag.GenerateResult{Answer: "answer"},
+		Generation: primitive.GenerateResult{Answer: "answer"},
 		Evidence:   protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
 	}
 	revokedAt := time.Now().Add(-time.Second)
@@ -609,7 +609,7 @@ func TestQueryCacheConfigurationFailsClosed(t *testing.T) {
 	cache := mustQueryCache(t, 1)
 	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
 	options := Options{
-		KAG:        &queryTestKAG{retrieveResult: queryTestRetrieve(document)},
+		Backend:    &queryTestKAG{retrieveResult: queryTestRetrieve(document)},
 		Authorizer: &queryTestAuthorizer{},
 		Loader: &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 			document.ResourceID: queryTestItem(document),
@@ -667,7 +667,7 @@ func cacheTestServiceWithLimits(
 ) *Service {
 	t.Helper()
 	service, err := New(Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+		Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
 		RetrieverVersion: retrieverVersion, PromptVersion: promptVersion,
 		RetrieveLimit: retrieveLimit, EvidenceLimit: evidenceLimit,
 		Now: func() time.Time { return time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC) },
@@ -754,7 +754,7 @@ func TestQueryCacheEpochRotationRejectsInFlightQueryFromPriorEpoch(t *testing.T)
 	}
 	key := cacheTestKey(request, "retriever-v1", "prompt-v1")
 	result := QueryResult{
-		Generation: kag.GenerateResult{Answer: "answer"},
+		Generation: primitive.GenerateResult{Answer: "answer"},
 		Evidence:   protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
 	}
 
@@ -852,9 +852,9 @@ func TestEvidenceCacheClonesValuesTTLEvictionAndEpochInvalidation(t *testing.T) 
 				AuthorizationResource: terminal,
 			}},
 		},
-		Paths: []kag.GeneratePath{{
+		Paths: []primitive.GeneratePath{{
 			Resources: []protocol.ResourceHandle{start, claim, terminal},
-			ClaimBindings: []kag.GeneratePathClaimBinding{{
+			ClaimBindings: []primitive.GeneratePathClaimBinding{{
 				ParentResourceID: start.ResourceID,
 				ClaimResourceID:  claim.ResourceID,
 				ObjectResourceID: terminal.ResourceID,

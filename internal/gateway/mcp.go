@@ -11,7 +11,7 @@ import (
 	"sync"
 
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -94,7 +94,7 @@ type RetrieveEvidenceOutput struct {
 	ProjectionVersion     string                   `json:"projection_version"`
 	VisibilityFingerprint string                   `json:"visibility_fingerprint"`
 	EvidencePackage       protocol.EvidencePackage `json:"evidence_package"`
-	Paths                 []kag.GeneratePath       `json:"paths,omitempty"`
+	Paths                 []primitive.GeneratePath `json:"paths,omitempty"`
 }
 
 type retrieveEvidenceArgs struct {
@@ -499,7 +499,7 @@ func decodeStrictJSON(raw json.RawMessage, dst any) error {
 	return nil
 }
 
-func evidencePackageResourceIDs(pkg protocol.EvidencePackage, paths []kag.GeneratePath) []protocol.ResourceID {
+func evidencePackageResourceIDs(pkg protocol.EvidencePackage, paths []primitive.GeneratePath) []protocol.ResourceID {
 	ids := make([]protocol.ResourceID, 0, len(pkg.Items)+len(pkg.SupportingEvidence)+len(pkg.Decisions)*2)
 	for _, item := range pkg.Items {
 		ids = append(ids, evidenceItemResourceIDs(item)...)

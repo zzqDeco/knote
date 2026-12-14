@@ -13,7 +13,7 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -66,7 +66,7 @@ func acceptanceFatalf(t testing.TB, invariant, format string, args ...any) {
 func acceptanceService(
 	t testing.TB,
 	invariant string,
-	backend kag.PrimitiveBackend,
+	backend primitive.Backend,
 	authorizer authz.BatchChecker,
 	loader authorized.EvidenceLoader,
 	retrieveLimit int,
@@ -74,7 +74,7 @@ func acceptanceService(
 ) *authorized.Service {
 	t.Helper()
 	service, err := authorized.New(authorized.Options{
-		KAG:           backend,
+		Backend:       backend,
 		Authorizer:    authorizer,
 		Loader:        loader,
 		RetrieveLimit: retrieveLimit,
@@ -123,8 +123,8 @@ func acceptanceResource(id protocol.ResourceID, resourceType protocol.ResourceTy
 	}
 }
 
-func fixtureCandidates() []kag.CandidateHandle {
-	return []kag.CandidateHandle{
+func fixtureCandidates() []primitive.CandidateHandle {
+	return []primitive.CandidateHandle{
 		{Resource: fixtureResource(fixtureIntroID, fixtureIntroContent), Score: 0.99},
 		{Resource: fixtureResource(fixtureDeniedCanaryID, fixtureDeniedCanaryContent), Score: 0.98},
 		{Resource: fixtureResource(fixtureOverviewID, fixtureOverviewContent), Score: 0.90},
@@ -133,21 +133,21 @@ func fixtureCandidates() []kag.CandidateHandle {
 
 type acceptanceBackend struct {
 	mu                sync.Mutex
-	candidates        []kag.CandidateHandle
+	candidates        []primitive.CandidateHandle
 	retrieveErr       error
-	retrieveRequests  []kag.RetrieveRequest
+	retrieveRequests  []primitive.RetrieveRequest
 	retrieveLatencies []time.Duration
 	expandCalls       int
-	generateRequests  []kag.GenerateRequest
+	generateRequests  []primitive.GenerateRequest
 }
 
-func newAcceptanceBackend(candidates ...kag.CandidateHandle) *acceptanceBackend {
-	return &acceptanceBackend{candidates: append([]kag.CandidateHandle(nil), candidates...)}
+func newAcceptanceBackend(candidates ...primitive.CandidateHandle) *acceptanceBackend {
+	return &acceptanceBackend{candidates: append([]primitive.CandidateHandle(nil), candidates...)}
 }
 
-func (b *acceptanceBackend) Discover(_ context.Context, request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+func (b *acceptanceBackend) Discover(_ context.Context, request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 	b.mu.Lock()
-	candidates := append([]kag.CandidateHandle(nil), b.candidates...)
+	candidates := append([]primitive.CandidateHandle(nil), b.candidates...)
 	b.mu.Unlock()
 	resources := make([]protocol.ResourceHandle, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -156,7 +156,7 @@ func (b *acceptanceBackend) Discover(_ context.Context, request kag.DiscoverRequ
 		}
 	}
 	sort.Slice(resources, func(i, j int) bool { return resources[i].ResourceID < resources[j].ResourceID })
-	return kag.DiscoverResult{Mode: "acceptance-fixture", Resources: resources, Complete: true}, nil
+	return primitive.DiscoverResult{Mode: "acceptance-fixture", Resources: resources, Complete: true}, nil
 }
 
 func acceptanceContainsResourceType(types []protocol.ResourceType, target protocol.ResourceType) bool {
@@ -168,47 +168,47 @@ func acceptanceContainsResourceType(types []protocol.ResourceType, target protoc
 	return false
 }
 
-func (b *acceptanceBackend) Retrieve(_ context.Context, request kag.RetrieveRequest) (kag.RetrieveResult, error) {
+func (b *acceptanceBackend) Retrieve(_ context.Context, request primitive.RetrieveRequest) (primitive.RetrieveResult, error) {
 	started := time.Now()
 	b.mu.Lock()
 	b.retrieveRequests = append(b.retrieveRequests, request)
-	candidates := append([]kag.CandidateHandle(nil), b.candidates...)
+	candidates := append([]primitive.CandidateHandle(nil), b.candidates...)
 	err := b.retrieveErr
 	b.retrieveLatencies = append(b.retrieveLatencies, time.Since(started))
 	b.mu.Unlock()
 	if err != nil {
-		return kag.RetrieveResult{}, err
+		return primitive.RetrieveResult{}, err
 	}
 	allowed := make(map[protocol.ResourceID]protocol.ResourceHandle, len(request.AllowedResources))
 	for _, resource := range request.AllowedResources {
 		allowed[resource.ResourceID] = resource
 	}
-	filtered := make([]kag.CandidateHandle, 0, len(candidates))
+	filtered := make([]primitive.CandidateHandle, 0, len(candidates))
 	for _, candidate := range candidates {
 		if resource, ok := allowed[candidate.Resource.ResourceID]; ok && resource == candidate.Resource {
 			filtered = append(filtered, candidate)
 		}
 	}
-	return kag.RetrieveResult{Mode: "acceptance-fixture", Candidates: filtered}, nil
+	return primitive.RetrieveResult{Mode: "acceptance-fixture", Candidates: filtered}, nil
 }
 
-func (b *acceptanceBackend) Expand(context.Context, kag.ExpandRequest) (kag.ExpandResult, error) {
+func (b *acceptanceBackend) Expand(context.Context, primitive.ExpandRequest) (primitive.ExpandResult, error) {
 	b.mu.Lock()
 	b.expandCalls++
 	b.mu.Unlock()
-	return kag.ExpandResult{}, fmt.Errorf("acceptance fixture expansion is disabled")
+	return primitive.ExpandResult{}, fmt.Errorf("acceptance fixture expansion is disabled")
 }
 
-func (b *acceptanceBackend) Generate(_ context.Context, request kag.GenerateRequest) (kag.GenerateResult, error) {
+func (b *acceptanceBackend) Generate(_ context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
 	b.mu.Lock()
 	b.generateRequests = append(b.generateRequests, cloneGenerateRequest(request))
 	b.mu.Unlock()
 
 	contents := make([]string, len(request.Evidence))
-	result := kag.GenerateResult{Mode: "acceptance-fixture"}
+	result := primitive.GenerateResult{Mode: "acceptance-fixture"}
 	for index, evidence := range request.Evidence {
 		contents[index] = evidence.Content
-		result.Citations = append(result.Citations, kag.CitationHandle{
+		result.Citations = append(result.Citations, primitive.CitationHandle{
 			Handle: evidence.CitationHandle, ResourceID: evidence.Resource.ResourceID,
 		})
 		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
@@ -220,20 +220,20 @@ func (b *acceptanceBackend) Generate(_ context.Context, request kag.GenerateRequ
 }
 
 type acceptanceBackendStats struct {
-	retrieveRequests  []kag.RetrieveRequest
+	retrieveRequests  []primitive.RetrieveRequest
 	retrieveLatencies []time.Duration
 	expandCalls       int
-	generateRequests  []kag.GenerateRequest
+	generateRequests  []primitive.GenerateRequest
 }
 
 func (b *acceptanceBackend) stats() acceptanceBackendStats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	stats := acceptanceBackendStats{
-		retrieveRequests:  append([]kag.RetrieveRequest(nil), b.retrieveRequests...),
+		retrieveRequests:  append([]primitive.RetrieveRequest(nil), b.retrieveRequests...),
 		retrieveLatencies: append([]time.Duration(nil), b.retrieveLatencies...),
 		expandCalls:       b.expandCalls,
-		generateRequests:  make([]kag.GenerateRequest, len(b.generateRequests)),
+		generateRequests:  make([]primitive.GenerateRequest, len(b.generateRequests)),
 	}
 	for index, request := range b.generateRequests {
 		stats.generateRequests[index] = cloneGenerateRequest(request)
@@ -241,7 +241,7 @@ func (b *acceptanceBackend) stats() acceptanceBackendStats {
 	return stats
 }
 
-func cloneGenerateRequest(request kag.GenerateRequest) kag.GenerateRequest {
+func cloneGenerateRequest(request primitive.GenerateRequest) primitive.GenerateRequest {
 	return request.Clone()
 }
 
@@ -425,7 +425,7 @@ func resourceIDs(items []protocol.EvidenceItem) []protocol.ResourceID {
 	return ids
 }
 
-func evidenceIDs(evidence []kag.AuthorizedEvidence) []protocol.ResourceID {
+func evidenceIDs(evidence []primitive.AuthorizedEvidence) []protocol.ResourceID {
 	ids := make([]protocol.ResourceID, len(evidence))
 	for index, item := range evidence {
 		ids[index] = item.Resource.ResourceID

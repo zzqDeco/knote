@@ -10,7 +10,7 @@ import (
 	"unicode"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/telemetry"
 )
@@ -24,7 +24,7 @@ const (
 	defaultRetrieveLimit         = 20
 	defaultEvidenceLimit         = 8
 	maxPrimitiveLimit            = 100
-	defaultMaxDiscoveryResources = kag.MaxRetrieveAllowedResources
+	defaultMaxDiscoveryResources = primitive.MaxRetrieveAllowedResources
 	defaultEvidenceCacheTTL      = 15 * time.Second
 	maxSupportingChunksPerItem   = 4
 	maxSupportingChunksTotal     = 16
@@ -35,7 +35,7 @@ type EvidenceLoader interface {
 }
 
 type Options struct {
-	KAG              kag.PrimitiveBackend
+	Backend          primitive.Backend
 	Authorizer       authz.BatchChecker
 	Loader           EvidenceLoader
 	Cache            *QueryCache
@@ -52,7 +52,7 @@ type Options struct {
 }
 
 type Service struct {
-	kag                   kag.PrimitiveBackend
+	backend               primitive.Backend
 	authorizer            authz.BatchChecker
 	loader                EvidenceLoader
 	cache                 *QueryCache
@@ -69,7 +69,7 @@ type Service struct {
 }
 
 type QueryResult struct {
-	Generation kag.GenerateResult
+	Generation primitive.GenerateResult
 	Evidence   protocol.EvidencePackage
 	Traversal  *TraversalReport
 }
@@ -79,7 +79,7 @@ type QueryResult struct {
 // answer generation.
 type EvidenceResult struct {
 	Evidence  protocol.EvidencePackage
-	Paths     []kag.GeneratePath
+	Paths     []primitive.GeneratePath
 	Traversal *TraversalReport
 }
 
@@ -92,8 +92,8 @@ type resolvedAuthorizedEvidence struct {
 }
 
 func New(options Options) (*Service, error) {
-	if options.KAG == nil {
-		return nil, fmt.Errorf("authorized retrieval requires a KAG backend")
+	if options.Backend == nil {
+		return nil, fmt.Errorf("authorized retrieval requires a primitive backend")
 	}
 	if options.Authorizer == nil {
 		return nil, fmt.Errorf("authorized retrieval requires an authorizer")
@@ -131,8 +131,8 @@ func New(options Options) (*Service, error) {
 	if maxDiscovery == 0 {
 		maxDiscovery = defaultMaxDiscoveryResources
 	}
-	if maxDiscovery < 1 || maxDiscovery > kag.MaxRetrieveAllowedResources {
-		return nil, fmt.Errorf("max_discovery_resources must be between 1 and %d", kag.MaxRetrieveAllowedResources)
+	if maxDiscovery < 1 || maxDiscovery > primitive.MaxRetrieveAllowedResources {
+		return nil, fmt.Errorf("max_discovery_resources must be between 1 and %d", primitive.MaxRetrieveAllowedResources)
 	}
 	traversal, traversalDigest, err := normalizeTraversalConfig(options.Traversal)
 	if err != nil {
@@ -149,7 +149,7 @@ func New(options Options) (*Service, error) {
 		evidenceCacheTTL = defaultEvidenceCacheTTL
 	}
 	return &Service{
-		kag: options.KAG, authorizer: options.Authorizer, loader: options.Loader, cache: options.Cache,
+		backend: options.Backend, authorizer: options.Authorizer, loader: options.Loader, cache: options.Cache,
 		retrieverVersion: options.RetrieverVersion, promptVersion: options.PromptVersion,
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
 		maxDiscoveryResources: maxDiscovery,
@@ -240,7 +240,7 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 	if err != nil {
 		return EvidenceResult{}, fmt.Errorf("authorized query evidence package: %w", err)
 	}
-	var paths []kag.GeneratePath
+	var paths []primitive.GeneratePath
 	if s.traversal.enabled {
 		paths, err = generateTraversalPaths(resolved.traversalPaths)
 		if err != nil || len(paths) != len(resolved.items) {
@@ -352,7 +352,7 @@ func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (res
 			return QueryResult{}, err
 		}
 	}
-	generation, err := s.kag.Generate(queryContext, generateRequest)
+	generation, err := s.backend.Generate(queryContext, generateRequest)
 	if err != nil {
 		if budget != nil {
 			return QueryResult{}, traversalExternalCallError(budget, err)
@@ -384,13 +384,13 @@ func (s *Service) resolveAuthorizedEvidence(
 	if err != nil {
 		return resolvedAuthorizedEvidence{}, err
 	}
-	retrieveRequest := kag.RetrieveRequest{
+	retrieveRequest := primitive.RetrieveRequest{
 		Authorization:    authorization,
 		Query:            request.Question,
 		AllowedResources: allowedResources,
 		Limit:            s.retrieveLimit,
 	}
-	retrieved, err := s.kag.Retrieve(queryContext, retrieveRequest)
+	retrieved, err := s.backend.Retrieve(queryContext, retrieveRequest)
 	if err != nil {
 		if budget != nil {
 			return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
@@ -412,7 +412,7 @@ func (s *Service) resolveAuthorizedEvidence(
 		return resolvedAuthorizedEvidence{}, errNoEvidence
 	}
 
-	var selected []kag.CandidateHandle
+	var selected []primitive.CandidateHandle
 	var traversalPaths []traversalPath
 	var traversalGroups []traversalTerminalGroup
 	var traversalPlan traversalPlanDigest
@@ -706,7 +706,7 @@ func (s *Service) discoverAuthorizedResources(
 		expectedProjection string
 	)
 	for {
-		request := kag.DiscoverRequest{
+		request := primitive.DiscoverRequest{
 			Authorization:   authorization,
 			ResourceTypes:   resourceTypes,
 			Limit:           maxPrimitiveLimit,
@@ -717,7 +717,7 @@ func (s *Service) discoverAuthorizedResources(
 				return nil, err
 			}
 		}
-		discovered, err := s.kag.Discover(ctx, request)
+		discovered, err := s.backend.Discover(ctx, request)
 		if err != nil {
 			if budget != nil {
 				return nil, traversalExternalCallError(budget, err)
@@ -790,9 +790,9 @@ func (s *Service) discoverAuthorizedResources(
 		return allowed, nil
 	}
 
-	candidates := make([]kag.CandidateHandle, len(allDiscovered))
+	candidates := make([]primitive.CandidateHandle, len(allDiscovered))
 	for index, resource := range allDiscovered {
-		candidates[index] = kag.CandidateHandle{Resource: resource}
+		candidates[index] = primitive.CandidateHandle{Resource: resource}
 	}
 	allowed, err := s.filterAuthorizedCandidates(ctx, authorization, "pre-rank", candidates)
 	if err != nil {
@@ -868,7 +868,7 @@ func (s *Service) revalidateCachedEvidence(
 	if err != nil {
 		return EvidenceResult{}, bindings, err
 	}
-	var paths []kag.GeneratePath
+	var paths []primitive.GeneratePath
 	if s.traversal.enabled {
 		if len(cached.Paths) != len(revalidated.items) {
 			return EvidenceResult{}, bindings, ErrProtectedContentUnavailable
@@ -877,7 +877,7 @@ func (s *Service) revalidateCachedEvidence(
 		for _, handle := range bindings.handles {
 			boundByID[handle.ResourceID] = handle
 		}
-		paths = make([]kag.GeneratePath, len(cached.Paths))
+		paths = make([]primitive.GeneratePath, len(cached.Paths))
 		for index, path := range cached.Paths {
 			cloned := path.Clone()
 			if err := cloned.Validate(); err != nil {
@@ -1196,14 +1196,14 @@ func newGenerateRequest(
 	authorization protocol.AuthorizationContext,
 	question string,
 	items []protocol.EvidenceItem,
-) kag.GenerateRequest {
-	request := kag.GenerateRequest{
+) primitive.GenerateRequest {
+	request := primitive.GenerateRequest{
 		Authorization: authorization,
 		Question:      question,
-		Evidence:      make([]kag.AuthorizedEvidence, len(items)),
+		Evidence:      make([]primitive.AuthorizedEvidence, len(items)),
 	}
 	for index, item := range items {
-		request.Evidence[index] = kag.AuthorizedEvidence{
+		request.Evidence[index] = primitive.AuthorizedEvidence{
 			Resource: item.Resource, Content: item.Content, CitationHandle: item.Citation.Handle,
 		}
 	}
@@ -1286,8 +1286,8 @@ func (s *Service) filterAuthorizedCandidates(
 	ctx context.Context,
 	authorization protocol.AuthorizationContext,
 	stage string,
-	candidates []kag.CandidateHandle,
-) ([]kag.CandidateHandle, error) {
+	candidates []primitive.CandidateHandle,
+) ([]primitive.CandidateHandle, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -1299,7 +1299,7 @@ func (s *Service) filterAuthorizedCandidates(
 	if err != nil {
 		return nil, err
 	}
-	approved := make([]kag.CandidateHandle, 0, len(candidates))
+	approved := make([]primitive.CandidateHandle, 0, len(candidates))
 	for _, candidate := range candidates {
 		if checked[candidate.Resource.AuthorizationID].allowed {
 			approved = append(approved, candidate)
@@ -1621,7 +1621,7 @@ func validateEvidenceHandle(authorization protocol.AuthorizationContext, project
 	return nil
 }
 
-func appendCandidates(target, candidates []kag.CandidateHandle, limit int) []kag.CandidateHandle {
+func appendCandidates(target, candidates []primitive.CandidateHandle, limit int) []primitive.CandidateHandle {
 	seen := make(map[protocol.ResourceID]struct{}, len(target)+len(candidates))
 	for _, candidate := range target {
 		seen[candidate.Resource.ResourceID] = struct{}{}

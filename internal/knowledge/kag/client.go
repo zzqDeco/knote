@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 )
 
 const maxNDJSONLineBytes = 16 * 1024 * 1024
@@ -98,19 +99,19 @@ func (e *AdapterError) Is(target error) bool {
 }
 
 func IsUnsupportedPrimitive(err error) bool {
-	return errors.Is(err, ErrUnsupportedPrimitive)
+	return primitive.IsUnsupportedPrimitive(err)
 }
 
 func IsInvalidGraphBinding(err error) bool {
-	return errors.Is(err, ErrInvalidGraphBinding)
+	return primitive.IsInvalidGraphBinding(err)
 }
 
 func IsPrimitiveUnavailable(err error) bool {
-	return errors.Is(err, ErrPrimitiveUnavailable)
+	return primitive.IsPrimitiveUnavailable(err)
 }
 
 func IsInvalidPrimitiveResponse(err error) bool {
-	return errors.Is(err, ErrInvalidPrimitiveResponse)
+	return primitive.IsInvalidPrimitiveResponse(err)
 }
 
 type Backend interface {

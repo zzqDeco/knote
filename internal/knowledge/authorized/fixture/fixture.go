@@ -8,7 +8,7 @@ import (
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/telemetry"
 )
@@ -52,15 +52,15 @@ type Application struct {
 	authorizer  *authz.LocalAuthorizer
 }
 
-// New returns a deterministic service for the fake KAG retrieve projection.
+// New returns a deterministic service for the fake retrieve projection.
 // Graph expansion stays disabled so this fixture continues to exercise the
 // non-traversal permissioned query path.
-func New(backend kag.PrimitiveBackend) (*authorized.Service, error) {
+func New(backend primitive.Backend) (*authorized.Service, error) {
 	service, _, err := newService(backend, ApplicationOptions{})
 	return service, err
 }
 
-func NewApplication(backend kag.PrimitiveBackend, options ApplicationOptions) (*Application, error) {
+func NewApplication(backend primitive.Backend, options ApplicationOptions) (*Application, error) {
 	if options.Cache == nil {
 		return nil, fmt.Errorf("create fixture application: query cache is required")
 	}
@@ -105,7 +105,7 @@ func (a *Application) RemoveTuple(tuple authz.Tuple) error {
 }
 
 func newService(
-	backend kag.PrimitiveBackend,
+	backend primitive.Backend,
 	options ApplicationOptions,
 ) (*authorized.Service, *authz.LocalAuthorizer, error) {
 	authorizer, err := authz.NewLocalAuthorizer(AuthorizationModelID, fixtureTuples())
@@ -114,7 +114,7 @@ func newService(
 	}
 	loader := exactEvidenceLoader{items: fixtureEvidence()}
 	service, err := authorized.New(authorized.Options{
-		KAG:              backend,
+		Backend:          backend,
 		Authorizer:       authorizer,
 		Loader:           loader,
 		Cache:            options.Cache,

@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -51,7 +51,7 @@ func TestQueryAnySupportPrunesDeniedBranchesBeforeProtectedOutputs(t *testing.T)
 	}
 	encoded, err := json.Marshal(struct {
 		Result   QueryResult
-		Generate kag.GenerateRequest
+		Generate primitive.GenerateRequest
 	}{Result: result, Generate: backend.lastGenerate})
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestTraversalAnySupportPrunesDeniedBranchesBeforeGeneration(t *testing.T) {
 	}
 	encoded, err := json.Marshal(struct {
 		Result   QueryResult
-		Generate kag.GenerateRequest
+		Generate primitive.GenerateRequest
 	}{Result: result, Generate: backend.lastGenerate})
 	if err != nil {
 		t.Fatal(err)

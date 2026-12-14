@@ -24,7 +24,6 @@ import (
 	"github.com/zzqDeco/knote/internal/gateway"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
@@ -38,36 +37,6 @@ const (
 	testJWTSecret   = "knote-test-hmac-secret-at-least-32-bytes"
 	aliceCanaryText = "CANARY_ALICE_PROJECT_OMEGA_9911"
 )
-
-type noopBuildBackend struct{}
-
-func (noopBuildBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{Type: "response", Data: map[string]any{"mode": "hybrid"}}, nil
-}
-
-func (noopBuildBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("unexpected Query call")
-}
-
-func (noopBuildBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("unexpected Explain call")
-}
-
-func (noopBuildBackend) BuildInNamespace(context.Context, string, string) (kag.Response, error) {
-	return kag.Response{Type: "response", Data: map[string]any{"mode": "hybrid"}}, nil
-}
-
-func (noopBuildBackend) BuildInNamespaceWithCorpus(context.Context, string, string, []kag.CorpusRecord) (kag.Response, error) {
-	return kag.Response{Type: "response", Data: map[string]any{"mode": "hybrid"}}, nil
-}
-
-func (noopBuildBackend) QueryInNamespace(context.Context, string, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("unexpected QueryInNamespace call")
-}
-
-func (noopBuildBackend) ExplainInNamespace(context.Context, string, string) (kag.Response, error) {
-	return kag.Response{}, fmt.Errorf("unexpected ExplainInNamespace call")
-}
 
 type gatewayTestHarness struct {
 	t           *testing.T
@@ -164,7 +133,7 @@ func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 		t.Fatal(err)
 	}
 	authSvc, err := authorized.New(authorized.Options{
-		KAG:              engine,
+		Backend:          engine,
 		Authorizer:       authorizer,
 		Loader:           loader,
 		Cache:            cache,
@@ -244,7 +213,7 @@ func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 func buildBundleAndProjection(t *testing.T, ctx context.Context, workspace string, store local.Store) catalog.Projection {
 	t.Helper()
 	svc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: noopBuildBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := svc.Build(ctx); err != nil {
 		t.Fatalf("Build: %v", err)

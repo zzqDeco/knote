@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/telemetry"
 )
@@ -22,24 +22,24 @@ import (
 const traversalTestProjection = "prj_11111111111111111111111111111111"
 
 type traversalTestBackend struct {
-	discover       *kag.DiscoverResult
-	discoverFunc   func(kag.DiscoverRequest) (kag.DiscoverResult, error)
-	retrieve       kag.RetrieveResult
-	expand         func(context.Context, int, kag.ExpandRequest) (kag.ExpandResult, error)
-	expandRequests []kag.ExpandRequest
+	discover       *primitive.DiscoverResult
+	discoverFunc   func(primitive.DiscoverRequest) (primitive.DiscoverResult, error)
+	retrieve       primitive.RetrieveResult
+	expand         func(context.Context, int, primitive.ExpandRequest) (primitive.ExpandResult, error)
+	expandRequests []primitive.ExpandRequest
 	discoverCalls  int
 	retrieveCalls  int
 	generateCalls  int
-	lastDiscover   kag.DiscoverRequest
-	lastRetrieve   kag.RetrieveRequest
-	lastGenerate   kag.GenerateRequest
+	lastDiscover   primitive.DiscoverRequest
+	lastRetrieve   primitive.RetrieveRequest
+	lastGenerate   primitive.GenerateRequest
 	events         *[]string
 }
 
 func (backend *traversalTestBackend) Discover(
 	_ context.Context,
-	request kag.DiscoverRequest,
-) (kag.DiscoverResult, error) {
+	request primitive.DiscoverRequest,
+) (primitive.DiscoverResult, error) {
 	backend.discoverCalls++
 	backend.lastDiscover = request
 	if backend.discoverFunc != nil {
@@ -68,13 +68,13 @@ func (backend *traversalTestBackend) Discover(
 	if len(resources) > request.Limit {
 		resources = resources[:request.Limit]
 	}
-	return kag.DiscoverResult{Mode: "fake", Resources: resources, Complete: complete}, nil
+	return primitive.DiscoverResult{Mode: "fake", Resources: resources, Complete: complete}, nil
 }
 
 func (backend *traversalTestBackend) Retrieve(
 	_ context.Context,
-	request kag.RetrieveRequest,
-) (kag.RetrieveResult, error) {
+	request primitive.RetrieveRequest,
+) (primitive.RetrieveResult, error) {
 	backend.retrieveCalls++
 	backend.lastRetrieve = request
 	allowed := make(map[protocol.ResourceID]protocol.ResourceHandle, len(request.AllowedResources))
@@ -93,28 +93,28 @@ func (backend *traversalTestBackend) Retrieve(
 
 func (backend *traversalTestBackend) Expand(
 	ctx context.Context,
-	request kag.ExpandRequest,
-) (kag.ExpandResult, error) {
+	request primitive.ExpandRequest,
+) (primitive.ExpandResult, error) {
 	call := len(backend.expandRequests)
 	backend.expandRequests = append(backend.expandRequests, request)
 	if backend.events != nil {
 		*backend.events = append(*backend.events, "expand:"+string(request.Phase))
 	}
 	if backend.expand == nil {
-		return kag.ExpandResult{Mode: "fake"}, nil
+		return primitive.ExpandResult{Mode: "fake"}, nil
 	}
 	return backend.expand(ctx, call, request)
 }
 
 func (backend *traversalTestBackend) Generate(
 	_ context.Context,
-	request kag.GenerateRequest,
-) (kag.GenerateResult, error) {
+	request primitive.GenerateRequest,
+) (primitive.GenerateResult, error) {
 	backend.generateCalls++
 	backend.lastGenerate = request.Clone()
-	result := kag.GenerateResult{Mode: "fake", Answer: "authorized traversal answer"}
+	result := primitive.GenerateResult{Mode: "fake", Answer: "authorized traversal answer"}
 	for _, evidence := range request.Evidence {
-		result.Citations = append(result.Citations, kag.CitationHandle{
+		result.Citations = append(result.Citations, primitive.CitationHandle{
 			Handle: evidence.CitationHandle, ResourceID: evidence.Resource.ResourceID,
 		})
 		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
@@ -156,15 +156,15 @@ func (authorizer *traversalTestAuthorizer) BatchCheck(
 func TestTraversalPaginatesDiscoveryBeyond100Entities(t *testing.T) {
 	const totalEntities = 150
 	support := traversalTestResource(0x9000, protocol.ResourceDocument, "parent")
-	candidates := make([]kag.CandidateHandle, totalEntities)
+	candidates := make([]primitive.CandidateHandle, totalEntities)
 	items := make(map[protocol.ResourceID]protocol.EvidenceItem, totalEntities)
 	for index := 0; index < totalEntities; index++ {
 		entity := traversalTestResource(index+1, protocol.ResourceEntity, "a")
-		candidates[index] = kag.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
+		candidates[index] = primitive.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
 		items[entity.ResourceID] = traversalTestEvidence(entity, support)
 	}
 	backend := &traversalTestBackend{
-		retrieve: kag.RetrieveResult{Mode: "fake", Candidates: candidates[:2]},
+		retrieve: primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:2]},
 	}
 	// Provide all 150 entities across paginated discovery while retrieve returns top 2.
 	allEntities := make([]protocol.ResourceHandle, totalEntities)
@@ -172,7 +172,7 @@ func TestTraversalPaginatesDiscoveryBeyond100Entities(t *testing.T) {
 		allEntities[index] = candidate.Resource
 	}
 	sort.Slice(allEntities, func(i, j int) bool { return allEntities[i].ResourceID < allEntities[j].ResourceID })
-	backend.discoverFunc = func(request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+	backend.discoverFunc = func(request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 		page := make([]protocol.ResourceHandle, 0, len(allEntities))
 		for _, resource := range allEntities {
 			if request.AfterResourceID != "" && resource.ResourceID <= request.AfterResourceID {
@@ -184,7 +184,7 @@ func TestTraversalPaginatesDiscoveryBeyond100Entities(t *testing.T) {
 		if len(page) > request.Limit {
 			page = page[:request.Limit]
 		}
-		return kag.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
+		return primitive.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
 	}
 	config := traversalTestConfig(0)
 	config.Limits.MaxTotalResources = 200
@@ -234,36 +234,36 @@ func TestTraversalZeroOneAndMultipleHops(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-			backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+			backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 				switch request.Phase {
-				case kag.ExpandPhaseEntityToClaim:
+				case primitive.ExpandPhaseEntityToClaim:
 					switch request.Frontier[0].Resource.ResourceID {
 					case start.ResourceID:
 						return traversalTestExpansion(
-							[]kag.CandidateHandle{{Resource: claimOne, Score: 0.9}},
-							[]kag.ExpansionHandle{traversalTestEdge(start, claimOne, claimOne, predicate)},
+							[]primitive.CandidateHandle{{Resource: claimOne, Score: 0.9}},
+							[]primitive.ExpansionHandle{traversalTestEdge(start, claimOne, claimOne, predicate)},
 						), nil
 					case entityTwo.ResourceID:
 						return traversalTestExpansion(
-							[]kag.CandidateHandle{{Resource: claimTwo, Score: 0.8}},
-							[]kag.ExpansionHandle{traversalTestEdge(entityTwo, claimTwo, claimTwo, predicate)},
+							[]primitive.CandidateHandle{{Resource: claimTwo, Score: 0.8}},
+							[]primitive.ExpansionHandle{traversalTestEdge(entityTwo, claimTwo, claimTwo, predicate)},
 						), nil
 					}
-				case kag.ExpandPhaseClaimToObject:
+				case primitive.ExpandPhaseClaimToObject:
 					switch request.Frontier[0].Resource.ResourceID {
 					case claimOne.ResourceID:
 						return traversalTestExpansion(
-							[]kag.CandidateHandle{{Resource: entityTwo, Score: 0.8}},
-							[]kag.ExpansionHandle{traversalTestEdge(claimOne, entityTwo, claimOne, predicate)},
+							[]primitive.CandidateHandle{{Resource: entityTwo, Score: 0.8}},
+							[]primitive.ExpansionHandle{traversalTestEdge(claimOne, entityTwo, claimOne, predicate)},
 						), nil
 					case claimTwo.ResourceID:
 						return traversalTestExpansion(
-							[]kag.CandidateHandle{{Resource: entityThree, Score: 0.7}},
-							[]kag.ExpansionHandle{traversalTestEdge(claimTwo, entityThree, claimTwo, predicate)},
+							[]primitive.CandidateHandle{{Resource: entityThree, Score: 0.7}},
+							[]primitive.ExpansionHandle{traversalTestEdge(claimTwo, entityThree, claimTwo, predicate)},
 						), nil
 					}
 				}
-				return kag.ExpandResult{Mode: "fake"}, nil
+				return primitive.ExpandResult{Mode: "fake"}, nil
 			}
 			loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 				test.wantTerminal.ResourceID: traversalTestEvidence(test.wantTerminal, support),
@@ -283,9 +283,9 @@ func TestTraversalZeroOneAndMultipleHops(t *testing.T) {
 				t.Fatalf("expand calls = %d, want %d", len(backend.expandRequests), test.wantExpandCalls)
 			}
 			for index, request := range backend.expandRequests {
-				wantPhase := kag.ExpandPhaseEntityToClaim
+				wantPhase := primitive.ExpandPhaseEntityToClaim
 				if index%2 == 1 {
-					wantPhase = kag.ExpandPhaseClaimToObject
+					wantPhase = primitive.ExpandPhaseClaimToObject
 				}
 				if request.Phase != wantPhase || request.Operation.Parameters.ProjectionVersion != traversalTestProjection ||
 					request.Operation.Parameters.IdentityVersion != protocol.GraphBindingContractVersion {
@@ -333,26 +333,26 @@ func TestTraversalChecksClaimBeforeObjectExpansionAndDropsDeniedCanary(t *testin
 	allowedPredicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	deniedPredicate := traversalTestPredicate(t, protocol.ClaimPredicateSupports)
 	backend := &traversalTestBackend{events: &events, retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 		switch request.Phase {
-		case kag.ExpandPhaseEntityToClaim:
+		case primitive.ExpandPhaseEntityToClaim:
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: deniedClaim, Score: 0.99}, {Resource: allowedClaim, Score: 0.7}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: deniedClaim, Score: 0.99}, {Resource: allowedClaim, Score: 0.7}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, allowedClaim, allowedClaim, allowedPredicate),
 					traversalTestEdge(start, deniedClaim, allowedClaim, deniedPredicate),
 				},
 			), nil
-		case kag.ExpandPhaseClaimToObject:
+		case primitive.ExpandPhaseClaimToObject:
 			if len(request.Frontier) != 1 || request.Frontier[0].Resource != allowedClaim {
 				t.Fatalf("object expansion frontier = %#v", request.Frontier)
 			}
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-				[]kag.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, allowedPredicate)},
+				[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+				[]primitive.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, allowedPredicate)},
 			), nil
 		default:
-			return kag.ExpandResult{}, errors.New("unexpected phase")
+			return primitive.ExpandResult{}, errors.New("unexpected phase")
 		}
 	}
 	authorizer := &traversalTestAuthorizer{events: &events}
@@ -373,7 +373,7 @@ func TestTraversalChecksClaimBeforeObjectExpansionAndDropsDeniedCanary(t *testin
 		t.Fatal(err)
 	}
 	claimCheck := traversalEventIndex(events, "check:claim")
-	objectExpand := traversalEventIndex(events, "expand:"+string(kag.ExpandPhaseClaimToObject))
+	objectExpand := traversalEventIndex(events, "expand:"+string(primitive.ExpandPhaseClaimToObject))
 	if claimCheck < 0 || objectExpand < 0 || claimCheck > objectExpand {
 		t.Fatalf("events = %v", events)
 	}
@@ -422,14 +422,14 @@ func TestTraversalAppliesCandidateLimitAfterClaimAuthorization(t *testing.T) {
 	support := traversalTestResource(18, protocol.ResourceDocument, "parent")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 		if request.Limit != maxPrimitiveLimit {
 			t.Fatalf("provider scan limit = %d, want %d", request.Limit, maxPrimitiveLimit)
 		}
-		if request.Phase == kag.ExpandPhaseEntityToClaim {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: deniedClaim, Score: 0.99}, {Resource: allowedClaim, Score: 0.8}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: deniedClaim, Score: 0.99}, {Resource: allowedClaim, Score: 0.8}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, deniedClaim, deniedClaim, predicate),
 					traversalTestEdge(start, allowedClaim, allowedClaim, predicate),
 				},
@@ -439,8 +439,8 @@ func TestTraversalAppliesCandidateLimitAfterClaimAuthorization(t *testing.T) {
 			t.Fatalf("object frontier = %+v, want only allowed Claim", request.Frontier)
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: terminal, Score: 0.7}},
-			[]kag.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, predicate)},
+			[]primitive.CandidateHandle{{Resource: terminal, Score: 0.7}},
+			[]primitive.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, predicate)},
 		), nil
 	}
 	authorizer := &traversalTestAuthorizer{}
@@ -508,35 +508,35 @@ func TestTraversalDeterministicallyDeduplicatesPathsAndStopsCycles(t *testing.T)
 	support := traversalTestResource(92, protocol.ResourceDocument, "parent")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 		frontierID := request.Frontier[0].Resource.ResourceID
-		if request.Phase == kag.ExpandPhaseEntityToClaim && frontierID == start.ResourceID {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim && frontierID == start.ResourceID {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: highClaim, Score: 0.9}, {Resource: lowClaim, Score: 0.4}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: highClaim, Score: 0.9}, {Resource: lowClaim, Score: 0.4}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, lowClaim, lowClaim, predicate),
 					traversalTestEdge(start, highClaim, highClaim, predicate),
 				},
 			), nil
 		}
-		if request.Phase == kag.ExpandPhaseClaimToObject && len(request.Frontier) == 2 {
+		if request.Phase == primitive.ExpandPhaseClaimToObject && len(request.Frontier) == 2 {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(lowClaim, terminal, lowClaim, predicate),
 					traversalTestEdge(highClaim, terminal, highClaim, predicate),
 				},
 			), nil
 		}
-		if request.Phase == kag.ExpandPhaseEntityToClaim && frontierID == terminal.ResourceID {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim && frontierID == terminal.ResourceID {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: cycleClaim, Score: 0.9}},
-				[]kag.ExpansionHandle{traversalTestEdge(terminal, cycleClaim, cycleClaim, predicate)},
+				[]primitive.CandidateHandle{{Resource: cycleClaim, Score: 0.9}},
+				[]primitive.ExpansionHandle{traversalTestEdge(terminal, cycleClaim, cycleClaim, predicate)},
 			), nil
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: start, Score: 0.9}},
-			[]kag.ExpansionHandle{traversalTestEdge(cycleClaim, start, cycleClaim, predicate)},
+			[]primitive.CandidateHandle{{Resource: start, Score: 0.9}},
+			[]primitive.ExpansionHandle{traversalTestEdge(cycleClaim, start, cycleClaim, predicate)},
 		), nil
 	}
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
@@ -570,26 +570,26 @@ func TestTraversalFinalAuthorizationFallsBackToAlternatePathForSameTerminal(t *t
 	support := traversalTestResource(29, protocol.ResourceDocument, "parent")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 		switch request.Phase {
-		case kag.ExpandPhaseEntityToClaim:
+		case primitive.ExpandPhaseEntityToClaim:
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: highClaim, Score: 0.9}, {Resource: lowClaim, Score: 0.8}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: highClaim, Score: 0.9}, {Resource: lowClaim, Score: 0.8}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, highClaim, highClaim, predicate),
 					traversalTestEdge(start, lowClaim, lowClaim, predicate),
 				},
 			), nil
-		case kag.ExpandPhaseClaimToObject:
+		case primitive.ExpandPhaseClaimToObject:
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: terminal, Score: 0.9}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: terminal, Score: 0.9}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(highClaim, terminal, highClaim, predicate),
 					traversalTestEdge(lowClaim, terminal, lowClaim, predicate),
 				},
 			), nil
 		default:
-			return kag.ExpandResult{Mode: "fake"}, nil
+			return primitive.ExpandResult{Mode: "fake"}, nil
 		}
 	}
 	authorizer := &traversalTestAuthorizer{}
@@ -632,15 +632,15 @@ func TestTraversalFinalAuthorizationRanksOnlySurvivingPaths(t *testing.T) {
 	otherSupport := traversalTestResource(0x47, protocol.ResourceDocument, "parent")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-		if request.Phase == kag.ExpandPhaseEntityToClaim {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{
+				[]primitive.CandidateHandle{
 					{Resource: deniedHighClaim, Score: 0.9},
 					{Resource: allowedOtherClaim, Score: 0.7},
 					{Resource: allowedLowClaim, Score: 0.2},
 				},
-				[]kag.ExpansionHandle{
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, deniedHighClaim, deniedHighClaim, predicate),
 					traversalTestEdge(start, allowedOtherClaim, allowedOtherClaim, predicate),
 					traversalTestEdge(start, allowedLowClaim, allowedLowClaim, predicate),
@@ -648,8 +648,8 @@ func TestTraversalFinalAuthorizationRanksOnlySurvivingPaths(t *testing.T) {
 			), nil
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: sharedTerminal, Score: 1}, {Resource: otherTerminal, Score: 1}},
-			[]kag.ExpansionHandle{
+			[]primitive.CandidateHandle{{Resource: sharedTerminal, Score: 1}, {Resource: otherTerminal, Score: 1}},
+			[]primitive.ExpansionHandle{
 				traversalTestEdge(deniedHighClaim, sharedTerminal, deniedHighClaim, predicate),
 				traversalTestEdge(allowedLowClaim, sharedTerminal, allowedLowClaim, predicate),
 				traversalTestEdge(allowedOtherClaim, otherTerminal, allowedOtherClaim, predicate),
@@ -702,19 +702,19 @@ func TestTraversalMixedFanoutOrdersTerminalEvidenceByInheritedScore(t *testing.T
 	supportLow := traversalTestResource(94, protocol.ResourceDocument, "parent")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-		if request.Phase == kag.ExpandPhaseEntityToClaim {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: claimHigh, Score: 0.9}, {Resource: claimLow, Score: 0.5}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: claimHigh, Score: 0.9}, {Resource: claimLow, Score: 0.5}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, claimHigh, claimHigh, predicate),
 					traversalTestEdge(start, claimLow, claimLow, predicate),
 				},
 			), nil
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: entityLow, Score: 0.9}, {Resource: entityHigh, Score: 0.8}},
-			[]kag.ExpansionHandle{
+			[]primitive.CandidateHandle{{Resource: entityLow, Score: 0.9}, {Resource: entityHigh, Score: 0.8}},
+			[]primitive.ExpansionHandle{
 				traversalTestEdge(claimHigh, entityHigh, claimHigh, predicate),
 				traversalTestEdge(claimLow, entityLow, claimLow, predicate),
 			},
@@ -746,16 +746,16 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 	terminal := traversalTestResource(44, protocol.ResourceEntity, "c")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 
-	baseExpand := func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-		if request.Phase == kag.ExpandPhaseEntityToClaim {
+	baseExpand := func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: claimOne, Score: 0.9}},
-				[]kag.ExpansionHandle{traversalTestEdge(start, claimOne, claimOne, predicate)},
+				[]primitive.CandidateHandle{{Resource: claimOne, Score: 0.9}},
+				[]primitive.ExpansionHandle{traversalTestEdge(start, claimOne, claimOne, predicate)},
 			), nil
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-			[]kag.ExpansionHandle{traversalTestEdge(claimOne, terminal, claimOne, predicate)},
+			[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+			[]primitive.ExpansionHandle{traversalTestEdge(claimOne, terminal, claimOne, predicate)},
 		), nil
 	}
 
@@ -779,8 +779,8 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 	tests := []struct {
 		name      string
 		config    TraversalConfig
-		retrieve  kag.RetrieveResult
-		expand    func(context.Context, int, kag.ExpandRequest) (kag.ExpandResult, error)
+		retrieve  primitive.RetrieveResult
+		expand    func(context.Context, int, primitive.ExpandRequest) (primitive.ExpandResult, error)
 		wantCalls int
 	}{
 		{
@@ -789,10 +789,10 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 		},
 		{
 			name: "candidates", config: traversalTestConfig(1), retrieve: traversalTestRetrieve(start),
-			expand: func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+			expand: func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 				return traversalTestExpansion(
-					[]kag.CandidateHandle{{Resource: claimOne, Score: 0.9}, {Resource: claimTwo, Score: 0.8}},
-					[]kag.ExpansionHandle{
+					[]primitive.CandidateHandle{{Resource: claimOne, Score: 0.9}, {Resource: claimTwo, Score: 0.8}},
+					[]primitive.ExpansionHandle{
 						traversalTestEdge(start, claimOne, claimOne, predicate),
 						traversalTestEdge(start, claimTwo, claimTwo, predicate),
 					},
@@ -849,10 +849,10 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 		config := traversalTestConfig(1)
 		config.Limits.MaxTotalResources = 2
 		backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-		backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+		backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: claimOne, Score: 0.9}, {Resource: claimTwo, Score: 0.8}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: claimOne, Score: 0.9}, {Resource: claimTwo, Score: 0.8}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, claimOne, claimOne, predicate),
 					traversalTestEdge(start, claimTwo, claimTwo, predicate),
 				},
@@ -882,9 +882,9 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 		config := traversalTestConfig(1)
 		config.Limits.MaxWallClockMillis = 5
 		backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-		backend.expand = func(ctx context.Context, _ int, _ kag.ExpandRequest) (kag.ExpandResult, error) {
+		backend.expand = func(ctx context.Context, _ int, _ primitive.ExpandRequest) (primitive.ExpandResult, error) {
 			<-ctx.Done()
-			return kag.ExpandResult{}, ctx.Err()
+			return primitive.ExpandResult{}, ctx.Err()
 		}
 		service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{}, config)
 		_, err := service.Query(context.Background(), protocol.QueryRequest{
@@ -948,61 +948,61 @@ func TestTraversalRejectsProjectionDriftStaleHandlesAndParentClaimMismatch(t *te
 	tests := []struct {
 		name   string
 		depth  int
-		expand func(context.Context, int, kag.ExpandRequest) (kag.ExpandResult, error)
+		expand func(context.Context, int, primitive.ExpandRequest) (primitive.ExpandResult, error)
 	}{
 		{
 			name: "projection drift", depth: 1,
-			expand: func(_ context.Context, _ int, _ kag.ExpandRequest) (kag.ExpandResult, error) {
+			expand: func(_ context.Context, _ int, _ primitive.ExpandRequest) (primitive.ExpandResult, error) {
 				drifted := claim
 				drifted.Versions.Projection = "prj_22222222222222222222222222222222"
 				return traversalTestExpansion(
-					[]kag.CandidateHandle{{Resource: drifted, Score: 0.9}},
-					[]kag.ExpansionHandle{traversalTestEdge(start, drifted, drifted, predicate)},
+					[]primitive.CandidateHandle{{Resource: drifted, Score: 0.9}},
+					[]primitive.ExpansionHandle{traversalTestEdge(start, drifted, drifted, predicate)},
 				), nil
 			},
 		},
 		{
 			name: "parent Claim mismatch", depth: 1,
-			expand: func(_ context.Context, call int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+			expand: func(_ context.Context, call int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 				if call == 0 {
 					return traversalTestExpansion(
-						[]kag.CandidateHandle{{Resource: claim, Score: 0.9}},
-						[]kag.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
+						[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
+						[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
 					), nil
 				}
 				return traversalTestExpansion(
-					[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-					[]kag.ExpansionHandle{traversalTestEdge(claim, terminal, claim, otherPredicate)},
+					[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+					[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, otherPredicate)},
 				), nil
 			},
 		},
 		{
 			name: "stale cycle handle", depth: 2,
-			expand: func(_ context.Context, call int, request kag.ExpandRequest) (kag.ExpandResult, error) {
+			expand: func(_ context.Context, call int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
 				switch call {
 				case 0:
 					return traversalTestExpansion(
-						[]kag.CandidateHandle{{Resource: claim, Score: 0.9}},
-						[]kag.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
+						[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
+						[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
 					), nil
 				case 1:
 					return traversalTestExpansion(
-						[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-						[]kag.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
+						[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+						[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
 					), nil
 				case 2:
 					secondClaim := traversalTestResource(63, protocol.ResourceClaim, "content")
 					return traversalTestExpansion(
-						[]kag.CandidateHandle{{Resource: secondClaim, Score: 0.9}},
-						[]kag.ExpansionHandle{traversalTestEdge(terminal, secondClaim, secondClaim, predicate)},
+						[]primitive.CandidateHandle{{Resource: secondClaim, Score: 0.9}},
+						[]primitive.ExpansionHandle{traversalTestEdge(terminal, secondClaim, secondClaim, predicate)},
 					), nil
 				default:
 					stale := start
 					stale.ContentDigest = protocol.NewContentDigest("d")
 					secondClaim := request.Frontier[0].Resource
 					return traversalTestExpansion(
-						[]kag.CandidateHandle{{Resource: stale, Score: 0.9}},
-						[]kag.ExpansionHandle{traversalTestEdge(secondClaim, stale, secondClaim, predicate)},
+						[]primitive.CandidateHandle{{Resource: stale, Score: 0.9}},
+						[]primitive.ExpansionHandle{traversalTestEdge(secondClaim, stale, secondClaim, predicate)},
 					), nil
 				}
 			},
@@ -1060,20 +1060,20 @@ func TestTraversalBatchCheckMalformedOrTimeoutDropsOnlyFailedChunk(t *testing.T)
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			backend := &traversalTestBackend{retrieve: traversalTestRetrieve(starts...)}
-			backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-				if request.Phase == kag.ExpandPhaseEntityToClaim {
-					candidates := make([]kag.CandidateHandle, len(claims))
-					edges := make([]kag.ExpansionHandle, len(claims))
+			backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+				if request.Phase == primitive.ExpandPhaseEntityToClaim {
+					candidates := make([]primitive.CandidateHandle, len(claims))
+					edges := make([]primitive.ExpansionHandle, len(claims))
 					for index := range claims {
-						candidates[index] = kag.CandidateHandle{Resource: claims[index], Score: 0.9 - float64(index)/100}
+						candidates[index] = primitive.CandidateHandle{Resource: claims[index], Score: 0.9 - float64(index)/100}
 						edges[index] = traversalTestEdge(starts[index], claims[index], claims[index], predicate)
 					}
 					return traversalTestExpansion(candidates, edges), nil
 				}
-				candidates := make([]kag.CandidateHandle, len(terminals))
-				edges := make([]kag.ExpansionHandle, len(terminals))
+				candidates := make([]primitive.CandidateHandle, len(terminals))
+				edges := make([]primitive.ExpansionHandle, len(terminals))
 				for index := range terminals {
-					candidates[index] = kag.CandidateHandle{Resource: terminals[index], Score: 0.9 - float64(index)/100}
+					candidates[index] = primitive.CandidateHandle{Resource: terminals[index], Score: 0.9 - float64(index)/100}
 					edges[index] = traversalTestEdge(claims[index], terminals[index], claims[index], predicate)
 				}
 				return traversalTestExpansion(candidates, edges), nil
@@ -1198,7 +1198,7 @@ func TestTraversalConfigRejectsUnsupportedCapabilitiesAndHasStableDigest(t *test
 			config := traversalTestConfig(1)
 			test.mutate(&config)
 			if _, err := New(Options{
-				KAG: backend, Authorizer: authorizer, Loader: loader,
+				Backend: backend, Authorizer: authorizer, Loader: loader,
 				RetrieveLimit: 10, EvidenceLimit: 8, Traversal: config,
 			}); err == nil {
 				t.Fatal("unsupported capability was accepted")
@@ -1232,7 +1232,7 @@ func TestTraversalCacheUsesFreshPlanAndRevalidatesEveryPathDecision(t *testing.T
 	}}
 	cache := mustQueryCache(t, 2)
 	service, err := New(Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader,
+		Backend: backend, Authorizer: authorizer, Loader: loader,
 		Cache: cache, RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(0),
 		Now: func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
@@ -1290,20 +1290,20 @@ func TestTraversalCacheKeyIncludesEverySelectedPathResource(t *testing.T) {
 		support protocol.ResourceHandle,
 	) (*Service, *traversalTestBackend) {
 		backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-		backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-			if request.Phase == kag.ExpandPhaseEntityToClaim {
+		backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+			if request.Phase == primitive.ExpandPhaseEntityToClaim {
 				return traversalTestExpansion(
-					[]kag.CandidateHandle{{Resource: claim, Score: 0.9}},
-					[]kag.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
+					[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
+					[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
 				), nil
 			}
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-				[]kag.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
+				[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+				[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
 			), nil
 		}
 		service, err := New(Options{
-			KAG: backend, Authorizer: &traversalTestAuthorizer{},
+			Backend: backend, Authorizer: &traversalTestAuthorizer{},
 			Loader: &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 				terminal.ResourceID: traversalTestEvidence(terminal, support),
 			}},
@@ -1362,22 +1362,22 @@ func TestTraversalRevocationDuringObjectExpansionFailsBeforeGeneration(t *testin
 	objectExpansionStarted := make(chan struct{})
 	releaseObjectExpansion := make(chan struct{})
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(ctx context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-		if request.Phase == kag.ExpandPhaseEntityToClaim {
+	backend.expand = func(ctx context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: claim, Score: 0.9}},
-				[]kag.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
+				[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
+				[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
 			), nil
 		}
 		close(objectExpansionStarted)
 		select {
 		case <-ctx.Done():
-			return kag.ExpandResult{}, ctx.Err()
+			return primitive.ExpandResult{}, ctx.Err()
 		case <-releaseObjectExpansion:
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-			[]kag.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
+			[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+			[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
 		), nil
 	}
 	cacheNow := time.Date(2026, 7, 14, 2, 0, 0, 0, time.UTC)
@@ -1389,7 +1389,7 @@ func TestTraversalRevocationDuringObjectExpansionFailsBeforeGeneration(t *testin
 		terminal.ResourceID: traversalTestEvidence(terminal, support),
 	}}
 	service, err := New(Options{
-		KAG: backend, Authorizer: &traversalTestAuthorizer{}, Loader: loader,
+		Backend: backend, Authorizer: &traversalTestAuthorizer{}, Loader: loader,
 		Cache: cache, RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(1),
 		Now: func() time.Time { return cacheNow },
@@ -1443,16 +1443,16 @@ func TestTraversalOpenCitationReauthorizesIntermediateClaim(t *testing.T) {
 	support := traversalTestResource(87, protocol.ResourceDocument, "parent")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-		if request.Phase == kag.ExpandPhaseEntityToClaim {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: claim, Score: 0.9}},
-				[]kag.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
+				[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
+				[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
 			), nil
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-			[]kag.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
+			[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+			[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
 		), nil
 	}
 	denyClaim := false
@@ -1537,8 +1537,8 @@ func TestTraversalOpenCitationReauthorizesIntermediateClaim(t *testing.T) {
 func TestTraversalUnsupportedProviderFailureIsSanitized(t *testing.T) {
 	start := traversalTestResource(70, protocol.ResourceEntity, "a")
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(context.Context, int, kag.ExpandRequest) (kag.ExpandResult, error) {
-		return kag.ExpandResult{}, fmt.Errorf("%w: MATCH (n:ProtectedLabel)", kag.ErrUnsupportedPrimitive)
+	backend.expand = func(context.Context, int, primitive.ExpandRequest) (primitive.ExpandResult, error) {
+		return primitive.ExpandResult{}, fmt.Errorf("%w: MATCH (n:ProtectedLabel)", primitive.ErrUnsupportedPrimitive)
 	}
 	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{}, traversalTestConfig(1))
 	_, err := service.Query(context.Background(), protocol.QueryRequest{
@@ -1557,19 +1557,19 @@ func TestTraversalRetrieveEvidenceReturnsAuthorizedPathsWithoutGenerate(t *testi
 	support := traversalTestResource(84, protocol.ResourceDocument, "parent")
 	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
 	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	backend.expand = func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-		if request.Phase == kag.ExpandPhaseEntityToClaim {
+	backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+		if request.Phase == primitive.ExpandPhaseEntityToClaim {
 			return traversalTestExpansion(
-				[]kag.CandidateHandle{{Resource: allowedClaim, Score: 0.9}, {Resource: deniedClaim, Score: 0.95}},
-				[]kag.ExpansionHandle{
+				[]primitive.CandidateHandle{{Resource: allowedClaim, Score: 0.9}, {Resource: deniedClaim, Score: 0.95}},
+				[]primitive.ExpansionHandle{
 					traversalTestEdge(start, allowedClaim, allowedClaim, predicate),
 					traversalTestEdge(start, deniedClaim, deniedClaim, predicate),
 				},
 			), nil
 		}
 		return traversalTestExpansion(
-			[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-			[]kag.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, predicate)},
+			[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+			[]primitive.ExpansionHandle{traversalTestEdge(allowedClaim, terminal, allowedClaim, predicate)},
 		), nil
 	}
 	authorizer := &traversalTestAuthorizer{}
@@ -1583,7 +1583,7 @@ func TestTraversalRetrieveEvidenceReturnsAuthorizedPathsWithoutGenerate(t *testi
 	}}
 	sink := &recordingTelemetrySink{}
 	service, err := New(Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader,
+		Backend: backend, Authorizer: authorizer, Loader: loader,
 		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(1),
 		Now:       func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
 		Telemetry: sink,
@@ -1658,19 +1658,19 @@ func TestTraversalConfigBatchCheckConcurrencyValidationAndDigestInvariance(t *te
 func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforcesBudgets(t *testing.T) {
 	const totalEntities = 250 // 5 discovery BatchCheck chunks of 50
 	support := traversalTestResource(0x9100, protocol.ResourceDocument, "parent")
-	candidates := make([]kag.CandidateHandle, totalEntities)
+	candidates := make([]primitive.CandidateHandle, totalEntities)
 	items := make(map[protocol.ResourceID]protocol.EvidenceItem, totalEntities)
 	allEntities := make([]protocol.ResourceHandle, totalEntities)
 	for index := 0; index < totalEntities; index++ {
 		entity := traversalTestResource(index+1, protocol.ResourceEntity, "a")
-		candidates[index] = kag.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
+		candidates[index] = primitive.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
 		allEntities[index] = entity
 		items[entity.ResourceID] = traversalTestEvidence(entity, support)
 	}
 	sort.Slice(allEntities, func(i, j int) bool { return allEntities[i].ResourceID < allEntities[j].ResourceID })
 
-	makeDiscover := func() func(kag.DiscoverRequest) (kag.DiscoverResult, error) {
-		return func(request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+	makeDiscover := func() func(primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
+		return func(request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 			page := make([]protocol.ResourceHandle, 0, len(allEntities))
 			for _, resource := range allEntities {
 				if request.AfterResourceID != "" && resource.ResourceID <= request.AfterResourceID {
@@ -1682,7 +1682,7 @@ func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforce
 			if len(page) > request.Limit {
 				page = page[:request.Limit]
 			}
-			return kag.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
+			return primitive.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
 		}
 	}
 
@@ -1692,7 +1692,7 @@ func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforce
 	seqConfig.Limits.MaxTotalResources = 500
 	seqConfig.Limits.MaxBatchChecks = 32
 	seqBackend := &traversalTestBackend{
-		retrieve:     kag.RetrieveResult{Mode: "fake", Candidates: candidates[:3]},
+		retrieve:     primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:3]},
 		discoverFunc: makeDiscover(),
 	}
 	seqAuthorizer := &traversalTestAuthorizer{
@@ -1714,7 +1714,7 @@ func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforce
 	concConfig := seqConfig
 	concConfig.BatchCheckConcurrency = 4
 	concBackend := &traversalTestBackend{
-		retrieve:     kag.RetrieveResult{Mode: "fake", Candidates: candidates[:3]},
+		retrieve:     primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:3]},
 		discoverFunc: makeDiscover(),
 	}
 	var active atomic.Int32
@@ -1778,17 +1778,17 @@ func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforce
 func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testing.T) {
 	const totalEntities = 160 // 4 discovery BatchCheck chunks: 0..49, 50..99, 100..149, 150..159
 	support := traversalTestResource(0x9200, protocol.ResourceDocument, "parent")
-	candidates := make([]kag.CandidateHandle, totalEntities)
+	candidates := make([]primitive.CandidateHandle, totalEntities)
 	items := make(map[protocol.ResourceID]protocol.EvidenceItem, totalEntities)
 	allEntities := make([]protocol.ResourceHandle, totalEntities)
 	for index := 0; index < totalEntities; index++ {
 		entity := traversalTestResource(index+1, protocol.ResourceEntity, "a")
-		candidates[index] = kag.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
+		candidates[index] = primitive.CandidateHandle{Resource: entity, Score: 1.0 - float64(index)/1000.0}
 		allEntities[index] = entity
 		items[entity.ResourceID] = traversalTestEvidence(entity, support)
 	}
 	sort.Slice(allEntities, func(i, j int) bool { return allEntities[i].ResourceID < allEntities[j].ResourceID })
-	discoverFn := func(request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+	discoverFn := func(request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 		page := make([]protocol.ResourceHandle, 0, len(allEntities))
 		for _, resource := range allEntities {
 			if request.AfterResourceID != "" && resource.ResourceID <= request.AfterResourceID {
@@ -1800,7 +1800,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 		if len(page) > request.Limit {
 			page = page[:request.Limit]
 		}
-		return kag.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
+		return primitive.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
 	}
 
 	t.Run("partial timeout and malformed response drop only failed chunks", func(t *testing.T) {
@@ -1809,7 +1809,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 		config.Limits.MaxTotalResources = 400
 		config.Limits.MaxBatchChecks = 16
 		backend := &traversalTestBackend{
-			retrieve:     kag.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
+			retrieve:     primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
 			discoverFunc: discoverFn,
 		}
 		authorizer := &traversalTestAuthorizer{
@@ -1846,7 +1846,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 		config.Limits.MaxTotalResources = 400
 		config.Limits.MaxBatchChecks = 16
 		backend := &traversalTestBackend{
-			retrieve:     kag.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
+			retrieve:     primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
 			discoverFunc: discoverFn,
 		}
 		authorizer := &traversalTestAuthorizer{
@@ -1872,7 +1872,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 		config.Limits.MaxTotalResources = 400
 		config.Limits.MaxBatchChecks = 3 // 4 discovery chunks > 3
 		backend := &traversalTestBackend{
-			retrieve:     kag.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
+			retrieve:     primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
 			discoverFunc: discoverFn,
 		}
 		authorizer := &traversalTestAuthorizer{}
@@ -1894,7 +1894,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 		config.Limits.MaxTotalResources = 400
 		config.Limits.MaxBatchChecks = 16
 		backend := &traversalTestBackend{
-			retrieve:     kag.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
+			retrieve:     primitive.RetrieveResult{Mode: "fake", Candidates: candidates[:1]},
 			discoverFunc: discoverFn,
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1934,7 +1934,7 @@ func TestTraversalDiscoveryExceeds1024ResourcesWithinRaisedScaleCeiling(t *testi
 
 	backend := &traversalTestBackend{
 		retrieve: traversalTestRetrieve(start),
-		discoverFunc: func(request kag.DiscoverRequest) (kag.DiscoverResult, error) {
+		discoverFunc: func(request primitive.DiscoverRequest) (primitive.DiscoverResult, error) {
 			page := make([]protocol.ResourceHandle, 0, len(allEntities))
 			for _, resource := range allEntities {
 				if request.AfterResourceID != "" && resource.ResourceID <= request.AfterResourceID {
@@ -1946,25 +1946,25 @@ func TestTraversalDiscoveryExceeds1024ResourcesWithinRaisedScaleCeiling(t *testi
 			if len(page) > request.Limit {
 				page = page[:request.Limit]
 			}
-			return kag.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
+			return primitive.DiscoverResult{Mode: "fake", Resources: page, Complete: complete}, nil
 		},
-		expand: func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-			if request.Phase == kag.ExpandPhaseEntityToClaim {
+		expand: func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+			if request.Phase == primitive.ExpandPhaseEntityToClaim {
 				if len(request.Frontier) == 1 && request.Frontier[0].Resource.ResourceID == start.ResourceID {
 					return traversalTestExpansion(
-						[]kag.CandidateHandle{{Resource: claim, Score: 0.9}},
-						[]kag.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
+						[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
+						[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
 					), nil
 				}
-				return kag.ExpandResult{Mode: "fake"}, nil
+				return primitive.ExpandResult{Mode: "fake"}, nil
 			}
 			if len(request.Frontier) == 1 && request.Frontier[0].Resource.ResourceID == claim.ResourceID {
 				return traversalTestExpansion(
-					[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-					[]kag.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
+					[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+					[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
 				), nil
 			}
-			return kag.ExpandResult{Mode: "fake"}, nil
+			return primitive.ExpandResult{Mode: "fake"}, nil
 		},
 	}
 	authorizer := &traversalTestAuthorizer{}
@@ -1991,7 +1991,7 @@ func TestTraversalDiscoveryExceeds1024ResourcesWithinRaisedScaleCeiling(t *testi
 		},
 	}
 	service, err := New(Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
+		Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
 		RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
 		RetrieveLimit: 20, EvidenceLimit: 8, Traversal: config,
 		Now: func() time.Time { return now },
@@ -2062,16 +2062,16 @@ func TestTraversalRetrieveEvidenceCacheRevalidatesIntermediateClaimRevocationAnd
 		t.Helper()
 		backend := &traversalTestBackend{
 			retrieve: traversalTestRetrieve(start),
-			expand: func(_ context.Context, _ int, request kag.ExpandRequest) (kag.ExpandResult, error) {
-				if request.Phase == kag.ExpandPhaseEntityToClaim {
+			expand: func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
+				if request.Phase == primitive.ExpandPhaseEntityToClaim {
 					return traversalTestExpansion(
-						[]kag.CandidateHandle{{Resource: claim, Score: 0.9}},
-						[]kag.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
+						[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
+						[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
 					), nil
 				}
 				return traversalTestExpansion(
-					[]kag.CandidateHandle{{Resource: terminal, Score: 0.8}},
-					[]kag.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
+					[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
+					[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
 				), nil
 			},
 		}
@@ -2102,7 +2102,7 @@ func TestTraversalRetrieveEvidenceCacheRevalidatesIntermediateClaimRevocationAnd
 		config := traversalTestConfig(1)
 		config.BatchCheckConcurrency = 4
 		service, err := New(Options{
-			KAG: backend, Authorizer: local,
+			Backend: backend, Authorizer: local,
 			Loader: &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 				start.ResourceID:    traversalTestEvidence(start, support),
 				terminal.ResourceID: traversalTestEvidence(terminal, support),
@@ -2219,7 +2219,7 @@ func traversalTestService(
 ) *Service {
 	t.Helper()
 	service, err := New(Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader,
+		Backend: backend, Authorizer: authorizer, Loader: loader,
 		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: config,
 		Now: func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
 	})
@@ -2271,10 +2271,10 @@ func traversalTestContent(resource protocol.ResourceHandle) string {
 	panic(fmt.Sprintf("unknown traversal test content digest %s", resource.ContentDigest))
 }
 
-func traversalTestRetrieve(resources ...protocol.ResourceHandle) kag.RetrieveResult {
-	candidates := make([]kag.CandidateHandle, len(resources))
+func traversalTestRetrieve(resources ...protocol.ResourceHandle) primitive.RetrieveResult {
+	candidates := make([]primitive.CandidateHandle, len(resources))
 	for index, resource := range resources {
-		candidates[index] = kag.CandidateHandle{Resource: resource, Score: 1 - float64(index)/100}
+		candidates[index] = primitive.CandidateHandle{Resource: resource, Score: 1 - float64(index)/100}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].Score != candidates[j].Score {
@@ -2282,12 +2282,12 @@ func traversalTestRetrieve(resources ...protocol.ResourceHandle) kag.RetrieveRes
 		}
 		return candidates[i].Resource.ResourceID < candidates[j].Resource.ResourceID
 	})
-	return kag.RetrieveResult{Mode: "fake", Candidates: candidates}
+	return primitive.RetrieveResult{Mode: "fake", Candidates: candidates}
 }
 
-func traversalTestExpansion(candidates []kag.CandidateHandle, edges []kag.ExpansionHandle) kag.ExpandResult {
-	candidates = append([]kag.CandidateHandle(nil), candidates...)
-	edges = append([]kag.ExpansionHandle(nil), edges...)
+func traversalTestExpansion(candidates []primitive.CandidateHandle, edges []primitive.ExpansionHandle) primitive.ExpandResult {
+	candidates = append([]primitive.CandidateHandle(nil), candidates...)
+	edges = append([]primitive.ExpansionHandle(nil), edges...)
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].Score != candidates[j].Score {
 			return candidates[i].Score > candidates[j].Score
@@ -2310,7 +2310,7 @@ func traversalTestExpansion(candidates []kag.CandidateHandle, edges []kag.Expans
 		}
 		return left.PredicateKey < right.PredicateKey
 	})
-	return kag.ExpandResult{Mode: "fake", Candidates: candidates, Expansions: edges}
+	return primitive.ExpandResult{Mode: "fake", Candidates: candidates, Expansions: edges}
 }
 
 func traversalTestEdge(
@@ -2318,8 +2318,8 @@ func traversalTestEdge(
 	to protocol.ResourceHandle,
 	claim protocol.ResourceHandle,
 	predicate protocol.ClaimPredicateKey,
-) kag.ExpansionHandle {
-	return kag.ExpansionHandle{
+) primitive.ExpansionHandle {
+	return primitive.ExpansionHandle{
 		FromResourceID: from.ResourceID, ToResourceID: to.ResourceID,
 		ClaimResourceID: claim.ResourceID, PredicateKey: predicate, Hop: 1,
 	}
@@ -2342,7 +2342,7 @@ func traversalDecisionResourceIDs(evidence protocol.EvidencePackage) []protocol.
 	return result
 }
 
-func traversalGeneratePathResourceIDs(path kag.GeneratePath) []protocol.ResourceID {
+func traversalGeneratePathResourceIDs(path primitive.GeneratePath) []protocol.ResourceID {
 	result := make([]protocol.ResourceID, len(path.Resources))
 	for index, resource := range path.Resources {
 		result[index] = resource.ResourceID

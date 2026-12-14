@@ -12,7 +12,7 @@ import (
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -208,7 +208,7 @@ func TestPhase2ProtectedSurfacesAcceptanceCrossTenantStopsBeforeSearchGraphAndGe
 	authorizer := &phase2BoundaryAuthorizer{}
 	loader := &phase2BoundaryLoader{}
 	service, err := authorized.New(authorized.Options{
-		KAG: backend, Authorizer: authorizer, Loader: loader,
+		Backend: backend, Authorizer: authorizer, Loader: loader,
 		RetrieveLimit: 4, EvidenceLimit: 4,
 		Traversal: authorized.TraversalConfig{
 			Enabled: true, PredicateSources: []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicateLocatedIn},
@@ -369,34 +369,34 @@ type phase2CrossTenantBoundaryProbe struct {
 
 func (p *phase2CrossTenantBoundaryProbe) Discover(
 	_ context.Context,
-	_ kag.DiscoverRequest,
-) (kag.DiscoverResult, error) {
+	_ primitive.DiscoverRequest,
+) (primitive.DiscoverResult, error) {
 	p.discoverCalls++
-	return kag.DiscoverResult{Mode: "fake", Resources: []protocol.ResourceHandle{p.foreign}, Complete: true}, nil
+	return primitive.DiscoverResult{Mode: "fake", Resources: []protocol.ResourceHandle{p.foreign}, Complete: true}, nil
 }
 
 func (p *phase2CrossTenantBoundaryProbe) Retrieve(
 	_ context.Context,
-	_ kag.RetrieveRequest,
-) (kag.RetrieveResult, error) {
+	_ primitive.RetrieveRequest,
+) (primitive.RetrieveResult, error) {
 	p.retrieveCalls++
-	return kag.RetrieveResult{Mode: "fake"}, nil
+	return primitive.RetrieveResult{Mode: "fake"}, nil
 }
 
 func (p *phase2CrossTenantBoundaryProbe) Expand(
 	_ context.Context,
-	_ kag.ExpandRequest,
-) (kag.ExpandResult, error) {
+	_ primitive.ExpandRequest,
+) (primitive.ExpandResult, error) {
 	p.expandCalls++
-	return kag.ExpandResult{Mode: "fake"}, nil
+	return primitive.ExpandResult{Mode: "fake"}, nil
 }
 
 func (p *phase2CrossTenantBoundaryProbe) Generate(
 	_ context.Context,
-	_ kag.GenerateRequest,
-) (kag.GenerateResult, error) {
+	_ primitive.GenerateRequest,
+) (primitive.GenerateResult, error) {
 	p.generateCalls++
-	return kag.GenerateResult{Mode: "fake"}, nil
+	return primitive.GenerateResult{Mode: "fake"}, nil
 }
 
 type phase2BoundaryAuthorizer struct{ calls int }

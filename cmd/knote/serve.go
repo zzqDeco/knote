@@ -19,6 +19,7 @@ import (
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
 	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository/local"
 )
@@ -278,7 +279,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, fmt.Errorf("initialize OpenFGA authorizer: %w", err)
 	}
 
-	var primitiveBackend kag.PrimitiveBackend
+	var primitiveBackend primitive.Backend
 	switch backendName {
 	case permissionedBackendHybrid:
 		primitiveBackend, err = hybrid.New(hybrid.Options{Reader: repo})
@@ -309,7 +310,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 
 	service, err := authorized.New(authorized.Options{
-		KAG:              primitiveBackend,
+		Backend:          primitiveBackend,
 		Authorizer:       authorizer,
 		Loader:           loader,
 		Cache:            cache,

@@ -12,7 +12,6 @@ import (
 
 	"github.com/zzqDeco/knote/internal/catalog"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
@@ -30,7 +29,7 @@ func TestBundleEvidenceLoaderUsesOnlyExactSelectedContent(t *testing.T) {
 	}
 	store := local.New(workspace)
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := service.Build(ctx); err != nil {
 		t.Fatal(err)
@@ -146,7 +145,7 @@ func buildSelectedSnapshot(t *testing.T) repository.SelectedArtifactBundle {
 	}
 	store := local.New(workspace)
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := service.Build(context.Background()); err != nil {
 		t.Fatal(err)
@@ -169,7 +168,7 @@ func TestBundleEvidenceLoaderCachesVerifiedBundleAcrossLoadsAndInvalidatesOnPoin
 	}
 	store := local.New(workspace)
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := service.Build(ctx); err != nil {
 		t.Fatal(err)
@@ -297,36 +296,6 @@ func selectedHandle(
 	return protocol.ResourceHandle{}
 }
 
-type bundleLoaderBackend struct{}
-
-func (bundleLoaderBackend) Build(context.Context) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"mode": "fake"}}, nil
-}
-
-func (bundleLoaderBackend) Query(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-
-func (bundleLoaderBackend) Explain(context.Context, string) (kag.Response, error) {
-	return kag.Response{Data: map[string]any{"answer": "fake", "mode": "fake"}}, nil
-}
-
-func (b bundleLoaderBackend) BuildInNamespace(ctx context.Context, _, _ string) (kag.Response, error) {
-	return b.Build(ctx)
-}
-
-func (b bundleLoaderBackend) BuildInNamespaceWithCorpus(ctx context.Context, _, _ string, _ []kag.CorpusRecord) (kag.Response, error) {
-	return b.Build(ctx)
-}
-
-func (b bundleLoaderBackend) QueryInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Query(ctx, query)
-}
-
-func (b bundleLoaderBackend) ExplainInNamespace(ctx context.Context, _ string, query string) (kag.Response, error) {
-	return b.Explain(ctx, query)
-}
-
 func TestLocalStoreReadCurrentArtifactPointer(t *testing.T) {
 	ctx := context.Background()
 	workspace := t.TempDir()
@@ -343,7 +312,7 @@ func TestLocalStoreReadCurrentArtifactPointer(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	buildRes, err := service.Build(ctx)
 	if err != nil {
@@ -414,7 +383,7 @@ func TestBundleEvidenceLoaderPointerCacheHitsAndInvalidation(t *testing.T) {
 	}
 	store := local.New(workspace)
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := service.Build(ctx); err != nil {
 		t.Fatal(err)
@@ -540,7 +509,7 @@ func TestBundleEvidenceLoaderPointerFailClosedOnDriftAndMismatch(t *testing.T) {
 	}
 	store := local.New(workspace)
 	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Backend: bundleLoaderBackend{}, Mode: versioned.ModeFake,
+		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
 	})
 	if _, err := service.Build(ctx); err != nil {
 		t.Fatal(err)
