@@ -1,7 +1,5 @@
 # knote fixture
 
-knote is a local-first knowledge workspace TUI.
+knote is a pure-Go permissioned knowledge foundation delivered as a single binary (`CGO_ENABLED=0`).
 
-It builds deterministic artifacts from local source files, queries evidence, and versions knowledge states with Git.
-
-The MVP uses Go for the CLI and TUI, and delegates OpenSPG/KAG integration to a Python NDJSON adapter.
+It builds deterministic artifacts from local source files, queries authorized evidence in pure Go, and versions knowledge states with Git.

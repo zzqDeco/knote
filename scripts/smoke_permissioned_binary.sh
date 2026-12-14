@@ -2,14 +2,30 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN=""
+TIMEOUT="180"
 
-if [[ "${KNOTE_KAG_FAKE+x}" == "x" ]]; then
-  printf '%s\n' '{"status":"fail","stage":"preflight","code":"fake_mode_environment_present"}' >&2
-  exit 2
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bin)
+      BIN="$2"
+      shift 2
+      ;;
+    --timeout)
+      TIMEOUT="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: $0 [--bin <path>] [--timeout <seconds>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+cd "${ROOT}"
+if [[ -n "${BIN}" ]]; then
+  BIN="$(cd "$(dirname "${BIN}")" && pwd)/$(basename "${BIN}")"
+  export KNOTE_ACCEPTANCE_BIN="${BIN}"
 fi
 
-unset KNOTE_KAG_FAKE
-export PYTHONDONTWRITEBYTECODE=1
-
-PYTHON_BIN="${KNOTE_PERMISSIONED_BINARY_PYTHON:-python3}"
-exec "${PYTHON_BIN}" "${ROOT}/tests/smoke/permissioned_binary_acceptance.py" "$@"
+exec go test -v -count=1 -timeout "${TIMEOUT}s" ./tests/acceptance/...

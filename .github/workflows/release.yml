@@ -8,7 +8,6 @@ permissions:
   contents: read
 
 env:
-  PYTHONDONTWRITEBYTECODE: "1"
   CGO_ENABLED: "0"
 
 jobs:
@@ -81,11 +80,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-
       - name: Verify release version stamping
         shell: bash
         run: |
@@ -141,8 +135,6 @@ jobs:
             bin="${name}/knote"
             if [[ "${goos}" == "windows" ]]; then bin="${bin}.exe"; fi
             GOOS="${goos}" GOARCH="${goarch}" go build -trimpath -ldflags "${ldflags}" -o "${bin}" ./cmd/knote
-            cp -R adapters "${name}/"
-            rm -rf "${name}/adapters/kag/__pycache__" "${name}/adapters/kag/"*test*.py
             if [[ "${goos}" == "windows" ]]; then
               (cd "${name}" && zip -qr "../dist/${name}.zip" ./*)
             else
@@ -151,11 +143,7 @@ jobs:
             rm -rf "${name}"
           done
           for archive in dist/knote_${RELEASE_VERSION}_windows_*.zip; do
-            unzip -Z1 "${archive}" | grep -Fx 'adapters/kag/knote_kag_adapter.py'
-            if unzip -Z1 "${archive}" | grep -E 'adapters/kag/.*test.*\.py$'; then
-              printf 'unexpected adapter test file in %s\n' "${archive}" >&2
-              exit 1
-            fi
+            unzip -Z1 "${archive}" | grep -Fx 'knote.exe'
           done
           (cd dist && shasum -a 256 * > checksums.txt)
 

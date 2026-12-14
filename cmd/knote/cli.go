@@ -19,7 +19,6 @@ import (
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -30,7 +29,6 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	workspaceFlag := fs.String("workspace", ".", "workspace path")
-	backendFlag := fs.String("backend", permissionedBackendHybrid, "build backend (hybrid or kag)")
 	retainBundles := fs.Int("retain-bundles", 5, "number of recent artifact bundles to retain (0 disables GC)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -48,49 +46,14 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	backendName := strings.TrimSpace(*backendFlag)
-	if backendName != permissionedBackendHybrid && backendName != permissionedBackendKAG {
-		fmt.Fprintf(stderr, "unsupported backend %q; expected hybrid or kag\n", backendName)
-		return 2
-	}
 
 	ctx := context.Background()
 	store := local.New(workspace)
-	var (
-		backend versioned.Backend
-		mode    = versioned.ModeNative
-	)
-	if backendName == permissionedBackendKAG {
-		repoCfg, err := store.Config(ctx)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		effectiveFake := os.Getenv("KNOTE_KAG_FAKE") == "1" || repoCfg.KAG.Fake
-		backend = kag.Client{
-			AdapterPath: repoCfg.KAG.AdapterPath,
-			Workspace:   workspace,
-			Host:        repoCfg.KAG.Host,
-			Fake:        effectiveFake,
-			ConfigPath:  repoCfg.KAG.ConfigPath,
-			ProjectID:   repoCfg.KAG.ProjectID,
-			Namespace:   repoCfg.KAG.Namespace,
-			Language:    repoCfg.KAG.Language,
-			RuntimeDir:  repoCfg.KAG.RuntimeDir,
-		}
-		if effectiveFake {
-			mode = versioned.ModeFake
-		} else {
-			mode = versioned.ModeReal
-		}
-	}
-
 	svc := versioned.New(versioned.Options{
 		Workspace: workspace,
 		Repo:      store,
 		Versions:  store,
-		Backend:   backend,
-		Mode:      mode,
+		Mode:      versioned.ModeNative,
 	})
 	res, err := svc.Build(ctx)
 	if err != nil {
@@ -119,7 +82,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	workspaceFlag := fs.String("workspace", ".", "workspace path")
 	query := fs.String("query", "", "retrieval query")
-	backendFlag := fs.String("backend", "", "retrieval backend (hybrid or kag)")
+	fakeFlag := fs.Bool("fake", false, "run against built-in deterministic fake fixture")
 	includePaths := fs.Bool("include-paths", false, "include graph traversal paths")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -139,13 +102,8 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	fake := os.Getenv("KNOTE_KAG_FAKE") == "1"
+	fake := *fakeFlag || os.Getenv(permissionedFakeEnv) == "1"
 	store := local.New(workspace)
-	repoCfg, err := store.Config(ctx)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
 
 	var (
 		authSvc *authorized.Service
@@ -162,18 +120,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		kagClient := kag.Client{
-			AdapterPath: repoCfg.KAG.AdapterPath,
-			Workspace:   workspace,
-			Host:        repoCfg.KAG.Host,
-			Fake:        true,
-			ConfigPath:  repoCfg.KAG.ConfigPath,
-			ProjectID:   repoCfg.KAG.ProjectID,
-			Namespace:   repoCfg.KAG.Namespace,
-			Language:    repoCfg.KAG.Language,
-			RuntimeDir:  repoCfg.KAG.RuntimeDir,
-		}
-		app, err := fixture.NewApplication(kagClient, fixture.ApplicationOptions{
+		app, err := fixture.NewApplication(fixture.NewFakeBackend(), fixture.ApplicationOptions{
 			Cache:            cache,
 			RetrieverVersion: permissionedRetrieverVersion,
 			PromptVersion:    permissionedPromptVersion,
@@ -185,17 +132,6 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 		authSvc = app.Service
 		authCtx = fixture.Authorization(principal, "cli_retrieve")
 	} else {
-		backendName := strings.TrimSpace(*backendFlag)
-		if backendName == "" {
-			backendName = strings.TrimSpace(os.Getenv(permissionedBackendEnv))
-		}
-		if backendName == "" {
-			backendName = permissionedBackendHybrid
-		}
-		if backendName != permissionedBackendHybrid && backendName != permissionedBackendKAG {
-			fmt.Fprintf(stderr, "unsupported backend %q; expected hybrid or kag\n", backendName)
-			return 2
-		}
 		principal, err := requiredPermissionedEnv(permissionedPrincipalEnv)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -230,30 +166,10 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		var primBackend primitive.Backend
-		if backendName == permissionedBackendHybrid {
-			primBackend, err = hybrid.New(hybrid.Options{Reader: store})
-			if err != nil {
-				fmt.Fprintln(stderr, err)
-				return 1
-			}
-		} else {
-			provider, err := requiredPermissionedEnv(permissionedProviderEnv)
-			if err != nil {
-				fmt.Fprintln(stderr, err)
-				return 1
-			}
-			primBackend = kag.Client{
-				AdapterPath:          repoCfg.KAG.AdapterPath,
-				Workspace:            workspace,
-				Host:                 repoCfg.KAG.Host,
-				ConfigPath:           repoCfg.KAG.ConfigPath,
-				ProjectID:            repoCfg.KAG.ProjectID,
-				Namespace:            repoCfg.KAG.Namespace,
-				Language:             repoCfg.KAG.Language,
-				RuntimeDir:           repoCfg.KAG.RuntimeDir,
-				PermissionedProvider: provider,
-			}
+		primBackend, err := hybrid.New(hybrid.Options{Reader: store})
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
 		}
 		cache, err := authorized.NewQueryCache(permissionedQueryCacheSize)
 		if err != nil {

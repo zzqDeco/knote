@@ -18,8 +18,6 @@ import (
 	"github.com/zzqDeco/knote/internal/gateway"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
-	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository/local"
 )
@@ -40,7 +38,6 @@ type serveOptions struct {
 	Workspace      string
 	ListenAddr     string
 	MCPStdio       bool
-	Backend        string
 	AllowedOrigins []string
 	JWTIssuer      string
 	JWTAudience    string
@@ -110,15 +107,9 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	defaultBackend := strings.TrimSpace(os.Getenv(permissionedBackendEnv))
-	if defaultBackend == "" {
-		defaultBackend = permissionedBackendHybrid
-	}
-
 	workspace := fs.String("workspace", ".", "workspace path")
 	listen := fs.String("listen", "127.0.0.1:8090", "HTTP listen address")
 	mcpStdio := fs.Bool("mcp-stdio", false, "run MCP JSON-RPC 2.0 over stdin/stdout")
-	backend := fs.String("backend", defaultBackend, "retrieval backend (hybrid or kag)")
 	originsRaw := fs.String("allowed-origins", "", "comma-separated allowlisted Origin headers")
 	jwtIssuer := fs.String("jwt-issuer", strings.TrimSpace(os.Getenv(mcpJWTIssuerEnv)), "required JWT iss claim")
 	jwtAudience := fs.String("jwt-audience", strings.TrimSpace(os.Getenv(mcpJWTAudienceEnv)), "required JWT aud claim")
@@ -149,7 +140,6 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		Workspace:      *workspace,
 		ListenAddr:     strings.TrimSpace(*listen),
 		MCPStdio:       *mcpStdio,
-		Backend:        strings.TrimSpace(*backend),
 		AllowedOrigins: allowedOrigins,
 		JWTIssuer:      strings.TrimSpace(*jwtIssuer),
 		JWTAudience:    strings.TrimSpace(*jwtAudience),
@@ -169,13 +159,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace path: %w", err)
 	}
-	backendName := opts.Backend
-	if backendName == "" {
-		backendName = permissionedBackendHybrid
-	}
-	if backendName != permissionedBackendHybrid && backendName != permissionedBackendKAG {
-		return nil, fmt.Errorf("unsupported backend %q; expected hybrid or kag", backendName)
-	}
+	backendName := permissionedBackendHybrid
 
 	openFGA, err := loadServeOpenFGAConfig()
 	if err != nil {
@@ -279,34 +263,9 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, fmt.Errorf("initialize OpenFGA authorizer: %w", err)
 	}
 
-	var primitiveBackend primitive.Backend
-	switch backendName {
-	case permissionedBackendHybrid:
-		primitiveBackend, err = hybrid.New(hybrid.Options{Reader: repo})
-		if err != nil {
-			return nil, fmt.Errorf("initialize hybrid engine: %w", err)
-		}
-	case permissionedBackendKAG:
-		provider, err := requiredPermissionedEnv(permissionedProviderEnv)
-		if err != nil {
-			return nil, err
-		}
-		repoCfg, err := repo.Config(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("load workspace config: %w", err)
-		}
-		primitiveBackend = kag.Client{
-			AdapterPath:          repoCfg.KAG.AdapterPath,
-			Workspace:            workspace,
-			Host:                 repoCfg.KAG.Host,
-			Fake:                 false,
-			ConfigPath:           repoCfg.KAG.ConfigPath,
-			ProjectID:            repoCfg.KAG.ProjectID,
-			Namespace:            repoCfg.KAG.Namespace,
-			Language:             repoCfg.KAG.Language,
-			RuntimeDir:           repoCfg.KAG.RuntimeDir,
-			PermissionedProvider: provider,
-		}
+	primitiveBackend, err := hybrid.New(hybrid.Options{Reader: repo})
+	if err != nil {
+		return nil, fmt.Errorf("initialize hybrid engine: %w", err)
 	}
 
 	service, err := authorized.New(authorized.Options{

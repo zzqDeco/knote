@@ -64,7 +64,7 @@ func New(rt runtime.Runtime, initial []protocol.Event) Model {
 		composer:        composer,
 		events:          initial,
 		historyIndex:    0,
-		status:          "session unknown · branch unknown · dirty unknown · tasks 0 · kag unknown",
+		status:          "session unknown · branch unknown · dirty unknown · tasks 0 · mode unknown",
 		ready:           true,
 	}
 	m.historyIndex = len(m.history)
@@ -292,7 +292,7 @@ func (m Model) overlayView() string {
 func (m Model) deriveStatus() string {
 	branch := "unknown"
 	dirty := "unknown"
-	kagMode := "unknown"
+	knowledgeMode := "unknown"
 	tasks := map[string]protocol.TaskStatus{}
 	for _, event := range m.events {
 		if event.Type == protocol.EventSessionInfo {
@@ -303,8 +303,8 @@ func (m Model) deriveStatus() string {
 					branch = info.Branch
 				}
 				dirty = fmt.Sprint(info.Dirty)
-				if info.KAGMode != "" {
-					kagMode = info.KAGMode
+				if info.Mode != "" {
+					knowledgeMode = info.Mode
 				}
 			}
 		}
@@ -324,15 +324,15 @@ func (m Model) deriveStatus() string {
 			branch = info.Branch
 		}
 		dirty = fmt.Sprint(info.Dirty)
-		if info.KAGMode != "" {
-			kagMode = info.KAGMode
+		if info.Mode != "" {
+			knowledgeMode = info.Mode
 		}
 	}
 	sessionID := ""
 	if m.runtime != nil {
 		sessionID = m.runtime.SessionID()
 	}
-	return fmt.Sprintf("session %s · branch %s · dirty %s · tasks %d · kag %s", sessionID, branch, dirty, activeTasks, kagMode)
+	return fmt.Sprintf("session %s · branch %s · dirty %s · tasks %d · mode %s", sessionID, branch, dirty, activeTasks, knowledgeMode)
 }
 
 func renderTranscript(events []protocol.Event) string {

@@ -355,7 +355,7 @@ func (s *fakeService) Build(context.Context) (versioned.BuildResult, error) {
 	return versioned.BuildResult{
 		Manifest: protocol.ArtifactManifest{Version: 1, DocumentCount: 1},
 		Report:   "build report",
-		KAGData:  map[string]any{"mode": "fake"},
+		BuildData: map[string]any{"mode": "native"},
 	}, nil
 }
 
@@ -421,7 +421,7 @@ func (*fakeService) Status(context.Context) (repository.Status, error) {
 }
 
 func (*fakeService) Mode() versioned.Mode {
-	return versioned.ModeFake
+	return versioned.ModeNative
 }
 
 func toolTestAuthorization() protocol.AuthorizationContext {

@@ -11,7 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository"
 )
@@ -19,20 +18,8 @@ import (
 type Mode string
 
 const (
-	ModeFake   Mode = "fake"
-	ModeReal   Mode = "real"
 	ModeNative Mode = "native"
 )
-
-type Backend interface {
-	Build(ctx context.Context) (kag.Response, error)
-	Query(ctx context.Context, query string) (kag.Response, error)
-	Explain(ctx context.Context, query string) (kag.Response, error)
-	BuildInNamespace(ctx context.Context, namespace, idempotencyKey string) (kag.Response, error)
-	BuildInNamespaceWithCorpus(ctx context.Context, namespace, idempotencyKey string, corpus []kag.CorpusRecord) (kag.Response, error)
-	QueryInNamespace(ctx context.Context, namespace, query string) (kag.Response, error)
-	ExplainInNamespace(ctx context.Context, namespace, query string) (kag.Response, error)
-}
 
 type Service interface {
 	Build(ctx context.Context) (BuildResult, error)
@@ -52,7 +39,6 @@ type Options struct {
 	Workspace string
 	Repo      repository.ProjectionWorkspace
 	Versions  repository.Versions
-	Backend   Backend
 	Mode      Mode
 }
 
@@ -60,7 +46,7 @@ type BuildResult struct {
 	Manifest       protocol.ArtifactManifest       `json:"manifest"`
 	BundleManifest protocol.ArtifactBundleManifest `json:"bundle_manifest"`
 	Report         string                          `json:"report"`
-	KAGData        map[string]any                  `json:"kag_data,omitempty"`
+	BuildData      map[string]any                  `json:"build_data,omitempty"`
 	AdapterError   string                          `json:"adapter_error,omitempty"`
 }
 
@@ -83,20 +69,18 @@ type service struct {
 	workspace string
 	repo      repository.ProjectionWorkspace
 	versions  repository.Versions
-	backend   Backend
 	mode      Mode
 }
 
 func New(opts Options) Service {
 	mode := opts.Mode
 	if mode == "" {
-		mode = ModeReal
+		mode = ModeNative
 	}
 	return service{
 		workspace: opts.Workspace,
 		repo:      opts.Repo,
 		versions:  opts.Versions,
-		backend:   opts.Backend,
 		mode:      mode,
 	}
 }
@@ -114,64 +98,19 @@ func (s service) Build(ctx context.Context) (BuildResult, error) {
 	out.Manifest = artifacts.Manifest
 	out.BundleManifest = artifacts.BundleManifest
 	out.Report = artifacts.BuildReport
-	out.KAGData, err = s.executeProjectionBuild(ctx, artifacts, projection)
+	out.BuildData, err = s.executeProjectionBuild(ctx, artifacts, projection)
 	if err != nil {
-		if strings.Contains(err.Error(), "KAG build failed") {
-			out.AdapterError = err.Error()
-		}
 		return out, err
 	}
 	return out, nil
 }
 
-func (s service) Query(ctx context.Context, question string) (Answer, error) {
-	manifest, hasManifest, err := s.currentBundleManifest(ctx)
-	if err != nil {
-		return Answer{}, err
-	}
-	if s.backend != nil {
-		resp, err := s.queryBackend(ctx, manifest, hasManifest, question)
-		if err == nil {
-			answer := answerFromResponse(resp)
-			applyProjectionMetadata(&answer, manifest, hasManifest)
-			if strings.TrimSpace(answer.Answer) != "" {
-				return answer, nil
-			}
-		} else {
-			answer, fallbackErr := s.fallbackAnswer(ctx)
-			answer.AdapterError = err.Error()
-			if fallbackErr != nil {
-				return answer, fallbackErr
-			}
-			return answer, nil
-		}
-	}
-	return s.fallbackAnswer(ctx)
+func (s service) Query(ctx context.Context, _ string) (Answer, error) {
+	return s.nativeSummaryAnswer(ctx)
 }
 
-func (s service) Explain(ctx context.Context, question string) (Explanation, error) {
-	if s.backend == nil {
-		return s.fallbackAnswer(ctx)
-	}
-	manifest, hasManifest, manifestErr := s.currentBundleManifest(ctx)
-	if manifestErr != nil {
-		return Answer{}, manifestErr
-	}
-	resp, err := s.explainBackend(ctx, manifest, hasManifest, question)
-	if err != nil {
-		answer, fallbackErr := s.fallbackAnswer(ctx)
-		answer.AdapterError = err.Error()
-		if fallbackErr != nil {
-			return answer, fallbackErr
-		}
-		return answer, nil
-	}
-	answer := answerFromResponse(resp)
-	applyProjectionMetadata(&answer, manifest, hasManifest)
-	if strings.TrimSpace(answer.Answer) == "" {
-		return s.fallbackAnswer(ctx)
-	}
-	return answer, nil
+func (s service) Explain(ctx context.Context, _ string) (Explanation, error) {
+	return s.nativeSummaryAnswer(ctx)
 }
 
 func (s service) Eval(ctx context.Context) (repository.EvalReport, error) {
@@ -180,30 +119,19 @@ func (s service) Eval(ctx context.Context) (repository.EvalReport, error) {
 		return repository.EvalReport{}, err
 	}
 	results := make([]repository.EvalResult, 0, len(questions))
-	manifest, hasManifest, err := s.currentBundleManifest(ctx)
-	if err != nil {
-		return repository.EvalReport{}, err
-	}
 	for _, question := range questions {
 		result := repository.EvalResult{
 			ID:       question.ID,
 			Question: question.Question,
 		}
-		if s.backend == nil {
-			result.AdapterError = "KAG backend is not configured"
-			results = append(results, result)
-			continue
-		}
-		resp, err := s.explainBackend(ctx, manifest, hasManifest, question.Question)
+		answer, err := s.Explain(ctx, question.Question)
 		if err != nil {
 			result.AdapterError = err.Error()
 			results = append(results, result)
 			continue
 		}
-		answer := answerFromResponse(resp)
 		result.Answer = answer.Answer
 		result.Evidence = append([]string(nil), answer.Evidence...)
-		result.Explanation = stringFromMap(resp.Data, "explanation")
 		result.Uncertainty = answer.Uncertainty
 		result.Mode = answer.Mode
 		results = append(results, result)
@@ -302,7 +230,7 @@ func (s service) buildArtifacts(ctx context.Context) (repository.ArtifactSet, pr
 	return s.prepareArtifactProjection(ctx)
 }
 
-func (s service) fallbackAnswer(ctx context.Context) (Answer, error) {
+func (s service) nativeSummaryAnswer(ctx context.Context) (Answer, error) {
 	manifest, hasManifest, manifestErr := s.currentBundleManifest(ctx)
 	if manifestErr != nil {
 		return Answer{}, manifestErr
@@ -310,41 +238,30 @@ func (s service) fallbackAnswer(ctx context.Context) (Answer, error) {
 	summaries, err := s.repo.ReadSummaries(ctx)
 	if err != nil || len(summaries) == 0 {
 		answer := Answer{
-			Answer:      "当前知识版本中没有足够证据回答这个问题。请先运行 /build。",
-			Uncertainty: "KAG unavailable; no local artifact summaries were available",
+			Answer:      "当前知识版本中没有足够证据回答这个问题。请先运行 knote build。",
+			Uncertainty: "no local artifact summaries were available",
+			Mode:        string(ModeNative),
 		}
 		applyProjectionMetadata(&answer, manifest, hasManifest)
 		return answer, nil
 	}
 	var b strings.Builder
 	b.WriteString("结论\n")
+	evidence := make([]string, 0, len(summaries))
 	for _, summary := range summaries {
 		b.WriteString("- ")
 		b.WriteString(summary.Text)
 		b.WriteByte('\n')
+		evidence = append(evidence, summary.EvidenceChunkIDs...)
 	}
-	b.WriteString("\n依据\n本回答来自 knote artifacts fallback。\n\n不确定性\n真实 KAG 查询未返回可用结果。")
+	b.WriteString("\n依据\n本回答来自本地已构建知识产物（native artifacts）。")
 	answer := Answer{
-		Answer:      strings.TrimSpace(b.String()),
-		Uncertainty: "KAG unavailable; answered from local artifacts fallback",
-		Mode:        "fallback",
+		Answer:   strings.TrimSpace(b.String()),
+		Evidence: evidence,
+		Mode:     string(ModeNative),
 	}
 	applyProjectionMetadata(&answer, manifest, hasManifest)
 	return answer, nil
-}
-
-func (s service) queryBackend(ctx context.Context, manifest protocol.ArtifactBundleManifest, hasManifest bool, question string) (kag.Response, error) {
-	if hasManifest {
-		return s.backend.QueryInNamespace(ctx, manifest.Namespace, question)
-	}
-	return s.backend.Query(ctx, question)
-}
-
-func (s service) explainBackend(ctx context.Context, manifest protocol.ArtifactBundleManifest, hasManifest bool, question string) (kag.Response, error) {
-	if hasManifest {
-		return s.backend.ExplainInNamespace(ctx, manifest.Namespace, question)
-	}
-	return s.backend.Explain(ctx, question)
 }
 
 func (s service) currentBundleManifest(ctx context.Context) (protocol.ArtifactBundleManifest, bool, error) {
@@ -366,17 +283,6 @@ func applyProjectionMetadata(answer *Answer, manifest protocol.ArtifactBundleMan
 	answer.Namespace = manifest.Namespace
 	answer.AuthorizationObject = manifest.AuthorizationObject
 	answer.AuthorizationVersion = manifest.AuthorizationVersion
-}
-
-func answerFromResponse(resp kag.Response) Answer {
-	answer := Answer{
-		Answer:      stringFromMap(resp.Data, "answer"),
-		Evidence:    stringSliceFromMap(resp.Data, "evidence"),
-		Uncertainty: stringFromMap(resp.Data, "uncertainty"),
-		Mode:        stringFromMap(resp.Data, "mode"),
-		Data:        cloneMap(resp.Data),
-	}
-	return answer
 }
 
 func RenderEvalReport(report repository.EvalReport) string {
@@ -458,11 +364,6 @@ func splitChunks(text string, limit int) []chunk {
 	return chunks
 }
 
-func hashString(value string) string {
-	sum := sha256.Sum256([]byte(value))
-	return hex.EncodeToString(sum[:])[:16]
-}
-
 func fullHash(value []byte) string {
 	sum := sha256.Sum256(value)
 	return hex.EncodeToString(sum[:])
@@ -528,54 +429,6 @@ func countAdapterErrors(results []repository.EvalResult) int {
 		}
 	}
 	return count
-}
-
-func stringFromMap(data map[string]any, key string) string {
-	value, ok := data[key]
-	if !ok || value == nil {
-		return ""
-	}
-	switch typed := value.(type) {
-	case string:
-		return typed
-	default:
-		return fmt.Sprint(typed)
-	}
-}
-
-func stringSliceFromMap(data map[string]any, key string) []string {
-	value, ok := data[key]
-	if !ok || value == nil {
-		return nil
-	}
-	switch typed := value.(type) {
-	case []string:
-		return append([]string(nil), typed...)
-	case []any:
-		out := make([]string, 0, len(typed))
-		for _, item := range typed {
-			out = append(out, fmt.Sprint(item))
-		}
-		return out
-	case string:
-		if typed == "" {
-			return nil
-		}
-		return []string{typed}
-	default:
-		return []string{fmt.Sprint(typed)}
-	}
-}
-
-func cloneMap(data map[string]any) map[string]any {
-	if data == nil {
-		return nil
-	}
-	out := make(map[string]any, len(data))
-	for key, value := range data {
-		out[key] = value
-	}
-	return out
 }
 
 func firstNonEmpty(values ...string) string {

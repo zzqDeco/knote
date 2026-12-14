@@ -55,7 +55,7 @@ type SessionInfo struct {
 	Workspace string    `json:"workspace"`
 	Branch    string    `json:"branch,omitempty"`
 	Dirty     bool      `json:"dirty"`
-	KAGMode   string    `json:"kag_mode,omitempty"`
+	Mode      string    `json:"mode,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	Resumed   bool      `json:"resumed"`
 }

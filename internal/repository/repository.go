@@ -121,7 +121,7 @@ type Versions interface {
 type Config struct {
 	Workspace   string                  `yaml:"workspace"`
 	Permissions PermissionConfig        `yaml:"permissions"`
-	KAG         KAGConfig               `yaml:"kag"`
+	Knowledge   KnowledgeConfig         `yaml:"knowledge,omitempty"`
 	Models      map[string]ModelProfile `yaml:"models"`
 }
 
@@ -130,15 +130,8 @@ type PermissionConfig struct {
 	GitDefault   string `yaml:"git_default"`
 }
 
-type KAGConfig struct {
-	AdapterPath string `yaml:"adapter_path"`
-	Host        string `yaml:"host"`
-	Fake        bool   `yaml:"fake"`
-	ConfigPath  string `yaml:"config_path,omitempty"`
-	ProjectID   string `yaml:"project_id,omitempty"`
-	Namespace   string `yaml:"namespace,omitempty"`
-	Language    string `yaml:"language,omitempty"`
-	RuntimeDir  string `yaml:"runtime_dir,omitempty"`
+type KnowledgeConfig struct {
+	Namespace string `yaml:"namespace,omitempty"`
 }
 
 type ModelProfile struct {

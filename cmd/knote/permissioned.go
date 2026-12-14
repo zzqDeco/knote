@@ -25,10 +25,9 @@ import (
 
 const (
 	permissionedEnabledEnv           = "KNOTE_PERMISSIONED"
-	permissionedBackendEnv           = "KNOTE_PERMISSIONED_BACKEND"
+	permissionedFakeEnv              = "KNOTE_FAKE"
 	permissionedPrincipalEnv         = "KNOTE_PERMISSIONED_PRINCIPAL"
 	permissionedIdentityWatermarkEnv = "KNOTE_PERMISSIONED_IDENTITY_WATERMARK"
-	permissionedProviderEnv          = "KNOTE_KAG_PERMISSIONED_PROVIDER"
 	openFGAEndpointEnv               = "KNOTE_OPENFGA_ENDPOINT"
 	openFGAStoreIDEnv                = "KNOTE_OPENFGA_STORE_ID"
 	openFGAModelIDEnv                = "KNOTE_OPENFGA_MODEL_ID"
@@ -36,7 +35,6 @@ const (
 	openFGAConsistencyEnv            = "KNOTE_OPENFGA_CONSISTENCY"
 	permissionedTelemetryPathEnv     = "KNOTE_PERMISSIONED_TELEMETRY_PATH"
 
-	permissionedBackendKAG       = "kag"
 	permissionedBackendHybrid    = "hybrid"
 	permissionedQueryCacheSize   = 64
 	permissionedRetrieverVersion = "permissioned-retriever-v1"
@@ -49,10 +47,8 @@ var permissionedRequestSequence atomic.Uint64
 type permissionedRuntimeConfig struct {
 	Enabled           bool
 	Fake              bool
-	Backend           string
 	Principal         string
 	IdentityWatermark string
-	Provider          string
 	TelemetryPath     string
 	OpenFGA           authz.OpenFGAConfig
 	Consistency       protocol.ConsistencyPreference
@@ -72,7 +68,7 @@ func loadPermissionedRuntimeConfig(fake bool) (permissionedRuntimeConfig, error)
 	}
 	if fake {
 		if requested == "1" {
-			return permissionedRuntimeConfig{}, fmt.Errorf("%s and KNOTE_KAG_FAKE cannot both be enabled", permissionedEnabledEnv)
+			return permissionedRuntimeConfig{}, fmt.Errorf("%s and %s cannot both be enabled", permissionedEnabledEnv, permissionedFakeEnv)
 		}
 		principal, err := permissionedFixturePrincipal()
 		if err != nil {
@@ -104,22 +100,6 @@ func loadPermissionedRuntimeConfig(fake bool) (permissionedRuntimeConfig, error)
 	identityWatermark, err := requiredPermissionedEnv(permissionedIdentityWatermarkEnv)
 	if err != nil {
 		return permissionedRuntimeConfig{}, err
-	}
-	backend := strings.TrimSpace(os.Getenv(permissionedBackendEnv))
-	if backend == "" {
-		backend = permissionedBackendKAG
-	}
-	var provider string
-	switch backend {
-	case permissionedBackendKAG:
-		provider, err = requiredPermissionedEnv(permissionedProviderEnv)
-		if err != nil {
-			return permissionedRuntimeConfig{}, err
-		}
-	case permissionedBackendHybrid:
-		provider = strings.TrimSpace(os.Getenv(permissionedProviderEnv))
-	default:
-		return permissionedRuntimeConfig{}, fmt.Errorf("%s has unsupported value %q", permissionedBackendEnv, backend)
 	}
 	endpoint, err := requiredPermissionedEnv(openFGAEndpointEnv)
 	if err != nil {
@@ -157,7 +137,7 @@ func loadPermissionedRuntimeConfig(fake bool) (permissionedRuntimeConfig, error)
 		}
 	}
 	return permissionedRuntimeConfig{
-		Enabled: true, Backend: backend, Principal: principal, IdentityWatermark: identityWatermark, Provider: provider,
+		Enabled: true, Principal: principal, IdentityWatermark: identityWatermark,
 		TelemetryPath: telemetryPath,
 		OpenFGA: authz.OpenFGAConfig{
 			Endpoint: endpoint, StoreID: storeID, AuthorizationModelID: modelID,
@@ -198,6 +178,9 @@ func newPermissionedApplication(
 	}
 	telemetrySink := newPermissionedTelemetrySink(config.TelemetryPath)
 	if config.Fake {
+		if backend == nil {
+			backend = fixture.NewFakeBackend()
+		}
 		application, err := fixture.NewApplication(backend, fixture.ApplicationOptions{
 			Cache: cache, RetrieverVersion: permissionedRetrieverVersion, PromptVersion: permissionedPromptVersion,
 			Telemetry: telemetrySink,
@@ -233,7 +216,7 @@ func newPermissionedApplication(
 		return nil, fmt.Errorf("initialize permissioned OpenFGA authorizer: %w", err)
 	}
 	primitiveBackend := backend
-	if config.Backend == permissionedBackendHybrid {
+	if primitiveBackend == nil {
 		hybridEngine, err := hybrid.New(hybrid.Options{
 			Reader:      reader,
 			Synthesizer: permissionedHybridSynthesizer,

@@ -13,7 +13,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	einotools "github.com/zzqDeco/knote/internal/eino/tools"
-	"github.com/zzqDeco/knote/internal/knowledge/kag"
+	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository/local"
@@ -138,38 +139,22 @@ func newRuntime(ctx context.Context, workspacePath string, resumeID string) (run
 	if err != nil {
 		return nil, nil, err
 	}
-	effectiveFake := repoCfg.KAG.Fake
-	if os.Getenv("KNOTE_KAG_FAKE") == "1" {
-		effectiveFake = true
-	}
+	effectiveFake := os.Getenv(permissionedFakeEnv) == "1"
 	repoCfg.Workspace = workspace
 	if err := repo.SaveConfig(ctx, repoCfg); err != nil {
 		return nil, nil, err
 	}
 	runtimeCfg := repoCfg
-	runtimeCfg.KAG.Fake = effectiveFake
-	knowledgeMode := versioned.ModeReal
-	if effectiveFake {
-		knowledgeMode = versioned.ModeFake
-	}
 	permissionedConfig, err := loadPermissionedRuntimeConfig(effectiveFake)
 	if err != nil {
 		return nil, nil, err
 	}
-	kagClient := kag.Client{
-		AdapterPath:          runtimeCfg.KAG.AdapterPath,
-		Workspace:            workspace,
-		Host:                 runtimeCfg.KAG.Host,
-		Fake:                 effectiveFake,
-		ConfigPath:           runtimeCfg.KAG.ConfigPath,
-		ProjectID:            runtimeCfg.KAG.ProjectID,
-		Namespace:            runtimeCfg.KAG.Namespace,
-		Language:             runtimeCfg.KAG.Language,
-		RuntimeDir:           runtimeCfg.KAG.RuntimeDir,
-		PermissionedProvider: permissionedConfig.Provider,
+	var permBackend primitive.Backend
+	if permissionedConfig.Fake {
+		permBackend = fixture.NewFakeBackend()
 	}
-	knowledgeService := versioned.New(versioned.Options{Workspace: workspace, Repo: repo, Versions: repo, Backend: kagClient, Mode: knowledgeMode})
-	permissionedApplication, err := newPermissionedApplication(ctx, permissionedConfig, kagClient, repo)
+	knowledgeService := versioned.New(versioned.Options{Workspace: workspace, Repo: repo, Versions: repo, Mode: versioned.ModeNative})
+	permissionedApplication, err := newPermissionedApplication(ctx, permissionedConfig, permBackend, repo)
 	if err != nil {
 		return nil, nil, err
 	}

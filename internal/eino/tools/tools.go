@@ -111,7 +111,7 @@ func (t *invokable) InvokableRun(ctx context.Context, argumentsInJSON string, _ 
 
 func buildTool(opts Options) einotool.InvokableTool {
 	return &invokable{
-		info: toolInfo(NameBuild, "Build the current knote knowledge artifacts by calling the configured KAG backend.", nil),
+		info: toolInfo(NameBuild, "Build the current knote knowledge artifacts natively from workspace sources.", nil),
 		run: func(ctx context.Context, args string) (any, error) {
 			if err := decodeArgs(args, nil); err != nil {
 				return nil, err
@@ -125,7 +125,7 @@ func buildTool(opts Options) einotool.InvokableTool {
 			}
 			return buildResult{
 				Manifest: result.Manifest, BundleManifest: result.BundleManifest,
-				Report: result.Report, KAGData: result.KAGData, AdapterError: result.AdapterError,
+				Report: result.Report, BuildData: result.BuildData, AdapterError: result.AdapterError,
 			}, nil
 		},
 	}
@@ -158,7 +158,7 @@ func queryTool(opts Options) einotool.InvokableTool {
 
 func explainTool(opts Options) einotool.InvokableTool {
 	return &invokable{
-		info: toolInfo(NameExplain, "Explain an answer with KAG evidence for the current knote knowledge base.", params(map[string]*schema.ParameterInfo{
+		info: toolInfo(NameExplain, "Explain an answer with grounded evidence for the current knote knowledge base.", params(map[string]*schema.ParameterInfo{
 			"question": stringParam("Natural language question to explain.", true),
 		})),
 		run: func(ctx context.Context, args string) (any, error) {
@@ -427,7 +427,7 @@ type buildResult struct {
 	Manifest       protocol.ArtifactManifest       `json:"manifest"`
 	BundleManifest protocol.ArtifactBundleManifest `json:"bundle_manifest"`
 	Report         string                          `json:"report,omitempty"`
-	KAGData        map[string]any                  `json:"kag_data,omitempty"`
+	BuildData      map[string]any                  `json:"build_data,omitempty"`
 	AdapterError   string                          `json:"adapter_error,omitempty"`
 }
 

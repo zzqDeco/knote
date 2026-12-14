@@ -35,7 +35,7 @@ Most AI knowledge tools check permissions *after* vector/BM25 retrieval or trust
 | **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), and audited `/v1/admin/{refresh,revoke}` |
 | **Pure-Go Hybrid Engine** | Pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), pre-built ASCII/CJK scoped BM25 inverted-index postings, FIFO-bounded optional Vector RRF (`10,000` cap), bounded parallel OpenFGA `BatchCheck`, `15s` TTL `RetrieveEvidence` live-revalidation cache, and native Go `claim_bindings.jsonl` traversal |
 | **Structural ReBAC Sync** | Two-plane [OpenFGA 1.1 schema](internal/authz/model/authorization.fga) (`organization`, `knowledge_base`, `document`, `entity`, `claim`); `knote reconcile` persists atomic delta state (`.knote/openfga_structural_state.json`) to apply real structural writes & deletions without ever touching human/IdP ACLs (`member`, `viewer`, `editor`, `restricted`) |
-| **Lifecycle & CLI Control** | Immutable content-addressed bundles under `artifacts/current.json` with lock-serialized bundle GC (`--retain-bundles`), hot bundle reload via `/v1/admin/refresh`, headless `knote retrieve`, closed-schema content-free JSONL telemetry & admin audit logs, plus optional TUI (`knote tui`) and OpenSPG/KAG plugin (`--backend kag`) |
+| **Lifecycle & CLI Control** | Immutable content-addressed bundles under `artifacts/current.json` with lock-serialized bundle GC (`--retain-bundles`), hot bundle reload via `/v1/admin/refresh`, headless `knote retrieve`, closed-schema content-free JSONL telemetry & admin audit logs, plus optional TUI (`knote tui`) |
 
 ---
 
@@ -375,17 +375,16 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 | `KNOTE_OPENFGA_API_TOKEN` | Required | OpenFGA Bearer API token |
 | `KNOTE_OPENFGA_TIMEOUT` | `3s` | Positive Go duration applied per transactional check/write call |
 | `KNOTE_OPENFGA_CONSISTENCY` | `higher_consistency` | `higher_consistency` or `minimize_latency` |
-| `KNOTE_PERMISSIONED_BACKEND` | `hybrid` | `hybrid` (pure Go) or `kag` (optional Python OpenSPG adapter) |
 | `KNOTE_PERMISSIONED_TELEMETRY_PATH` | Unset | Optional **absolute** path for closed-schema content-free telemetry JSONL |
 
 ### CLI Subcommands
 
 | Command | Key Flags | Purpose |
 | :--- | :--- | :--- |
-| `knote serve` | `--workspace`, `--listen` (`127.0.0.1:8090`), `--mcp-stdio`, `--backend`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm` (`300`), `--max-concurrent` (`64`) | Start Streamable HTTP or stdio MCP gateway |
-| `knote build` | `--workspace`, `--backend` (`hybrid`\|`kag`), `--retain-bundles` (`5`), `--json` | Build immutable bundle from `sources/` and prune old bundles |
+| `knote serve` | `--workspace`, `--listen` (`127.0.0.1:8090`), `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm` (`300`), `--max-concurrent` (`64`) | Start Streamable HTTP or stdio MCP gateway |
+| `knote build` | `--workspace`, `--retain-bundles` (`5`), `--json` | Build immutable bundle natively from `sources/` and prune old bundles |
 | `knote reconcile` | `--workspace`, `--org` (req), `--dry-run`, `--full`, `--state-file`, `--json` | Project & incrementally sync structural tuples (writes + deletes) to OpenFGA |
-| `knote retrieve` | `--workspace`, `--query` (req), `--backend`, `--include-paths`, `--json` | Run headless Evidence-First retrieval from CLI |
+| `knote retrieve` | `--workspace`, `--query` (req), `--fake`, `--include-paths`, `--json` | Run headless Evidence-First retrieval from CLI |
 | `knote revoke` | `--endpoint`, `--resource` (comma list), `--retire`, `--refresh`, `--json` | Invalidate cache epochs, retire resources, or hot-reload bundle on `knote serve` |
 | `knote status` | `--workspace`, `--json` | Inspect active bundle readiness, scope, and Git working tree state |
 | `knote tui` / `knote [flags]` | `--workspace`, `--resume`, `--version` | Optional Bubble Tea interactive workbench (`knote` root flags kept compatible) |
@@ -419,7 +418,7 @@ Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-loca
 <summary>Optional Interactive TUI Workbench (<code>knote tui</code> / Eino ADK)</summary>
 
 ```bash
-KNOTE_KAG_FAKE=1 \
+KNOTE_FAKE=1 \
 KNOTE_EINO_PROVIDER=openai-compatible \
 KNOTE_EINO_MODEL=<model> \
 KNOTE_EINO_API_KEY=<api-key> \
@@ -432,31 +431,11 @@ Inside the TUI (`/build`, `/versions`, `/diff`, `/commit`, `/release`, `/checkou
 </details>
 
 <details>
-<summary>Optional OpenSPG / KAG Python Backend (<code>--backend kag</code>)</summary>
-
-The Python adapter ([`adapters/kag/knote_kag_adapter.py`](adapters/kag/knote_kag_adapter.py)) optionally connects to OpenSPG/KAG `0.8.0`:
-
-```bash
-# Deterministic fake smoke (no OpenSPG required)
-KNOTE_KAG_FAKE=1 go test ./...
-scripts/smoke_fake_mvp.sh
-
-# Real OpenSPG + OpenFGA integration smoke (see doc/kag/permissioned-kag-real-smoke.md)
-KNOTE_PERMISSIONED_GRAPH_REAL_SMOKE=1 \
-KNOTE_PYTHON=/path/to/openspg-kag-0.8-python \
-scripts/smoke_permissioned_graph_real.sh
-```
-
-</details>
-
-<details>
 <summary>CI Verification Matrix &amp; Release Governance</summary>
 
 ```bash
-KNOTE_KAG_FAKE=1 go test -count=1 ./...
-python3 -m unittest discover -s adapters/kag -p '*test*.py'
+go test -count=1 ./...
 GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml
-python3 tests/smoke/permissioned_graph_real_smoke.py --self-test
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
 scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 ```
@@ -474,7 +453,6 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.5.0`)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Trunk-Based workflow, release cutting, and CI rules
 - [`AGENTS.md`](AGENTS.md) — Engineering invariants and package import boundaries (`tests/boundary/boundary_test.go`)
-- [`doc/kag/permissioned-kag-operations.md`](doc/kag/permissioned-kag-operations.md) · [`doc/kag/permissioned-kag-acceptance.md`](doc/kag/permissioned-kag-acceptance.md) · [`doc/kag/permissioned-kag-real-smoke.md`](doc/kag/permissioned-kag-real-smoke.md) — Operator runbook and KAG real-smoke guides
 
 ---
 

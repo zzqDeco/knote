@@ -378,14 +378,14 @@ func (m *Manager) newEinoSessionLocked(ctx context.Context, resumeID string) pro
 	if m.deps.Versions != nil {
 		status, _ = m.deps.Versions.Status(ctx)
 	}
-	kagMode := ""
+	knowledgeMode := ""
 	if m.deps.Knowledge != nil {
-		kagMode = string(m.deps.Knowledge.Mode())
+		knowledgeMode = string(m.deps.Knowledge.Mode())
 	}
 	info.Workspace = m.deps.Workspace
 	info.Branch = status.Branch
 	info.Dirty = status.Dirty
-	info.KAGMode = kagMode
+	info.Mode = knowledgeMode
 	return info
 }
 

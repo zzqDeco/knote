@@ -37,14 +37,8 @@ func TestConfigSourcesAndSafeRead(t *testing.T) {
 			BuildDefault: "confirm",
 			GitDefault:   "allow-once",
 		},
-		KAG: repository.KAGConfig{
-			AdapterPath: "adapters/kag/knote_kag_adapter.py",
-			Host:        "http://127.0.0.1:8887",
-			Fake:        true,
-			ProjectID:   "1",
-			Namespace:   "KnoteKB",
-			Language:    "en",
-			RuntimeDir:  ".knote/kag-runtime",
+		Knowledge: repository.KnowledgeConfig{
+			Namespace: "CustomKB",
 		},
 		Models: map[string]repository.ModelProfile{
 			"default": {Provider: "local", Model: "deterministic"},
@@ -57,7 +51,7 @@ func TestConfigSourcesAndSafeRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Workspace != workspace || loaded.KAG.Host != cfg.KAG.Host || !loaded.KAG.Fake {
+	if loaded.Workspace != workspace || loaded.Knowledge.Namespace != cfg.Knowledge.Namespace {
 		t.Fatalf("config round trip lost fields: %+v", loaded)
 	}
 
@@ -1568,7 +1562,7 @@ func TestGitDirtyIgnoresLeadingSpaceRuntimePathsAndDetectsRenames(t *testing.T) 
 	}{
 		{name: "empty", out: "", want: false},
 		{name: "leading space tracked runtime file", out: " M .knote/sessions/sess_1.jsonl\x00", want: false},
-		{name: "untracked runtime directory", out: "?? .knote/kag-runtime/\x00", want: false},
+		{name: "untracked runtime directory", out: "?? .knote/checkpoints/\x00", want: false},
 		{name: "multiple runtime files", out: " M .knote/sessions/a.jsonl\x00?? .knote/projections/p1\x00", want: false},
 		{name: "runtime rename within runtime dir", out: "R  .knote/cache/b\x00.knote/cache/a\x00", want: false},
 		{name: "rename out of sources into runtime", out: "R  .knote/cache/leaked.md\x00sources/doc.md\x00", want: true},

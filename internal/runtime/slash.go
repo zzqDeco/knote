@@ -338,10 +338,8 @@ func (m *Manager) details(ctx context.Context, sessionID string) []protocol.Even
 		"artifact_manifest: " + relDisplay(m.deps.Workspace, manifestPath),
 		"artifact_pointer: " + relDisplay(m.deps.Workspace, filepath.Join(m.deps.Workspace, "artifacts", "current.json")),
 		"artifact_manifest_status: " + manifestStatus,
-		"kag_mode: " + m.kagMode(),
-		"kag_host: " + firstNonEmpty(m.deps.Config.KAG.Host, "unset"),
-		"kag_config: " + relDisplay(m.deps.Workspace, m.deps.Config.KAG.ConfigPath),
-		"kag_runtime_dir: " + relDisplay(m.deps.Workspace, m.deps.Config.KAG.RuntimeDir),
+		"knowledge_mode: " + m.knowledgeMode(),
+		"knowledge_namespace: " + firstNonEmpty(m.deps.Config.Knowledge.Namespace, "KnoteKB"),
 	}, "\n")
 	payload := map[string]any{
 		"overlay":           "details",
@@ -349,7 +347,7 @@ func (m *Manager) details(ctx context.Context, sessionID string) []protocol.Even
 		"session_id":        sessionID,
 		"branch":            status.Branch,
 		"dirty":             status.Dirty,
-		"kag_mode":          m.kagMode(),
+		"knowledge_mode":    m.knowledgeMode(),
 		"artifact_manifest": manifest,
 		"bundle_manifest":   bundleManifest,
 	}
@@ -384,11 +382,11 @@ func (m *Manager) modelInfo(sessionID string) []protocol.Event {
 		}
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "\nsource: %s\nkag_mode: %s\nkag_host: %s", relDisplay(m.deps.Workspace, filepath.Join(m.deps.Workspace, ".knote", "config.yaml")), m.kagMode(), firstNonEmpty(m.deps.Config.KAG.Host, "unset"))
+	fmt.Fprintf(&b, "\nsource: %s\nknowledge_mode: %s\nknowledge_namespace: %s", relDisplay(m.deps.Workspace, filepath.Join(m.deps.Workspace, ".knote", "config.yaml")), m.knowledgeMode(), firstNonEmpty(m.deps.Config.Knowledge.Namespace, "KnoteKB"))
 	return []protocol.Event{protocol.NewEvent(protocol.EventAssistantDone, sessionID, b.String(), map[string]string{"overlay": "settings"})}
 }
 
-func (m *Manager) kagMode() string {
+func (m *Manager) knowledgeMode() string {
 	if m.deps.Knowledge == nil {
 		return "unknown"
 	}
@@ -478,15 +476,8 @@ func renderSettings(cfg repository.Config) string {
 	fmt.Fprintf(&b, "permissions:\n")
 	fmt.Fprintf(&b, "  build_default: %s\n", cfg.Permissions.BuildDefault)
 	fmt.Fprintf(&b, "  git_default: %s\n", cfg.Permissions.GitDefault)
-	fmt.Fprintf(&b, "kag:\n")
-	fmt.Fprintf(&b, "  adapter_path: %s\n", cfg.KAG.AdapterPath)
-	fmt.Fprintf(&b, "  host: %s\n", cfg.KAG.Host)
-	fmt.Fprintf(&b, "  fake: %t\n", cfg.KAG.Fake)
-	fmt.Fprintf(&b, "  config_path: %s\n", cfg.KAG.ConfigPath)
-	fmt.Fprintf(&b, "  project_id: %s\n", cfg.KAG.ProjectID)
-	fmt.Fprintf(&b, "  namespace: %s\n", cfg.KAG.Namespace)
-	fmt.Fprintf(&b, "  language: %s\n", cfg.KAG.Language)
-	fmt.Fprintf(&b, "  runtime_dir: %s\n", cfg.KAG.RuntimeDir)
+	fmt.Fprintf(&b, "knowledge:\n")
+	fmt.Fprintf(&b, "  namespace: %s\n", firstNonEmpty(cfg.Knowledge.Namespace, "KnoteKB"))
 	fmt.Fprintf(&b, "models:\n")
 	names := make([]string, 0, len(cfg.Models))
 	for name := range cfg.Models {
@@ -543,7 +534,7 @@ var slashHelpEntries = []slashHelpEntry{
 	{command: "clear", description: "clear the current TUI transcript view"},
 	{command: "new", description: "start a new session"},
 	{command: "resume", description: "list recent sessions, or /resume <session-id>"},
-	{command: "details", description: "show workspace/session/KAG details"},
+	{command: "details", description: "show workspace/session/knowledge details"},
 	{command: "settings", description: "show effective read-only settings"},
 	{command: "model", description: "show read-only model profile details"},
 	{command: "exit", description: "exit from the TUI with Ctrl+C"},

@@ -254,6 +254,35 @@ func (b *fakePrimitiveBackend) Generate(_ context.Context, request primitive.Gen
 	return result, nil
 }
 
+func TestNewFakeBackendIsolatesEvidenceByPrincipal(t *testing.T) {
+	service, err := New(NewFakeBackend())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question:      "What is knote?",
+		Authorization: Authorization(Alice, "session-alice-native"),
+	})
+	if err != nil {
+		t.Fatalf("Alice query failed: %v", err)
+	}
+	assertResourceIDs(t, alice.Evidence.Items, []protocol.ResourceID{introResourceID, overviewResourceID})
+	if strings.Contains(alice.Generation.Answer, deniedCanaryContent) {
+		t.Fatal("Alice generation leaked denied canary")
+	}
+	bob, err := service.Query(context.Background(), protocol.QueryRequest{
+		Question:      "What is knote?",
+		Authorization: Authorization(Bob, "session-bob-native"),
+	})
+	if err != nil {
+		t.Fatalf("Bob query failed: %v", err)
+	}
+	assertResourceIDs(t, bob.Evidence.Items, []protocol.ResourceID{overviewResourceID})
+	if strings.Contains(bob.Generation.Answer, deniedCanaryContent) || strings.Contains(bob.Generation.Answer, introContent) {
+		t.Fatalf("Bob generation leaked unauthorized content: %q", bob.Generation.Answer)
+	}
+}
+
 func assertResourceIDs(t *testing.T, items []protocol.EvidenceItem, want []protocol.ResourceID) {
 	t.Helper()
 	got := make([]protocol.ResourceID, len(items))

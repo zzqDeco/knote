@@ -35,7 +35,7 @@
 | **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；带审计日志的 `/v1/admin/{refresh,revoke}` |
 | **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；预构建中英文分词作用域倒排 BM25；FIFO 有界可选 Vector RRF 融合（上限 `10,000`）；并发 OpenFGA `BatchCheck`；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
 | **结构化 ReBAC 对账** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、`document`、`entity`、`claim`）；`knote reconcile` 原子持久化本地状态（`.knote/openfga_structural_state.json`），文档删除时向 OpenFGA 真实删边，同时绝不改动人工/IdP 授予的 ACL（`member`、`viewer`、`editor`、`restricted`） |
-| **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；可选 Bubble Tea TUI（`knote tui`）与 OpenSPG/KAG 插件（`--backend kag`） |
+| **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；可选 Bubble Tea TUI（`knote tui`） |
 
 ---
 
@@ -375,17 +375,16 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | `KNOTE_OPENFGA_API_TOKEN` | 必填 | OpenFGA Bearer API Token |
 | `KNOTE_OPENFGA_TIMEOUT` | `3s` | 单批 OpenFGA Check/Write 超时时间 |
 | `KNOTE_OPENFGA_CONSISTENCY` | `higher_consistency` | `higher_consistency` 或 `minimize_latency` |
-| `KNOTE_PERMISSIONED_BACKEND` | `hybrid` | `hybrid`（纯 Go）或 `kag`（可选 Python OpenSPG 适配器） |
 | `KNOTE_PERMISSIONED_TELEMETRY_PATH` | 未设置 | 可选闭式无内容 JSONL 遥测输出**绝对路径** |
 
 ### CLI 子命令速查
 
 | 子命令 | 核心参数 | 用途 |
 | :--- | :--- | :--- |
-| `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--backend`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
-| `knote build` | `--workspace`, `--backend`（`hybrid`\|`kag`）, `--retain-bundles`（`5`）, `--json` | 从 `sources/` 构建不可变知识包并执行旧版本 GC |
+| `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
+| `knote build` | `--workspace`, `--retain-bundles`（`5`）, `--json` | 原生纯 Go 从 `sources/` 构建不可变知识包并执行旧版本 GC |
 | `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组并增量写入/删除至 OpenFGA |
-| `knote retrieve` | `--workspace`, `--query`（必填）, `--backend`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
+| `knote retrieve` | `--workspace`, `--query`（必填）, `--fake`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
 | `knote revoke` | `--endpoint`, `--resource`（逗号分隔）, `--retire`, `--refresh`, `--json` | 触发缓存 Epoch 失效、资源全局退役或线上热重载 |
 | `knote status` | `--workspace`, `--json` | 查看当前知识包就绪状态、作用域与 Git 状态 |
 | `knote tui` / `knote [flags]` | `--workspace`, `--resume`, `--version` | 启动可选 Bubble Tea 交互式工作台（兼容旧根参数） |
@@ -419,7 +418,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 <summary>可选 Bubble Tea TUI 工作台（<code>knote tui</code> / Eino ADK）</summary>
 
 ```bash
-KNOTE_KAG_FAKE=1 \
+KNOTE_FAKE=1 \
 KNOTE_EINO_PROVIDER=openai-compatible \
 KNOTE_EINO_MODEL=<model> \
 KNOTE_EINO_API_KEY=<api-key> \
@@ -432,31 +431,11 @@ TUI 内带副作用的命令（`/build`、`/commit`、`/release`、`/checkout`�
 </details>
 
 <details>
-<summary>可选 OpenSPG / KAG Python 插件（<code>--backend kag</code>）</summary>
-
-Python 适配器（[`adapters/kag/knote_kag_adapter.py`](adapters/kag/knote_kag_adapter.py)）支持接入 OpenSPG/KAG `0.8.0`：
-
-```bash
-# 确定性 Fake 冒烟（无需 OpenSPG）
-KNOTE_KAG_FAKE=1 go test ./...
-scripts/smoke_fake_mvp.sh
-
-# 真实 OpenSPG + OpenFGA 集成冒烟（见 doc/kag/permissioned-kag-real-smoke.md）
-KNOTE_PERMISSIONED_GRAPH_REAL_SMOKE=1 \
-KNOTE_PYTHON=/path/to/openspg-kag-0.8-python \
-scripts/smoke_permissioned_graph_real.sh
-```
-
-</details>
-
-<details>
 <summary>本地 CI 验收矩阵与发布规范</summary>
 
 ```bash
-KNOTE_KAG_FAKE=1 go test -count=1 ./...
-python3 -m unittest discover -s adapters/kag -p '*test*.py'
+go test -count=1 ./...
 GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml
-python3 tests/smoke/permissioned_graph_real_smoke.py --self-test
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
 scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 ```
@@ -474,7 +453,6 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 - [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.5.0`）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 主干分支开发、PR 门禁与发版流程
 - [`AGENTS.md`](AGENTS.md) — 工程约束与包依赖边界（由 `tests/boundary/boundary_test.go` 强制校验）
-- [`doc/kag/permissioned-kag-operations.md`](doc/kag/permissioned-kag-operations.md) · [`doc/kag/permissioned-kag-acceptance.md`](doc/kag/permissioned-kag-acceptance.md) · [`doc/kag/permissioned-kag-real-smoke.md`](doc/kag/permissioned-kag-real-smoke.md) — 运维合约与 OpenSPG 联调文档
 
 ---
 

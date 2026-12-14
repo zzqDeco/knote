@@ -14,7 +14,7 @@ import (
 func TestDerivedSummaryMaterializationPreservesLocalCompatibility(t *testing.T) {
 	repo := newMemoryRepo()
 	repo.sources["sources/intro.md"] = "# Intro\n\nLocal summary content.\n"
-	service := New(Options{Workspace: repo.config.Workspace, Repo: repo, Backend: fakeBackend{}, Mode: ModeFake})
+	service := New(Options{Workspace: repo.config.Workspace, Repo: repo, Mode: ModeNative})
 
 	if _, err := service.Build(context.Background()); err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestDerivedSummaryMaterializationUsesTrustedAuthorizationContext(t *testing
 	}
 	service := New(Options{
 		Workspace: permissionedRepo.config.Workspace,
-		Repo:      permissionedRepo, Backend: fakeBackend{}, Mode: ModeFake,
+		Repo:      permissionedRepo, Mode: ModeNative,
 	})
 	first, err := service.Build(ctx)
 	if err != nil {
@@ -70,7 +70,7 @@ func TestDerivedSummaryMaterializationUsesTrustedAuthorizationContext(t *testing
 
 	localRepo := newMemoryRepo()
 	localRepo.sources["sources/intro.md"] = permissionedRepo.sources["sources/intro.md"]
-	localService := New(Options{Workspace: localRepo.config.Workspace, Repo: localRepo, Backend: fakeBackend{}, Mode: ModeFake})
+	localService := New(Options{Workspace: localRepo.config.Workspace, Repo: localRepo, Mode: ModeNative})
 	if _, err := localService.Build(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestDerivedSummaryMaterializationRejectsTrustedScopeDrift(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			service := New(Options{Workspace: repo.config.Workspace, Repo: repo, Backend: fakeBackend{}, Mode: ModeFake})
+			service := New(Options{Workspace: repo.config.Workspace, Repo: repo, Mode: ModeNative})
 			if _, err := service.Build(ctx); err == nil || !strings.Contains(err.Error(), "does not match projection scope") {
 				t.Fatalf("scope drift error = %v", err)
 			}
@@ -112,12 +112,11 @@ func TestDerivedSummaryMaterializationRejectsTrustedScopeDrift(t *testing.T) {
 
 func derivedMaterializationScope(t *testing.T, repo *memoryRepo) (catalog.Scope, string) {
 	t.Helper()
-	namespace, err := effectiveKAGNamespace(repo.config.Workspace, repo.config)
+	resolved, err := ResolveMaterializationAuthorizationScope(repo.config.Workspace, repo.config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := catalog.Scope{TenantID: localTenantID, KnowledgeBaseID: canonicalNamespace(namespace)}
-	return scope, canonicalACLVersion(scope)
+	return catalog.Scope{TenantID: resolved.TenantID, KnowledgeBaseID: resolved.KnowledgeBaseID}, resolved.ACLWatermark
 }
 
 func derivedMaterializationAuthorization(

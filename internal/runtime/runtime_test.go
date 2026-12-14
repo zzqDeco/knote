@@ -140,7 +140,7 @@ func TestPermissionedRuntimeRedactsObservableSurfaces(t *testing.T) {
 			continue
 		}
 		info, ok := event.Payload.(protocol.SessionInfo)
-		if !ok || info.Workspace != "" || info.Branch != "" || info.Dirty || info.KAGMode != "" {
+		if !ok || info.Workspace != "" || info.Branch != "" || info.Dirty || info.Mode != "" {
 			t.Fatalf("permissioned session event leaked observables: %+v", event.Payload)
 		}
 	}
@@ -150,7 +150,7 @@ func TestPermissionedRuntimeRedactsObservableSurfaces(t *testing.T) {
 		t.Fatalf("permissioned workspace status = %+v, err=%v, calls=%d", status, err, versions.statusCalls)
 	}
 	info := rt.CurrentSessionInfo(context.Background())
-	if info.ID != "sess_permissioned_observables" || info.Workspace != "" || info.Branch != "" || info.Dirty || info.KAGMode != "" {
+	if info.ID != "sess_permissioned_observables" || info.Workspace != "" || info.Branch != "" || info.Dirty || info.Mode != "" {
 		t.Fatalf("permissioned current session info = %+v", info)
 	}
 	if got := rt.Workspace(); got != "" {
@@ -1423,7 +1423,6 @@ func newTestRuntime(t *testing.T, workspace string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.KAG.Fake = true
 	cfg.Workspace = workspace
 	if err := repo.SaveConfig(ctx, cfg); err != nil {
 		return nil, err

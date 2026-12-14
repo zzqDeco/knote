@@ -8,11 +8,9 @@ import (
 type Mode = versioned.Mode
 
 const (
-	ModeFake = versioned.ModeFake
-	ModeReal = versioned.ModeReal
+	ModeNative = versioned.ModeNative
 )
 
-type Backend = versioned.Backend
 type Service = versioned.Service
 type Options = versioned.Options
 type BuildResult = versioned.BuildResult
