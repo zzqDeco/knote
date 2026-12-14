@@ -409,7 +409,7 @@ Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-loca
 > - **Single-process gateway state**: `ScopeManager` epochs, cache invalidations, and `PrincipalRateLimiter` buckets reside in memory per `knote serve` instance; multi-replica clusters require an external coordinator (Redis / PostgreSQL) for synchronized `/v1/admin/revoke` propagation.
 > - **Online BM25 default**: `knote serve` runs pre-indexed scoped BM25 + Claim graph traversal out of the box; `EmbeddingVectorScorer` (FIFO-bounded at 10,000 entries) is ready in `internal/knowledge/hybrid`, while offline build-time embedding persistence and `serve` wiring remain on the roadmap.
 > - **Discovery scale (~10,000 resources per KB)**: Cold/uncached queries enumerate candidates and run parallel OpenFGA `BatchCheck` (512/batch × 4 workers), making cold latency linear with total resources (`~4.1s` at ~3k resources on 2C2G); Document-level OpenFGA `ListObjects` pushdown and incremental `knote build` are planned next.
-> - **Deferred surfaces**: `internal/repository/remote` (GitOps sync) and permissioned `/eval` remain unimplemented.
+> - **Deferred surfaces**: Remote GitOps repository sync and permissioned `/eval` remain unimplemented.
 
 ---
 
@@ -441,7 +441,7 @@ The Python adapter ([`adapters/kag/knote_kag_adapter.py`](adapters/kag/knote_kag
 KNOTE_KAG_FAKE=1 go test ./...
 scripts/smoke_fake_mvp.sh
 
-# Real OpenSPG + OpenFGA integration smoke (see docs/permissioned-kag-real-smoke.md)
+# Real OpenSPG + OpenFGA integration smoke (see doc/kag/permissioned-kag-real-smoke.md)
 KNOTE_PERMISSIONED_GRAPH_REAL_SMOKE=1 \
 KNOTE_PYTHON=/path/to/openspg-kag-0.8-python \
 scripts/smoke_permissioned_graph_real.sh
@@ -469,12 +469,12 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 ## Documentation Map
 
-- [`doc/architecture.md`](doc/architecture.md) — Detailed pipeline internals, package topology, and security invariants
+- [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — Detailed pipeline internals, package topology, architecture decision records, and security invariants
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC model definition
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.5.0`)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Trunk-Based workflow, release cutting, and CI rules
 - [`AGENTS.md`](AGENTS.md) — Engineering invariants and package import boundaries (`tests/boundary/boundary_test.go`)
-- [`docs/permissioned-kag-operations.md`](docs/permissioned-kag-operations.md) · [`docs/permissioned-kag-acceptance.md`](docs/permissioned-kag-acceptance.md) · [`docs/permissioned-kag-real-smoke.md`](docs/permissioned-kag-real-smoke.md) — Operator runbook and KAG real-smoke guides
+- [`doc/kag/permissioned-kag-operations.md`](doc/kag/permissioned-kag-operations.md) · [`doc/kag/permissioned-kag-acceptance.md`](doc/kag/permissioned-kag-acceptance.md) · [`doc/kag/permissioned-kag-real-smoke.md`](doc/kag/permissioned-kag-real-smoke.md) — Operator runbook and KAG real-smoke guides
 
 ---
 

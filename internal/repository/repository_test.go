@@ -24,7 +24,6 @@ func TestRepositoryPackageImportBoundary(t *testing.T) {
 		"/internal/agent",
 		"/internal/knowledge",
 		"/internal/repository/local",
-		"/internal/repository/remote",
 	} {
 		if strings.Contains(string(out), forbidden) {
 			t.Fatalf("repository imports forbidden package %s:\n%s", forbidden, out)

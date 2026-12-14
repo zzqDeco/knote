@@ -9,7 +9,7 @@
 5. `internal/authz` owns OpenFGA 1.1 ReBAC checks and batch checks, full structural Catalog tuple projection (`ProjectCatalogStructuralTuples`), stateful delta Claim/structural tuple reconciliation (`StructuralReconcileState`), transactional per-batch tuple writes, atomic revision publishing, and epoch revocation lifecycle gates.
 6. `internal/catalog` owns deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe cross-platform projection storage.
 7. `internal/knowledge/versioned` owns versioned build/query/explain/eval/diff/commit/release/checkout orchestration and deterministic immutable bundle builds.
-8. `internal/repository` defines workspace/session/version contracts (including `SelectedArtifactPointerReader`); `internal/repository/local` implements them over atomic filesystem bundles, bundle GC (`PruneOldArtifactBundles`), and the Git CLI (`internal/repository/remote` remains an unimplemented skeleton).
+8. `internal/repository` defines workspace/session/version contracts (including `SelectedArtifactPointerReader`); `internal/repository/local` implements them over atomic filesystem bundles, bundle GC (`PruneOldArtifactBundles`), and the Git CLI.
 9. `internal/tui`, `internal/runtime`, `internal/runtime/eino`, and `internal/eino/tools` implement the optional interactive Bubble Tea workbench and Eino ADK agent bridge.
 10. `internal/knowledge/kag` and `adapters/kag` isolate the optional OpenSPG/KAG Python NDJSON subprocess bridge behind `knote`-owned artifact and security contracts.
 

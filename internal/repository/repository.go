@@ -9,7 +9,6 @@ import (
 )
 
 var (
-	ErrRemoteNotImplemented                 = errors.New("remote repository is not implemented")
 	ErrArtifactPublicationStaleBase         = errors.New("artifact publication base is stale")
 	ErrSessionAuthorizationEnvelopeNotFound = errors.New("session authorization envelope not found")
 )

@@ -244,7 +244,7 @@ changes the protected test oracle.
 
 After both mandatory deterministic gates pass, an operator may run the pinned
 public-synthetic OpenFGA + OpenSPG/KAG procedure in
-`docs/permissioned-kag-real-smoke.md`. Its service compatibility evidence is
+`doc/kag/permissioned-kag-real-smoke.md`. Its service compatibility evidence is
 useful, but a skip or unavailable Docker environment does not weaken the
 deterministic security gate, and a live pass does not compensate for a missing
 built-binary pass.
