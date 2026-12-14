@@ -409,7 +409,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 > - **单进程状态存储**：`ScopeManager` Epoch、缓存失效记录及限流令牌桶目前位于 `knote serve` 单进程内存内；多副本高可用部署需要接入 Redis / PostgreSQL 协调状态以同步 `/v1/admin/revoke`。
 > - **线上默认开启 BM25**：`knote serve` 默认运行预建倒排索引的纯 Go BM25 与 Claim 图谱遍历；`EmbeddingVectorScorer`（10,000 上限 FIFO 缓存）已就绪，离线构建向量持久化及线上默认混检接线仍在后续规划中。
 > - **单库 10,000 资源发现上限**：冷查询/未命中缓存的查询会对候选集执行并发 OpenFGA `BatchCheck`（单批 512 × 4 并发），耗时随单库资源数线性增长（2C2G 下 ~3k 资源约 `4.1s`）；后续将推进 Document 级 OpenFGA `ListObjects` 权限下推与增量 `knote build`。
-> - **暂未开放的能力**：`internal/repository/remote` 远程 GitOps 持久化与受权模式 `/eval` 仍处于待实现状态。
+> - **暂未开放的能力**：远程 GitOps 持久化与受权模式 `/eval` 仍处于待实现状态。
 
 ---
 
@@ -441,7 +441,7 @@ Python 适配器（[`adapters/kag/knote_kag_adapter.py`](adapters/kag/knote_kag_
 KNOTE_KAG_FAKE=1 go test ./...
 scripts/smoke_fake_mvp.sh
 
-# 真实 OpenSPG + OpenFGA 集成冒烟（见 docs/permissioned-kag-real-smoke.md）
+# 真实 OpenSPG + OpenFGA 集成冒烟（见 doc/kag/permissioned-kag-real-smoke.md）
 KNOTE_PERMISSIONED_GRAPH_REAL_SMOKE=1 \
 KNOTE_PYTHON=/path/to/openspg-kag-0.8-python \
 scripts/smoke_permissioned_graph_real.sh
@@ -469,12 +469,12 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 ## 文档索引
 
-- [`doc/architecture.md`](doc/architecture.md) — 详细检索流水线、模块拓扑与安全不变量
+- [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — 详细检索流水线、模块拓扑、架构决策记录与安全不变量
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC 权限模型定义
 - [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.5.0`）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 主干分支开发、PR 门禁与发版流程
 - [`AGENTS.md`](AGENTS.md) — 工程约束与包依赖边界（由 `tests/boundary/boundary_test.go` 强制校验）
-- [`docs/permissioned-kag-operations.md`](docs/permissioned-kag-operations.md) · [`docs/permissioned-kag-acceptance.md`](docs/permissioned-kag-acceptance.md) · [`docs/permissioned-kag-real-smoke.md`](docs/permissioned-kag-real-smoke.md) — 运维合约与 OpenSPG 联调文档
+- [`doc/kag/permissioned-kag-operations.md`](doc/kag/permissioned-kag-operations.md) · [`doc/kag/permissioned-kag-acceptance.md`](doc/kag/permissioned-kag-acceptance.md) · [`doc/kag/permissioned-kag-real-smoke.md`](doc/kag/permissioned-kag-real-smoke.md) — 运维合约与 OpenSPG 联调文档
 
 ---
 

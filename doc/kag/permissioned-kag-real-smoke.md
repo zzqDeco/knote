@@ -122,7 +122,7 @@ invoking environment. Do not retain shell traces or service logs containing it.
 
 `KNOTE_OPENFGA_API_URL` is a smoke-script orchestration variable. The real
 `cmd/knote` operator boundary uses `KNOTE_OPENFGA_ENDPOINT`; see
-`docs/permissioned-kag-operations.md` and do not silently substitute one for the
+`doc/kag/permissioned-kag-operations.md` and do not silently substitute one for the
 other.
 
 ## Troubleshooting without content or secrets

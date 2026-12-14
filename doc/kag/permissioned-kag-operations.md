@@ -1,6 +1,6 @@
 # Permissioned KAG Operations
 
-This guide applies to the opt-in real permissioned composition on `dev`. It
+This guide applies to the opt-in real permissioned KAG composition on `main`. It
 documents the operator and security contract exercised by issue #78; it is not
 a GitHub Release announcement. Deterministic fixture mode remains available for
 tests, but it is not the production composition described here.
@@ -222,4 +222,4 @@ Never troubleshoot permissioned mode with `set -x`, an environment dump, raw
 OpenFGA requests/responses, provider stdout/stderr, source/artifact bodies, model
 prompts, or session files. Use fixed error classes, aggregate counts, and the
 deterministic issue #78 acceptance paths in
-`docs/permissioned-kag-acceptance.md`.
+`doc/kag/permissioned-kag-acceptance.md`.
