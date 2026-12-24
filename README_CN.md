@@ -35,7 +35,7 @@
 | **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；带审计日志的 `/v1/admin/{refresh,revoke}` |
 | **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；预构建中英文分词作用域倒排 BM25；FIFO 有界可选 Vector RRF 融合（上限 `10,000`）；并发 OpenFGA `BatchCheck`；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
 | **结构化 ReBAC 对账** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、`document`、`entity`、`claim`）；`knote reconcile` 原子持久化本地状态（`.knote/openfga_structural_state.json`），文档删除时向 OpenFGA 真实删边，同时绝不改动人工/IdP 授予的 ACL（`member`、`viewer`、`editor`、`restricted`） |
-| **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；可选 Bubble Tea TUI（`knote tui`） |
+| **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；仅保留三个直接 Go 依赖（`openfga/go-sdk`、`yaml.v3`、`golang.org/x/sys`）的超精简单二进制 |
 
 ---
 
@@ -387,7 +387,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | `knote retrieve` | `--workspace`, `--query`（必填）, `--fake`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
 | `knote revoke` | `--endpoint`, `--resource`（逗号分隔）, `--retire`, `--refresh`, `--json` | 触发缓存 Epoch 失效、资源全局退役或线上热重载 |
 | `knote status` | `--workspace`, `--json` | 查看当前知识包就绪状态、作用域与 Git 状态 |
-| `knote tui` / `knote [flags]` | `--workspace`, `--resume`, `--version` | 启动可选 Bubble Tea 交互式工作台（兼容旧根参数） |
+| `knote version` / `knote --version` | — | 打印内嵌版本、提交 SHA 与构建时间元数据 |
 
 ---
 
@@ -412,23 +412,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 
 ---
 
-## 可选模式与开发者验证
-
-<details>
-<summary>可选 Bubble Tea TUI 工作台（<code>knote tui</code> / Eino ADK）</summary>
-
-```bash
-KNOTE_FAKE=1 \
-KNOTE_EINO_PROVIDER=openai-compatible \
-KNOTE_EINO_MODEL=<model> \
-KNOTE_EINO_API_KEY=<api-key> \
-KNOTE_EINO_BASE_URL=<openai-compatible-base-url> \
-./bin/knote tui --workspace tests/fixtures/basic-kb
-```
-
-TUI 内带副作用的命令（`/build`、`/commit`、`/release`、`/checkout`）会触发内嵌二次确认（`Enter`/`y` 确认，`n`/`Esc` 取消）。受权模式会话在 `.knote/sessions/`（POSIX `0700`/`0600`）附带 `.authorization.json` 水印信封并在 `/resume` 发生作用域漂移时 Fail-Closed；受权模式下 `/eval` 默认禁用。
-
-</details>
+## 开发者验证
 
 <details>
 <summary>本地 CI 验收矩阵与发布规范</summary>
