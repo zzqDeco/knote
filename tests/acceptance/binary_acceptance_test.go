@@ -607,6 +607,179 @@ func TestBuiltBinaryListObjectsPushdownEndToEnd(t *testing.T) {
 	}
 }
 
+func TestBuiltBinaryOfflineEmbeddingsAndHybridServeEndToEnd(t *testing.T) {
+	binPath := resolveAcceptanceBinary(t)
+	fga := newMockOpenFGAServer(t)
+	defer fga.Close()
+
+	// Mock OpenAI-compatible /v1/embeddings server returning deterministic 2D semantic vectors:
+	// - Alice's private doc + semantic query map to [1, 0] (zero lexical overlap with doc words!)
+	// - Shared doc maps to [0, 1]
+	const (
+		semanticModel = "mock-semantic-v1"
+		semanticQuery = "zxq_pure_semantic_trigger_no_bm25_overlap"
+	)
+	var (
+		embMu    sync.Mutex
+		embCalls [][]string
+	)
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/embeddings" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		embMu.Lock()
+		embCalls = append(embCalls, append([]string(nil), req.Input...))
+		embMu.Unlock()
+
+		data := make([]map[string]any, len(req.Input))
+		for i, text := range req.Input {
+			vec := []float64{0, 1}
+			if strings.Contains(text, aliceCanary) || strings.Contains(text, "Alice Private Note") || text == semanticQuery {
+				vec = []float64{1, 0}
+			}
+			data[i] = map[string]any{
+				"index":     i,
+				"embedding": vec,
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embedSrv.Close()
+
+	workspace := t.TempDir()
+	mustWriteFile(t, filepath.Join(workspace, "sources", "alice-secret.md"),
+		"# Alice Private Note\n\n"+aliceCanary+" confidential roadmap detail.\n")
+	mustWriteFile(t, filepath.Join(workspace, "sources", "shared-guide.md"),
+		"# Shared Engineering Guide\n\n"+sharedCanary+" team architecture handbook.\n")
+
+	embEnv := map[string]string{
+		"KNOTE_EMBEDDING_ENDPOINT": embedSrv.URL + "/v1/embeddings",
+		"KNOTE_EMBEDDING_MODEL":    semanticModel,
+	}
+
+	// 1. Cold build persists embeddings.jsonl inside the immutable bundle.
+	buildOut, buildErr, code := runBinary(t, binPath, []string{"build", "--workspace", workspace, "--json"}, embEnv, "")
+	if code != 0 {
+		t.Fatalf("knote build with embeddings failed code=%d stderr=%s", code, buildErr)
+	}
+	if !strings.Contains(buildOut, `"embeddings.jsonl"`) || !strings.Contains(buildOut, `"embedding_model": "`+semanticModel+`"`) {
+		t.Fatalf("build output missing embeddings.jsonl or model metadata: %s", buildOut)
+	}
+
+	// 2. Edit shared-guide.md and rebuild -> unchanged Alice doc digests are reused!
+	mustWriteFile(t, filepath.Join(workspace, "sources", "shared-guide.md"),
+		"# Shared Engineering Guide\n\n"+sharedCanary+" updated revision two.\n")
+	rebuildOut, rebuildErr, code := runBinary(t, binPath, []string{"build", "--workspace", workspace, "--json"}, embEnv, "")
+	if code != 0 {
+		t.Fatalf("incremental knote build failed code=%d stderr=%s", code, rebuildErr)
+	}
+	var rebuildRes versioned.BuildResult
+	if err := json.Unmarshal([]byte(rebuildOut), &rebuildRes); err != nil {
+		t.Fatalf("decode rebuild JSON: %v", err)
+	}
+	reusedFloat, _ := rebuildRes.BuildData["embedding_reused"].(float64)
+	if reusedFloat < 1 {
+		t.Fatalf("expected incremental build to reuse unchanged embeddings, build_data=%+v", rebuildRes.BuildData)
+	}
+
+	// 3. Reconcile & grant ACLs (Alice sees both, Bob sees only shared-guide).
+	fgaEnv := map[string]string{
+		"KNOTE_OPENFGA_ENDPOINT":  fga.URL(),
+		"KNOTE_OPENFGA_STORE_ID":  acceptanceStoreID,
+		"KNOTE_OPENFGA_MODEL_ID":  acceptanceModelID,
+		"KNOTE_OPENFGA_API_TOKEN": acceptanceOpenFGAToken,
+	}
+	if _, recErr, code := runBinary(t, binPath, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"}, fgaEnv, ""); code != 0 {
+		t.Fatalf("reconcile failed code=%d stderr=%s", code, recErr)
+	}
+	aliceDoc, sharedDoc := findPublishedDocs(t, workspace)
+	for _, tuple := range []authz.Tuple{
+		{User: "user:alice", Relation: authz.RelationMember, Object: "organization:acme"},
+		{User: "user:bob", Relation: authz.RelationMember, Object: "organization:acme"},
+		{User: "user:alice", Relation: authz.RelationViewer, Object: aliceDoc.AuthorizationObject},
+		{User: "user:alice", Relation: authz.RelationViewer, Object: sharedDoc.AuthorizationObject},
+		{User: "user:bob", Relation: authz.RelationViewer, Object: sharedDoc.AuthorizationObject},
+	} {
+		if err := fga.authorizer.AddTuple(tuple); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 4. Start `knote serve` with KNOTE_EMBEDDING_* enabled and reset embedder call log.
+	listenAddr := freeLocalAddr(t)
+	serveEnv := mergeEnv(mergeEnv(fgaEnv, embEnv), map[string]string{
+		"KNOTE_MCP_JWT_SECRET": acceptanceJWTSecret,
+		"KNOTE_ADMIN_TOKEN":    acceptanceAdminToken,
+	})
+	serveCmd := exec.Command(binPath, "serve", "--workspace", workspace, "--listen", listenAddr)
+	serveCmd.Env = buildEnvList(serveEnv)
+	var serveStderr bytes.Buffer
+	serveCmd.Stderr = &serveStderr
+	if err := serveCmd.Start(); err != nil {
+		t.Fatalf("start knote serve: %v", err)
+	}
+	t.Cleanup(func() {
+		if serveCmd.Process != nil {
+			_ = serveCmd.Process.Kill()
+			_, _ = serveCmd.Process.Wait()
+		}
+	})
+	baseURL := "http://" + listenAddr
+	waitForHealthz(t, baseURL, &serveStderr)
+
+	embMu.Lock()
+	embCalls = nil
+	embMu.Unlock()
+
+	aliceJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "alice", "identity_watermark": "wm_alice_emb", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	bobJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "bob", "identity_watermark": "wm_bob_emb", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+
+	// Alice sends a zero-lexical-overlap semantic query and receives Alice's doc via preloaded bundle vectors!
+	aliceResp := postMCP(t, baseURL+"/mcp", aliceJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": semanticQuery},
+		},
+	})
+	if !strings.Contains(aliceResp, aliceCanary) {
+		t.Fatalf("alice semantic MCP query omitted authorized doc: %s", aliceResp)
+	}
+	// Verify server made ONLY 1 embed call with ONLY the query string (0 document re-embeddings!).
+	embMu.Lock()
+	aliceEmbedCalls := append([][]string(nil), embCalls...)
+	embMu.Unlock()
+	if len(aliceEmbedCalls) != 1 || len(aliceEmbedCalls[0]) != 1 || aliceEmbedCalls[0][0] != semanticQuery {
+		t.Fatalf("expected 1 query-only embed call from preloaded bundle, got %+v", aliceEmbedCalls)
+	}
+
+	// Bob sending the exact same semantic query must NEVER see Alice's private canary.
+	bobResp := postMCP(t, baseURL+"/mcp", bobJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": semanticQuery},
+		},
+	})
+	if strings.Contains(bobResp, aliceCanary) {
+		t.Fatalf("bob semantic MCP query leaked alice private canary: %s", bobResp)
+	}
+}
+
 func findPublishedDocs(t *testing.T, workspace string) (catalog.ResourceMetadata, catalog.ResourceMetadata) {
 	t.Helper()
 	store := local.New(workspace)

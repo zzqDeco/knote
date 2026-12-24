@@ -64,13 +64,15 @@ type claimRow struct {
 }
 
 type verifiedBundleSnapshot struct {
-	projectionVersion string
-	allResources      []protocol.ResourceHandle
-	byResourceID      map[protocol.ResourceID]protocol.ResourceHandle
-	claims            []claimRow
-	textByID          map[protocol.ResourceID]string
-	docs              map[protocol.ResourceID]tokenizedDoc
-	postings          map[string][]protocol.ResourceID
+	projectionVersion  string
+	allResources       []protocol.ResourceHandle
+	byResourceID       map[protocol.ResourceID]protocol.ResourceHandle
+	claims             []claimRow
+	textByID           map[protocol.ResourceID]string
+	docs               map[protocol.ResourceID]tokenizedDoc
+	postings           map[string][]protocol.ResourceID
+	embeddingsModel    string
+	embeddingsByDigest map[protocol.ContentDigest][]float64
 }
 
 // New creates a pure-Go hybrid primitive backend.
@@ -159,7 +161,17 @@ func (e *Engine) Retrieve(ctx context.Context, req primitive.RetrieveRequest) (p
 	bm25Scores := scoreScopedBM25(req.Query, allowedIDs, snap.docs, snap.postings)
 	finalScores := bm25Scores
 	if e.vectorScorer != nil {
-		vectorScores, err := e.vectorScorer.Score(ctx, req.Query, req.AllowedResources, scopedTexts)
+		var (
+			vectorScores map[protocol.ResourceID]float64
+			err          error
+		)
+		if bundleScorer, ok := e.vectorScorer.(BundleVectorScorer); ok && len(snap.embeddingsByDigest) > 0 {
+			vectorScores, err = bundleScorer.ScoreWithPrecomputed(
+				ctx, req.Query, req.AllowedResources, scopedTexts, snap.embeddingsModel, snap.embeddingsByDigest,
+			)
+		} else {
+			vectorScores, err = e.vectorScorer.Score(ctx, req.Query, req.AllowedResources, scopedTexts)
+		}
 		if err != nil {
 			return primitive.RetrieveResult{}, fmt.Errorf("%w: vector scoring failed", primitive.ErrPrimitiveUnavailable)
 		}
@@ -595,14 +607,37 @@ func buildVerifiedBundleSnapshot(snapshot repository.SelectedArtifactBundle) (ve
 		}
 	}
 
+	var (
+		embeddingsModel    string
+		embeddingsByDigest map[protocol.ContentDigest][]float64
+	)
+	if rawEmbeddings, ok := snapshot.Files[protocol.EmbeddingsArtifactPath]; ok {
+		embeddingRecords, err := decodeJSONL[protocol.EmbeddingRecord](rawEmbeddings)
+		if err != nil {
+			return verifiedBundleSnapshot{}, fmt.Errorf("%w: decode embeddings", primitive.ErrInvalidGraphBinding)
+		}
+		if err := protocol.ValidateEmbeddingRecords(embeddingRecords); err != nil {
+			return verifiedBundleSnapshot{}, fmt.Errorf("%w: invalid embeddings", primitive.ErrInvalidGraphBinding)
+		}
+		if len(embeddingRecords) > 0 {
+			embeddingsModel = embeddingRecords[0].Model
+			embeddingsByDigest = make(map[protocol.ContentDigest][]float64, len(embeddingRecords))
+			for _, record := range embeddingRecords {
+				embeddingsByDigest[record.ContentDigest] = record.Vector
+			}
+		}
+	}
+
 	return verifiedBundleSnapshot{
-		projectionVersion: snapshot.Manifest.ProjectionVersion,
-		allResources:      allResources,
-		byResourceID:      byResourceID,
-		claims:            claims,
-		textByID:          textByID,
-		docs:              docs,
-		postings:          postings,
+		projectionVersion:  snapshot.Manifest.ProjectionVersion,
+		allResources:       allResources,
+		byResourceID:       byResourceID,
+		claims:             claims,
+		textByID:           textByID,
+		docs:               docs,
+		postings:           postings,
+		embeddingsModel:    embeddingsModel,
+		embeddingsByDigest: embeddingsByDigest,
 	}, nil
 }
 

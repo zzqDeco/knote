@@ -46,10 +46,11 @@ type serveOptions struct {
 }
 
 type serveRuntime struct {
-	HTTPHandler http.Handler
-	MCPHandler  *gateway.MCPHandler
-	StdioClaims gateway.PrincipalClaims
-	Backend     string
+	HTTPHandler    http.Handler
+	MCPHandler     *gateway.MCPHandler
+	StdioClaims    gateway.PrincipalClaims
+	Backend        string
+	EmbeddingModel string
 }
 
 func runServeCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -81,7 +82,11 @@ func runServeCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	srv := gateway.NewHTTPServer(opts.ListenAddr, rt.HTTPHandler)
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(stderr, "knote mcp gateway listening on %s (backend=%s)\n", opts.ListenAddr, rt.Backend)
+		if rt.EmbeddingModel != "" {
+			fmt.Fprintf(stderr, "knote mcp gateway listening on %s (backend=%s, vector_model=%s)\n", opts.ListenAddr, rt.Backend, rt.EmbeddingModel)
+		} else {
+			fmt.Fprintf(stderr, "knote mcp gateway listening on %s (backend=%s)\n", opts.ListenAddr, rt.Backend)
+		}
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -263,7 +268,14 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, fmt.Errorf("initialize OpenFGA authorizer: %w", err)
 	}
 
-	primitiveBackend, err := hybrid.New(hybrid.Options{Reader: repo})
+	vectorScorer, embeddingModel, err := loadOptionalVectorScorer()
+	if err != nil {
+		return nil, fmt.Errorf("configure embedding vector scorer: %w", err)
+	}
+	primitiveBackend, err := hybrid.New(hybrid.Options{
+		Reader:       repo,
+		VectorScorer: vectorScorer,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize hybrid engine: %w", err)
 	}
@@ -315,10 +327,11 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 
 	return &serveRuntime{
-		HTTPHandler: httpHandler,
-		MCPHandler:  mcpHandler,
-		StdioClaims: stdioClaims,
-		Backend:     backendName,
+		HTTPHandler:    httpHandler,
+		MCPHandler:     mcpHandler,
+		StdioClaims:    stdioClaims,
+		Backend:        backendName,
+		EmbeddingModel: embeddingModel,
 	}, nil
 }
 
