@@ -2,7 +2,7 @@
 
 `knote` is an online MCP-first permissioned knowledge foundation and local CLI control plane delivered as a single static Go binary (`CGO_ENABLED=0`):
 
-1. `cmd/knote` dispatches CLI subcommands (`serve`, `build`, `retrieve`, `reconcile`, `revoke`, `status`, `tui`) while keeping legacy root flag compatibility, and wires storage, authorization, retrieval, and optional Eino runtime dependencies.
+1. `cmd/knote` dispatches CLI subcommands (`serve`, `build`, `retrieve`, `reconcile`, `revoke`, `status`, `version`) while keeping `--version` / `--help` root compatibility, and wires storage, authorization, retrieval, and gateway dependencies.
 2. `internal/gateway` owns the online Streamable HTTP & stdio MCP (`2025-03-26`) server, per-request HS256 Bearer JWT, OIDC/JWKS (`RS256` / `ES256`) and static stdio authenticators, bounded per-principal rate limiting (`PrincipalRateLimiter`), HTTP concurrency gating, strict-schema tool decoding, server-side `ScopeManager` (atomic revisions + epoch revocation/refresh), content-free admin audit emission (`AdminAuditEvent`), and `/healthz` + `/v1/admin/*` endpoints.
 3. `internal/knowledge/primitive` defines the neutral retrieval, expansion, generation, and citation contract (`primitive.Backend`, error sentinels, request/result/path types) shared across `authorized`, `hybrid`, and `gateway`.
 4. `internal/knowledge/authorized` owns the fail-closed pre-ranking authorization pipeline, paginated discovery up to 10,000 resources, parallel OpenFGA `BatchCheck`, bounded per-hop Claim traversal, Evidence-First `RetrieveEvidence` API, pointer-keyed O(1) manifest-verified bundle caching, epoch-rotated & TTL-bounded `QueryCache`, citation re-verification, and derived-artifact access checks.
@@ -11,7 +11,6 @@
 7. `internal/catalog` owns deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe cross-platform projection storage.
 8. `internal/knowledge/versioned` owns pure-Go `ModeNative` versioned build/query/explain/eval/diff/commit/release/checkout orchestration and deterministic immutable bundle builds.
 9. `internal/repository` defines workspace/session/version contracts (including `SelectedArtifactPointerReader`); `internal/repository/local` implements them over atomic filesystem bundles, bundle GC (`PruneOldArtifactBundles`), and the Git CLI.
-10. `internal/tui`, `internal/runtime`, `internal/runtime/eino`, and `internal/eino/tools` implement the optional interactive Bubble Tea workbench and Eino ADK agent bridge.
 
 ## Dependency Flow
 
@@ -22,13 +21,7 @@ flowchart LR
   CLI --> Authz["internal/authz"]
   CLI --> Gateway
   CLI --> Hybrid
-  TUI["internal/tui (optional)"] --> Runtime["internal/runtime"]
-  Runtime --> EinoRunner["internal/runtime/eino"]
-  Runtime --> EinoTools["internal/eino/tools"]
-  Runtime --> RepoIf["internal/repository interfaces"]
-  EinoRunner --> EinoTools
-  EinoTools --> Versioned
-  EinoTools -. "permissioned" .-> Authorized["internal/knowledge/authorized"]
+  CLI --> Authorized["internal/knowledge/authorized"]
   Gateway --> Authorized
   Gateway --> Authz
   Gateway --> Primitive["internal/knowledge/primitive"]
@@ -37,14 +30,14 @@ flowchart LR
   Authorized --> Primitive
   Hybrid["internal/knowledge/hybrid"] --> Primitive
   Versioned --> Catalog
-  Versioned --> RepoIf
+  Versioned --> RepoIf["internal/repository interfaces"]
   Catalog --> RepoIf
   RepoIf -. "implemented by" .-> Local["internal/repository/local"]
   Local --> Artifacts["artifacts/bundles/ & .knote/"]
   Local --> Git["Git CLI"]
 ```
 
-Package import invariants across `internal/tui`, `internal/runtime`, `internal/runtime/eino`, `internal/knowledge/primitive`, `internal/knowledge/versioned`, `internal/knowledge/hybrid`, `internal/knowledge/authorized`, `internal/knowledge/authorized/fixture`, and `internal/gateway` (plus removal of legacy `internal/agent`, `internal/knowledge/kag`, and `adapters/`) are continuously enforced by `tests/boundary/boundary_test.go`.
+Package import invariants across `internal/knowledge/primitive`, `internal/knowledge/versioned`, `internal/knowledge/hybrid`, `internal/knowledge/authorized`, `internal/knowledge/authorized/fixture`, and `internal/gateway` (plus permanent removal of legacy `internal/agent`, `internal/knowledge/kag`, `adapters/`, `internal/tui`, `internal/runtime`, `internal/eino`, and `tests/eino_tools`) are continuously enforced by `tests/boundary/boundary_test.go`.
 
 ## Gateway And Identity Boundary
 
@@ -74,8 +67,8 @@ On the query hot path, `internal/knowledge/authorized.Service` executes:
 
 `QueryCache` tracks per-resource invalidations within a monotonic `Epoch` generation (`maxInvalidations = 10_000`) and rotates epochs (`RotateEpoch`) when hitting the tombstone cap, refreshing scopes (`/v1/admin/refresh`), or revoking resources (`/v1/admin/revoke`), eliminating global 10k-revocation lockouts while failing closed all in-flight operations started in prior epochs.
 
-## Local Repository, TUI, And Release Governance
+## Local Repository And Release Governance
 
-`internal/repository/local` persists sessions (`0700`/`0600` on POSIX), config, evals, and atomic artifact bundles, using `git status --porcelain=v1 -z` for runtime-path-aware dirtiness detection. Optional Eino/TUI mode supports `KNOTE_FAKE=1` purely in memory via `fixture.NewFakeBackend()` without mutating `.knote/config.yaml`, protects interactive mutations via runtime confirmation gates, and rejects unpermissioned `/eval`.
+`internal/repository/local` persists workspace config, evals, and atomic artifact bundles (`0700`/`0600` on POSIX where applicable), using `git status --porcelain=v1 -z` for runtime-path-aware dirtiness detection. Offline CLI testing (`knote retrieve --fake` or `KNOTE_FAKE=1`) runs purely in memory via `fixture.NewFakeBackend()` without mutating workspace files.
 
 Repository branching follows Trunk-Based Development targeting `main`, with releases cut exclusively by pushing a new immutable `release/vMAJOR.MINOR.PATCH` branch from verified `main` (see `CONTRIBUTING.md`).

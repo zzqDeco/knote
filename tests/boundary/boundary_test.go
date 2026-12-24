@@ -10,7 +10,37 @@ import (
 
 func TestDirectAgentPackageRemoved(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repoRoot(), "internal", "agent")); !os.IsNotExist(err) {
-		t.Fatalf("internal/agent should not exist in Eino-only runtime, stat err=%v", err)
+		t.Fatalf("internal/agent should not exist in pure-Go knote, stat err=%v", err)
+	}
+}
+
+func TestTUIAndEinoRemoved(t *testing.T) {
+	for _, rel := range []string{
+		filepath.Join("internal", "tui"),
+		filepath.Join("internal", "runtime"),
+		filepath.Join("internal", "runtime", "eino"),
+		filepath.Join("internal", "eino"),
+		filepath.Join("tests", "eino_tools"),
+	} {
+		if _, err := os.Stat(filepath.Join(repoRoot(), rel)); !os.IsNotExist(err) {
+			t.Fatalf("%s must remain removed in MCP-first pure-Go knote, stat err=%v", rel, err)
+		}
+	}
+
+	goModBytes, err := os.ReadFile(filepath.Join(repoRoot(), "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	goMod := string(goModBytes)
+	for _, forbiddenDep := range []string{
+		"github.com/charmbracelet/bubbletea",
+		"github.com/charmbracelet/bubbles",
+		"github.com/charmbracelet/lipgloss",
+		"github.com/cloudwego/eino",
+	} {
+		if strings.Contains(goMod, forbiddenDep) {
+			t.Fatalf("go.mod must not depend on removed TUI/Eino module %s", forbiddenDep)
+		}
 	}
 }
 
@@ -41,63 +71,6 @@ func TestVersionedKnowledgePackageImportBoundary(t *testing.T) {
 	} {
 		if strings.Contains(string(out), forbidden) {
 			t.Fatalf("versioned knowledge imports forbidden package %s:\n%s", forbidden, out)
-		}
-	}
-}
-
-func TestRuntimePackageImportBoundary(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/runtime")
-	cmd.Dir = repoRoot()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list runtime imports: %v", err)
-	}
-	for _, forbidden := range []string{
-		"/internal/agent",
-		"/internal/tui",
-		"/internal/knowledge/" + "kag",
-		"/internal/repository/" + "local",
-		"/internal/" + "kag",
-	} {
-		if strings.Contains(string(out), forbidden) {
-			t.Fatalf("runtime imports forbidden package %s:\n%s", forbidden, out)
-		}
-	}
-}
-
-func TestRuntimeEinoPackageImportBoundary(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/runtime/eino")
-	cmd.Dir = repoRoot()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list runtime/eino imports: %v", err)
-	}
-	for _, forbidden := range []string{
-		"/internal/tui",
-		"/internal/agent",
-		"/internal/knowledge/" + "kag",
-		"/internal/repository/" + "local",
-	} {
-		if strings.Contains(string(out), forbidden) {
-			t.Fatalf("runtime/eino imports forbidden package %s:\n%s", forbidden, out)
-		}
-	}
-}
-
-func TestTUIPackageImportBoundary(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/tui")
-	cmd.Dir = repoRoot()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list tui imports: %v", err)
-	}
-	for _, forbidden := range []string{
-		"/internal/agent",
-		"/internal/knowledge",
-		"/internal/repository",
-	} {
-		if strings.Contains(string(out), forbidden) {
-			t.Fatalf("tui imports forbidden package %s:\n%s", forbidden, out)
 		}
 	}
 }

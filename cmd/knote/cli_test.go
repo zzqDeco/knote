@@ -37,6 +37,24 @@ func TestCLIVersionAndUnknownCommandCompatibility(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
+	if code := runCLI(nil, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("empty args exit code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "knote serve") || strings.Contains(stdout.String(), "knote tui") {
+		t.Fatalf("unexpected usage output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"tui"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("removed tui command exit code=%d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "unknown command") {
+		t.Fatalf("expected unknown command message for tui, got %q", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
 	if code := runCLI([]string{"does-not-exist"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
 		t.Fatalf("unknown command exit code=%d, want 2", code)
 	}
@@ -45,8 +63,37 @@ func TestCLIVersionAndUnknownCommandCompatibility(t *testing.T) {
 	}
 }
 
+func TestPermissionedFixturePrincipalAndTelemetryPathValidation(t *testing.T) {
+	clearKnoteEnv(t)
+
+	principal, err := permissionedFixturePrincipal()
+	if err != nil || principal != "alice" {
+		t.Fatalf("default principal = %q, %v; want alice", principal, err)
+	}
+	t.Setenv(permissionedPrincipalEnv, "bob")
+	principal, err = permissionedFixturePrincipal()
+	if err != nil || principal != "bob" {
+		t.Fatalf("configured principal = %q, %v; want bob", principal, err)
+	}
+	t.Setenv(permissionedPrincipalEnv, "mallory")
+	if _, err := permissionedFixturePrincipal(); err == nil || !strings.Contains(err.Error(), permissionedPrincipalEnv) {
+		t.Fatalf("unknown principal should fail closed, got %v", err)
+	}
+
+	absTelemetry := filepath.Join(t.TempDir(), "telemetry.jsonl")
+	t.Setenv(permissionedTelemetryPathEnv, absTelemetry)
+	gotPath, err := optionalPermissionedTelemetryPath()
+	if err != nil || gotPath != absTelemetry {
+		t.Fatalf("absolute telemetry path = (%q, %v), want (%q, nil)", gotPath, err, absTelemetry)
+	}
+	t.Setenv(permissionedTelemetryPathEnv, "relative/telemetry.jsonl")
+	if _, err := optionalPermissionedTelemetryPath(); err == nil || !strings.Contains(err.Error(), permissionedTelemetryPathEnv) {
+		t.Fatalf("relative telemetry path should fail closed, got %v", err)
+	}
+}
+
 func TestCLIBuildStatusAndReconcileDryRunZeroPython(t *testing.T) {
-	clearEinoEnv(t)
+	clearKnoteEnv(t)
 
 	workspace := t.TempDir()
 	emptyWS := t.TempDir()
@@ -145,7 +192,7 @@ func TestCLIBuildStatusAndReconcileDryRunZeroPython(t *testing.T) {
 }
 
 func TestCLIRetrieveFakeEvidenceOnly(t *testing.T) {
-	clearEinoEnv(t)
+	clearKnoteEnv(t)
 	t.Setenv(permissionedPrincipalEnv, "alice")
 
 	workspace := t.TempDir()
@@ -169,7 +216,7 @@ func TestCLIRetrieveFakeEvidenceOnly(t *testing.T) {
 }
 
 func TestCLIRevokeAndRefreshAdminClient(t *testing.T) {
-	clearEinoEnv(t)
+	clearKnoteEnv(t)
 	const adminSecret = "test-cli-admin-token"
 	const resID = "res_00000000000000000000000000000001"
 
@@ -222,7 +269,7 @@ func TestCLIRevokeAndRefreshAdminClient(t *testing.T) {
 }
 
 func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
-	clearEinoEnv(t)
+	clearKnoteEnv(t)
 	t.Setenv(mcpJWTSecretEnv, "")
 	t.Setenv(adminTokenEnv, "")
 
@@ -290,7 +337,7 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 }
 
 func TestCLIReconcilePersistsStateAndPlansDeltaDeletes(t *testing.T) {
-	clearEinoEnv(t)
+	clearKnoteEnv(t)
 
 	const (
 		testStoreID = "01GXSA8YR785C4FYS3C0RTG7B1"
@@ -511,7 +558,7 @@ func TestCLIReconcilePersistsStateAndPlansDeltaDeletes(t *testing.T) {
 }
 
 func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.T) {
-	clearEinoEnv(t)
+	clearKnoteEnv(t)
 
 	workspace := t.TempDir()
 
@@ -628,4 +675,28 @@ func countNonHiddenBundleDirs(t *testing.T, bundlesDir string) int {
 		}
 	}
 	return count
+}
+
+func clearKnoteEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		permissionedFakeEnv,
+		permissionedPrincipalEnv,
+		permissionedIdentityWatermarkEnv,
+		openFGAEndpointEnv,
+		openFGAStoreIDEnv,
+		openFGAModelIDEnv,
+		openFGATimeoutEnv,
+		openFGAConsistencyEnv,
+		permissionedTelemetryPathEnv,
+		mcpJWTSecretEnv,
+		mcpJWKSURLEnv,
+		mcpJWTIssuerEnv,
+		mcpJWTAudienceEnv,
+		adminTokenEnv,
+		adminAuditPathEnv,
+		authz.APITokenEnv,
+	} {
+		t.Setenv(name, "")
+	}
 }
