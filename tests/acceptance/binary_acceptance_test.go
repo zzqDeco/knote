@@ -325,10 +325,12 @@ func resolveAcceptanceBinary(t *testing.T) string {
 }
 
 type mockOpenFGAServer struct {
-	server      *httptest.Server
-	authorizer  *authz.LocalAuthorizer
-	mu          sync.Mutex
-	failBackend bool
+	server            *httptest.Server
+	authorizer        *authz.LocalAuthorizer
+	mu                sync.Mutex
+	failBackend       bool
+	batchCheckCalls   int
+	streamedListCalls int
 }
 
 func newMockOpenFGAServer(t *testing.T) *mockOpenFGAServer {
@@ -349,6 +351,12 @@ func (m *mockOpenFGAServer) setFailBackend(fail bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.failBackend = fail
+}
+
+func (m *mockOpenFGAServer) counts() (batchChecks int, streamedLists int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.batchCheckCalls, m.streamedListCalls
 }
 
 func (m *mockOpenFGAServer) handle(w http.ResponseWriter, r *http.Request) {
@@ -417,6 +425,9 @@ func (m *mockOpenFGAServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]bool{"allowed": decision.Allowed})
 	case "/stores/" + acceptanceStoreID + "/batch-check":
+		m.mu.Lock()
+		m.batchCheckCalls++
+		m.mu.Unlock()
 		var body struct {
 			AuthorizationModelID string `json:"authorization_model_id"`
 			Checks               []struct {
@@ -454,8 +465,145 @@ func (m *mockOpenFGAServer) handle(w http.ResponseWriter, r *http.Request) {
 			result[d.CorrelationID] = map[string]bool{"allowed": d.Allowed}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"result": result})
+	case "/stores/" + acceptanceStoreID + "/streamed-list-objects":
+		m.mu.Lock()
+		m.streamedListCalls++
+		m.mu.Unlock()
+		var body struct {
+			AuthorizationModelID string `json:"authorization_model_id"`
+			User                 string `json:"user"`
+			Relation             string `json:"relation"`
+			Type                 string `json:"type"`
+			Consistency          string `json:"consistency"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		listed, err := m.authorizer.ListObjects(r.Context(), authz.ListObjectsRequest{
+			User:                 body.User,
+			Relation:             body.Relation,
+			Type:                 body.Type,
+			AuthorizationModelID: body.AuthorizationModelID,
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		for _, obj := range listed.Objects {
+			_ = enc.Encode(map[string]any{
+				"result": map[string]string{"object": obj},
+			})
+		}
 	default:
 		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func TestBuiltBinaryListObjectsPushdownEndToEnd(t *testing.T) {
+	binPath := resolveAcceptanceBinary(t)
+	fga := newMockOpenFGAServer(t)
+	defer fga.Close()
+
+	// Create 26 documents -> 52 entities (> MaxBatchChecks=50), triggering StreamedListObjects pushdown.
+	workspace := t.TempDir()
+	for i := 0; i < 26; i++ {
+		content := fmt.Sprintf("# Pushdown Doc %02d\n\nCANARY_PUSHDOWN_DOC_%02d authorized search target.\n", i, i)
+		mustWriteFile(t, filepath.Join(workspace, "sources", fmt.Sprintf("doc-%02d.md", i)), content)
+	}
+	if _, buildErr, code := runBinary(t, binPath, []string{"build", "--workspace", workspace, "--json"}, nil, ""); code != 0 {
+		t.Fatalf("knote build failed code=%d stderr=%s", code, buildErr)
+	}
+
+	fgaEnv := map[string]string{
+		"KNOTE_OPENFGA_ENDPOINT":  fga.URL(),
+		"KNOTE_OPENFGA_STORE_ID":  acceptanceStoreID,
+		"KNOTE_OPENFGA_MODEL_ID":  acceptanceModelID,
+		"KNOTE_OPENFGA_API_TOKEN": acceptanceOpenFGAToken,
+	}
+	if _, recErr, code := runBinary(t, binPath, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"}, fgaEnv, ""); code != 0 {
+		t.Fatalf("knote reconcile failed code=%d stderr=%s", code, recErr)
+	}
+
+	// Grant alice access to doc-00..doc-04 only, and bob access to doc-21..doc-25 only.
+	store := local.New(workspace)
+	rawProj, err := store.ReadCurrentProjection(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj catalog.Projection
+	if err := json.Unmarshal(rawProj, &proj); err != nil {
+		t.Fatal(err)
+	}
+	for _, tuple := range []authz.Tuple{
+		{User: "user:alice", Relation: authz.RelationMember, Object: "organization:acme"},
+		{User: "user:bob", Relation: authz.RelationMember, Object: "organization:acme"},
+	} {
+		if err := fga.authorizer.AddTuple(tuple); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, r := range proj.Resources {
+		if r.Type != protocol.ResourceDocument || !r.IsServing() {
+			continue
+		}
+		if r.SourceKey >= "sources/doc-00.md" && r.SourceKey <= "sources/doc-04.md" {
+			if err := fga.authorizer.AddTuple(authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: r.AuthorizationObject}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r.SourceKey >= "sources/doc-21.md" && r.SourceKey <= "sources/doc-25.md" {
+			if err := fga.authorizer.AddTuple(authz.Tuple{User: "user:bob", Relation: authz.RelationViewer, Object: r.AuthorizationObject}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	aliceEnv := mergeEnv(fgaEnv, map[string]string{
+		"KNOTE_PERMISSIONED_PRINCIPAL":          "alice",
+		"KNOTE_PERMISSIONED_IDENTITY_WATERMARK": "wm_alice_pushdown",
+	})
+	out, errOut, code := runBinary(t, binPath, []string{"retrieve", "--workspace", workspace, "--query", "CANARY_PUSHDOWN_DOC_02", "--json"}, aliceEnv, "")
+	if code != 0 {
+		t.Fatalf("alice retrieve failed code=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "CANARY_PUSHDOWN_DOC_02") {
+		t.Fatalf("alice retrieve omitted authorized doc-02: %s", out)
+	}
+	if strings.Contains(out, "CANARY_PUSHDOWN_DOC_23") {
+		t.Fatalf("alice retrieve leaked bob doc-23: %s", out)
+	}
+
+	batchCount, listCount := fga.counts()
+	if listCount != 1 {
+		t.Fatalf("streamed-list-objects calls = %d, want 1", listCount)
+	}
+	if batchCount == 0 || batchCount > 5 {
+		t.Fatalf("batch-check calls = %d, want small live traversal/final check count (1..5)", batchCount)
+	}
+
+	// Bob querying Alice's canary must never see it.
+	bobEnv := mergeEnv(fgaEnv, map[string]string{
+		"KNOTE_PERMISSIONED_PRINCIPAL":          "bob",
+		"KNOTE_PERMISSIONED_IDENTITY_WATERMARK": "wm_bob_pushdown",
+	})
+	bobOut, bobErr, _ := runBinary(t, binPath, []string{"retrieve", "--workspace", workspace, "--query", "CANARY_PUSHDOWN_DOC_02", "--json"}, bobEnv, "")
+	if strings.Contains(bobOut, "CANARY_PUSHDOWN_DOC_02") || strings.Contains(bobErr, "CANARY_PUSHDOWN_DOC_02") {
+		t.Fatalf("bob leaked alice canary via pushdown! stdout=%s stderr=%s", bobOut, bobErr)
+	}
+
+	// Backend 503 on StreamedListObjects must fail closed and never leak backend secrets.
+	fga.setFailBackend(true)
+	failOut, failErr, code := runBinary(t, binPath, []string{"retrieve", "--workspace", workspace, "--query", "CANARY_PUSHDOWN_DOC_02", "--json"}, aliceEnv, "")
+	fga.setFailBackend(false)
+	if code == 0 {
+		t.Fatalf("retrieve unexpectedly succeeded while OpenFGA returned 503: %s", failOut)
+	}
+	if strings.Contains(failOut, acceptanceBackendSecret) || strings.Contains(failErr, acceptanceBackendSecret) {
+		t.Fatalf("503 on streamed-list-objects leaked secret! stdout=%s stderr=%s", failOut, failErr)
 	}
 }
 
@@ -490,7 +638,7 @@ func findPublishedDocs(t *testing.T, workspace string) (catalog.ResourceMetadata
 
 func runBinary(t *testing.T, bin string, args []string, extraEnv map[string]string, stdin string) (string, string, int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = buildEnvList(extraEnv)

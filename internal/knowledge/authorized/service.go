@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -45,27 +46,31 @@ type Options struct {
 	RetrieveLimit         int
 	EvidenceLimit         int
 	ExpandLimit           int
-	MaxDiscoveryResources int
-	EvidenceCacheTTL      time.Duration
-	Now                   func() time.Time
-	Telemetry             telemetry.Sink
+	MaxDiscoveryResources      int
+	EvidenceCacheTTL           time.Duration
+	DisableListObjectsPushdown bool
+	ListObjectsThreshold       int
+	Now                        func() time.Time
+	Telemetry                  telemetry.Sink
 }
 
 type Service struct {
-	backend               primitive.Backend
-	authorizer            authz.BatchChecker
-	loader                EvidenceLoader
-	cache                 *QueryCache
-	retrieverVersion      string
-	promptVersion         string
-	retrieveLimit         int
-	evidenceLimit         int
-	maxDiscoveryResources int
-	evidenceCacheTTL      time.Duration
-	traversal             traversalConfig
-	traversalDigest       traversalPlanDigest
-	now                   func() time.Time
-	telemetry             telemetry.Sink
+	backend                    primitive.Backend
+	authorizer                 authz.BatchChecker
+	loader                     EvidenceLoader
+	cache                      *QueryCache
+	retrieverVersion           string
+	promptVersion              string
+	retrieveLimit              int
+	evidenceLimit              int
+	maxDiscoveryResources      int
+	evidenceCacheTTL           time.Duration
+	disableListObjectsPushdown bool
+	listObjectsThreshold       int
+	traversal                  traversalConfig
+	traversalDigest            traversalPlanDigest
+	now                        func() time.Time
+	telemetry                  telemetry.Sink
 }
 
 type QueryResult struct {
@@ -134,6 +139,13 @@ func New(options Options) (*Service, error) {
 	if maxDiscovery < 1 || maxDiscovery > primitive.MaxRetrieveAllowedResources {
 		return nil, fmt.Errorf("max_discovery_resources must be between 1 and %d", primitive.MaxRetrieveAllowedResources)
 	}
+	if options.ListObjectsThreshold < 0 {
+		return nil, fmt.Errorf("list_objects_threshold must be non-negative")
+	}
+	listObjectsThreshold := options.ListObjectsThreshold
+	if listObjectsThreshold == 0 {
+		listObjectsThreshold = authz.MaxBatchChecks
+	}
 	traversal, traversalDigest, err := normalizeTraversalConfig(options.Traversal)
 	if err != nil {
 		return nil, err
@@ -152,9 +164,11 @@ func New(options Options) (*Service, error) {
 		backend: options.Backend, authorizer: options.Authorizer, loader: options.Loader, cache: options.Cache,
 		retrieverVersion: options.RetrieverVersion, promptVersion: options.PromptVersion,
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
-		maxDiscoveryResources: maxDiscovery,
-		evidenceCacheTTL:      evidenceCacheTTL,
-		traversal:             traversal, traversalDigest: traversalDigest,
+		maxDiscoveryResources:      maxDiscovery,
+		evidenceCacheTTL:           evidenceCacheTTL,
+		disableListObjectsPushdown: options.DisableListObjectsPushdown,
+		listObjectsThreshold:       listObjectsThreshold,
+		traversal:                  traversal, traversalDigest: traversalDigest,
 		now: options.Now, telemetry: options.Telemetry,
 	}, nil
 }
@@ -771,9 +785,7 @@ func (s *Service) discoverAuthorizedResources(
 		if err := budget.addResources(allDiscovered); err != nil {
 			return nil, err
 		}
-		checks, err := s.checkTraversalResources(
-			ctx, authorization, "tr-discover", allDiscovered, budget,
-		)
+		checks, err := s.authorizeDiscoveredTraversal(ctx, authorization, allDiscovered, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -790,8 +802,255 @@ func (s *Service) discoverAuthorizedResources(
 		return allowed, nil
 	}
 
-	candidates := make([]primitive.CandidateHandle, len(allDiscovered))
-	for index, resource := range allDiscovered {
+	return s.authorizeDiscoveredDirect(ctx, authorization, allDiscovered)
+}
+
+func listObjectsEligibleType(authorizationID string) (string, bool) {
+	typeName, id, ok := strings.Cut(authorizationID, ":")
+	if !ok || id == "" || id == "*" {
+		return "", false
+	}
+	switch typeName {
+	case authz.TypeDocument, authz.TypeEntity, authz.TypeClaim:
+		return typeName, true
+	default:
+		return "", false
+	}
+}
+
+type discoveryTypePartition struct {
+	pushdownTypes  []string
+	byType         map[string][]protocol.ResourceHandle
+	uniqueByType   map[string][]string
+	fallbackHandle []protocol.ResourceHandle
+}
+
+func partitionDiscoveryByObjectType(
+	resources []protocol.ResourceHandle,
+	threshold int,
+) discoveryTypePartition {
+	byType := make(map[string][]protocol.ResourceHandle)
+	seenByType := make(map[string]map[string]struct{})
+	uniqueByType := make(map[string][]string)
+	var nonPushdown []protocol.ResourceHandle
+
+	for _, resource := range resources {
+		objType, eligible := listObjectsEligibleType(resource.AuthorizationID)
+		if !eligible {
+			nonPushdown = append(nonPushdown, resource)
+			continue
+		}
+		byType[objType] = append(byType[objType], resource)
+		seen := seenByType[objType]
+		if seen == nil {
+			seen = make(map[string]struct{})
+			seenByType[objType] = seen
+		}
+		if _, dup := seen[resource.AuthorizationID]; !dup {
+			seen[resource.AuthorizationID] = struct{}{}
+			uniqueByType[objType] = append(uniqueByType[objType], resource.AuthorizationID)
+		}
+	}
+
+	var pushdownTypes []string
+	fallback := append([]protocol.ResourceHandle(nil), nonPushdown...)
+	for objType, unique := range uniqueByType {
+		if len(unique) > threshold {
+			pushdownTypes = append(pushdownTypes, objType)
+		} else {
+			fallback = append(fallback, byType[objType]...)
+		}
+	}
+	sort.Strings(pushdownTypes)
+	return discoveryTypePartition{
+		pushdownTypes:  pushdownTypes,
+		byType:         byType,
+		uniqueByType:   uniqueByType,
+		fallbackHandle: fallback,
+	}
+}
+
+func (s *Service) authorizeDiscoveredTraversal(
+	ctx context.Context,
+	authorization protocol.AuthorizationContext,
+	resources []protocol.ResourceHandle,
+	budget *traversalBudget,
+) (map[string]objectCheck, error) {
+	lister, ok := s.authorizer.(authz.ObjectLister)
+	if !ok || s.disableListObjectsPushdown {
+		return s.checkTraversalResources(ctx, authorization, "tr-discover", resources, budget)
+	}
+	for _, resource := range resources {
+		if err := resource.ValidateFor(authorization); err != nil {
+			return nil, errInvalidTraversalResponse
+		}
+	}
+	partition := partitionDiscoveryByObjectType(resources, s.listObjectsThreshold)
+	if len(partition.pushdownTypes) == 0 {
+		return s.checkTraversalResources(ctx, authorization, "tr-discover", resources, budget)
+	}
+	consistency, err := canonicalConsistency(authorization.Consistency)
+	if err != nil {
+		return nil, errInvalidTraversalResponse
+	}
+
+	checks := make(map[string]objectCheck, len(resources))
+	fallback := append([]protocol.ResourceHandle(nil), partition.fallbackHandle...)
+	for _, objType := range partition.pushdownTypes {
+		if err := budget.reserveBatchCheck(); err != nil {
+			return nil, err
+		}
+		startedAt := budget.now().UTC()
+		listed, callErr := lister.ListObjects(ctx, authz.ListObjectsRequest{
+			User:                 "user:" + authorization.PrincipalID,
+			Relation:             authz.RelationCanView,
+			Type:                 objType,
+			AuthorizationModelID: authorization.AuthorizationModelID,
+			Consistency:          consistency,
+			MaxObjects:           authz.DefaultMaxListObjects,
+		})
+		budget.recordBatchCheckLatency(startedAt)
+		if err := budget.check(); err != nil {
+			return nil, err
+		}
+		if errors.Is(callErr, authz.ErrUnsupported) || (callErr == nil && listed.Truncated) {
+			fallback = append(fallback, partition.byType[objType]...)
+			continue
+		}
+		if callErr != nil {
+			if errors.Is(callErr, authz.ErrInvalidRequest) || errors.Is(callErr, authz.ErrModelMismatch) {
+				return nil, errInvalidTraversalResponse
+			}
+			budget.recordBatchCheckFailure()
+			continue
+		}
+		if listed.AuthorizationModelID != authorization.AuthorizationModelID {
+			budget.recordBatchCheckFailure()
+			continue
+		}
+		allowedSet := make(map[string]struct{}, len(listed.Objects))
+		prefix := objType + ":"
+		malformed := false
+		for _, obj := range listed.Objects {
+			if !strings.HasPrefix(obj, prefix) {
+				malformed = true
+				break
+			}
+			allowedSet[obj] = struct{}{}
+		}
+		if malformed {
+			budget.recordBatchCheckFailure()
+			continue
+		}
+		for _, authID := range partition.uniqueByType[objType] {
+			if _, ok := allowedSet[authID]; ok {
+				checks[authID] = objectCheck{allowed: true}
+			} else {
+				checks[authID] = objectCheck{allowed: false}
+				budget.recordPolicyDenial()
+			}
+		}
+	}
+
+	if len(fallback) > 0 {
+		fallbackChecks, err := s.checkTraversalResources(ctx, authorization, "tr-discover", fallback, budget)
+		if err != nil {
+			return nil, err
+		}
+		for authID, decision := range fallbackChecks {
+			checks[authID] = decision
+		}
+	}
+	return checks, budget.check()
+}
+
+func (s *Service) authorizeDiscoveredDirect(
+	ctx context.Context,
+	authorization protocol.AuthorizationContext,
+	allDiscovered []protocol.ResourceHandle,
+) ([]protocol.ResourceHandle, error) {
+	lister, ok := s.authorizer.(authz.ObjectLister)
+	if !ok || s.disableListObjectsPushdown {
+		return s.authorizeDiscoveredDirectBatchCheck(ctx, authorization, allDiscovered)
+	}
+	for _, resource := range allDiscovered {
+		if err := resource.ValidateFor(authorization); err != nil {
+			return nil, fmt.Errorf("authorized query discovery resource: %w", err)
+		}
+	}
+	partition := partitionDiscoveryByObjectType(allDiscovered, s.listObjectsThreshold)
+	if len(partition.pushdownTypes) == 0 {
+		return s.authorizeDiscoveredDirectBatchCheck(ctx, authorization, allDiscovered)
+	}
+	consistency, err := canonicalConsistency(authorization.Consistency)
+	if err != nil {
+		return nil, fmt.Errorf("authorized query discovery consistency: %w", err)
+	}
+
+	allowedAuthIDs := make(map[string]struct{})
+	fallback := append([]protocol.ResourceHandle(nil), partition.fallbackHandle...)
+	for _, objType := range partition.pushdownTypes {
+		listed, callErr := lister.ListObjects(ctx, authz.ListObjectsRequest{
+			User:                 "user:" + authorization.PrincipalID,
+			Relation:             authz.RelationCanView,
+			Type:                 objType,
+			AuthorizationModelID: authorization.AuthorizationModelID,
+			Consistency:          consistency,
+			MaxObjects:           authz.DefaultMaxListObjects,
+		})
+		if errors.Is(callErr, authz.ErrUnsupported) || (callErr == nil && listed.Truncated) {
+			fallback = append(fallback, partition.byType[objType]...)
+			continue
+		}
+		if callErr != nil {
+			return nil, fmt.Errorf("authorized query discovery list objects: %w", callErr)
+		}
+		if listed.AuthorizationModelID != authorization.AuthorizationModelID {
+			return nil, fmt.Errorf("authorized query discovery list objects: %w", authz.ErrModelMismatch)
+		}
+		prefix := objType + ":"
+		for _, obj := range listed.Objects {
+			if !strings.HasPrefix(obj, prefix) {
+				return nil, fmt.Errorf("authorized query discovery list objects: %w", authz.ErrMalformedResponse)
+			}
+			allowedAuthIDs[obj] = struct{}{}
+		}
+	}
+
+	allowedFallbackIDs := make(map[protocol.ResourceID]struct{})
+	if len(fallback) > 0 {
+		fallbackAllowed, err := s.authorizeDiscoveredDirectBatchCheck(ctx, authorization, fallback)
+		if err != nil && !errors.Is(err, errNoEvidence) {
+			return nil, err
+		}
+		for _, resource := range fallbackAllowed {
+			allowedFallbackIDs[resource.ResourceID] = struct{}{}
+		}
+	}
+
+	allowed := make([]protocol.ResourceHandle, 0, len(allDiscovered))
+	for _, resource := range allDiscovered {
+		if _, ok := allowedAuthIDs[resource.AuthorizationID]; ok {
+			allowed = append(allowed, resource)
+			continue
+		}
+		if _, ok := allowedFallbackIDs[resource.ResourceID]; ok {
+			allowed = append(allowed, resource)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, errNoEvidence
+	}
+	return allowed, nil
+}
+
+func (s *Service) authorizeDiscoveredDirectBatchCheck(
+	ctx context.Context,
+	authorization protocol.AuthorizationContext,
+	resources []protocol.ResourceHandle,
+) ([]protocol.ResourceHandle, error) {
+	candidates := make([]primitive.CandidateHandle, len(resources))
+	for index, resource := range resources {
 		candidates[index] = primitive.CandidateHandle{Resource: resource}
 	}
 	allowed, err := s.filterAuthorizedCandidates(ctx, authorization, "pre-rank", candidates)
@@ -801,11 +1060,11 @@ func (s *Service) discoverAuthorizedResources(
 	if len(allowed) == 0 {
 		return nil, errNoEvidence
 	}
-	resources := make([]protocol.ResourceHandle, len(allowed))
+	result := make([]protocol.ResourceHandle, len(allowed))
 	for index, candidate := range allowed {
-		resources[index] = candidate.Resource
+		result[index] = candidate.Resource
 	}
-	return resources, nil
+	return result, nil
 }
 
 type checkedEvidence struct {

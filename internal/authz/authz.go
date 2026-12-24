@@ -17,6 +17,9 @@ const (
 	// MaxBatchChecks matches the pinned OpenFGA SDK's physical server batch size
 	// so one accepted logical batch cannot be split into multiple HTTP RPCs.
 	MaxBatchChecks = 50
+	// DefaultMaxListObjects bounds how many authorized objects a single
+	// ListObjects pushdown call may accept before signaling truncation.
+	DefaultMaxListObjects = 10_000
 )
 
 const (
@@ -48,6 +51,7 @@ var (
 	ErrModelMismatch      = errors.New("authorization model mismatch")
 	ErrTimeout            = errors.New("authorization request timed out")
 	ErrUnavailable        = errors.New("authorization service unavailable")
+	ErrUnsupported        = errors.New("authorization capability unsupported")
 	ErrMalformedResponse  = errors.New("malformed authorization response")
 	ErrIncompleteResponse = errors.New("incomplete authorization response")
 )
@@ -209,6 +213,51 @@ type Decision struct {
 	AuthorizationModelID string
 }
 
+type ListObjectsRequest struct {
+	User                 string
+	Relation             string
+	Type                 string
+	AuthorizationModelID string
+	Consistency          Consistency
+	MaxObjects           int
+}
+
+func (r ListObjectsRequest) Validate() error {
+	if err := validateModelID(r.AuthorizationModelID); err != nil {
+		return err
+	}
+	if err := validatePrincipal("user", r.User); err != nil {
+		return err
+	}
+	if err := validateRelation(r.Relation); err != nil {
+		return err
+	}
+	if err := validateObjectType(r.Type); err != nil {
+		return err
+	}
+	if r.MaxObjects < 0 || r.MaxObjects > DefaultMaxListObjects {
+		return fmt.Errorf("%w: max_objects must be between 0 and %d", ErrInvalidRequest, DefaultMaxListObjects)
+	}
+	return r.Consistency.validate(true)
+}
+
+func (r ListObjectsRequest) effectiveMaxObjects() int {
+	if r.MaxObjects <= 0 {
+		return DefaultMaxListObjects
+	}
+	return r.MaxObjects
+}
+
+type ListObjectsResult struct {
+	Objects              []string
+	AuthorizationModelID string
+	Truncated            bool
+}
+
+type ObjectLister interface {
+	ListObjects(context.Context, ListObjectsRequest) (ListObjectsResult, error)
+}
+
 type Checker interface {
 	Check(context.Context, CheckRequest) (Decision, error)
 }
@@ -262,6 +311,13 @@ func validateStoreID(value string) error {
 func validateRelation(value string) error {
 	if !relationPattern.MatchString(value) {
 		return fmt.Errorf("%w: relation %q is invalid", ErrInvalidRequest, value)
+	}
+	return nil
+}
+
+func validateObjectType(value string) error {
+	if !typePattern.MatchString(value) {
+		return fmt.Errorf("%w: object type %q is invalid", ErrInvalidRequest, value)
 	}
 	return nil
 }

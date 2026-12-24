@@ -424,6 +424,83 @@ func (a *LocalAuthorizer) BatchCheck(ctx context.Context, request BatchCheckRequ
 	return decisions, nil
 }
 
+// ListObjects evaluates all concrete objects of request.Type known to the local
+// tuple store and returns the sorted list authorized for request.User via
+// request.Relation, matching Check/BatchCheck semantics exactly.
+func (a *LocalAuthorizer) ListObjects(ctx context.Context, request ListObjectsRequest) (ListObjectsResult, error) {
+	empty := ListObjectsResult{AuthorizationModelID: request.AuthorizationModelID}
+	if ctx == nil {
+		return empty, fmt.Errorf("%w: context is nil", ErrInvalidRequest)
+	}
+	if err := request.Validate(); err != nil {
+		return empty, err
+	}
+	if request.AuthorizationModelID != a.modelID {
+		return empty, fmt.Errorf("%w: configured %q, requested %q", ErrModelMismatch, a.modelID, request.AuthorizationModelID)
+	}
+	if err := ctx.Err(); err != nil {
+		return empty, contextFailure(err)
+	}
+	switch request.Type {
+	case TypeGroup, TypeOrganization, TypeKnowledgeBase, TypeDocument, TypeEntity, TypeClaim:
+	default:
+		return empty, fmt.Errorf("%w: unsupported object type %q", ErrInvalidRequest, request.Type)
+	}
+	maxObjects := request.effectiveMaxObjects()
+
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	prefix := request.Type + ":"
+	candidateSet := make(map[string]struct{})
+	for tuple := range a.tuples {
+		if err := ctx.Err(); err != nil {
+			return empty, contextFailure(err)
+		}
+		if strings.HasPrefix(tuple.Object, prefix) {
+			candidateSet[tuple.Object] = struct{}{}
+		}
+		if strings.HasPrefix(tuple.User, prefix) && !strings.Contains(tuple.User, "#") {
+			candidateSet[tuple.User] = struct{}{}
+		}
+	}
+	candidates := make([]string, 0, len(candidateSet))
+	for obj := range candidateSet {
+		candidates = append(candidates, obj)
+	}
+	sort.Strings(candidates)
+
+	allowedObjects := make([]string, 0, len(candidates))
+	for _, obj := range candidates {
+		if err := ctx.Err(); err != nil {
+			return empty, contextFailure(err)
+		}
+		allowed, err := a.evaluateLocked(request.User, request.Relation, obj, newEvaluationState(ctx))
+		if err != nil {
+			return empty, err
+		}
+		if !allowed {
+			continue
+		}
+		if len(allowedObjects) >= maxObjects {
+			return ListObjectsResult{
+				AuthorizationModelID: request.AuthorizationModelID,
+				Truncated:            true,
+			}, nil
+		}
+		allowedObjects = append(allowedObjects, obj)
+	}
+	if err := ctx.Err(); err != nil {
+		return empty, contextFailure(err)
+	}
+	return ListObjectsResult{
+		Objects:              allowedObjects,
+		AuthorizationModelID: request.AuthorizationModelID,
+	}, nil
+}
+
+var _ ObjectLister = (*LocalAuthorizer)(nil)
+
 type evaluationKey struct {
 	user     string
 	relation string

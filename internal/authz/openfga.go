@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -28,7 +30,10 @@ type OpenFGAAuthorizer struct {
 	client *fgaclient.OpenFgaClient
 }
 
-var _ Authorizer = (*OpenFGAAuthorizer)(nil)
+var (
+	_ Authorizer   = (*OpenFGAAuthorizer)(nil)
+	_ ObjectLister = (*OpenFGAAuthorizer)(nil)
+)
 
 func NewOpenFGA(config OpenFGAConfig) (*OpenFGAAuthorizer, error) {
 	normalized, err := normalizeOpenFGAConfig(config)
@@ -220,6 +225,115 @@ func (a *OpenFGAAuthorizer) BatchCheck(ctx context.Context, request BatchCheckRe
 		}
 	}
 	return decisions, nil
+}
+
+const defaultListObjectsStreamBuffer = 64
+
+// ListObjects streams all concrete objects of request.Type that request.User
+// can access via request.Relation using OpenFGA StreamedListObjects, enforcing
+// strict type/format validation and bounded memory.
+func (a *OpenFGAAuthorizer) ListObjects(ctx context.Context, request ListObjectsRequest) (ListObjectsResult, error) {
+	empty := ListObjectsResult{AuthorizationModelID: request.AuthorizationModelID}
+	if ctx == nil {
+		return empty, fmt.Errorf("%w: context is nil", ErrInvalidRequest)
+	}
+	if err := request.Validate(); err != nil {
+		return empty, err
+	}
+	if request.AuthorizationModelID != a.config.AuthorizationModelID {
+		return empty, fmt.Errorf("%w: configured %q, requested %q", ErrModelMismatch, a.config.AuthorizationModelID, request.AuthorizationModelID)
+	}
+	consistency, err := a.consistency(request.Consistency)
+	if err != nil {
+		return empty, err
+	}
+	maxObjects := request.effectiveMaxObjects()
+
+	callContext, cancel := context.WithTimeout(ctx, a.config.Timeout)
+	defer cancel()
+
+	bufferSize := defaultListObjectsStreamBuffer
+	response, err := a.client.StreamedListObjects(callContext).
+		Body(fgaclient.ClientStreamedListObjectsRequest{
+			User:     request.User,
+			Relation: request.Relation,
+			Type:     request.Type,
+		}).
+		Options(fgaclient.ClientStreamedListObjectsOptions{
+			AuthorizationModelId: &a.config.AuthorizationModelID,
+			StoreId:              &a.config.StoreID,
+			Consistency:          consistency,
+			StreamBufferSize:     &bufferSize,
+		}).
+		Execute()
+	if err != nil {
+		if isOpenFGAEndpointUnsupported(err) {
+			return empty, fmt.Errorf("%w: OpenFGA StreamedListObjects endpoint unavailable: %v", ErrUnsupported, err)
+		}
+		return empty, classifyOpenFGAError(callContext, err)
+	}
+	if response == nil {
+		return empty, fmt.Errorf("%w: streamed list-objects response is nil", ErrMalformedResponse)
+	}
+	defer response.Close()
+
+	seen := make(map[string]struct{})
+	objects := make([]string, 0)
+	truncated := false
+
+	for item := range response.Objects {
+		ref, parseErr := parseReference("listed object", item.Object, false)
+		if parseErr != nil || ref.id == "*" || ref.typeName != request.Type {
+			response.Close()
+			return empty, fmt.Errorf("%w: unexpected listed object %q for type %q", ErrMalformedResponse, item.Object, request.Type)
+		}
+		if _, dup := seen[item.Object]; dup {
+			continue
+		}
+		if len(seen) >= maxObjects {
+			truncated = true
+			response.Close()
+			break
+		}
+		seen[item.Object] = struct{}{}
+		objects = append(objects, item.Object)
+	}
+
+	if truncated {
+		if ctxErr := callContext.Err(); ctxErr != nil {
+			return empty, contextFailure(ctxErr)
+		}
+		return ListObjectsResult{
+			AuthorizationModelID: request.AuthorizationModelID,
+			Truncated:            true,
+		}, nil
+	}
+
+	if streamErr := <-response.Errors; streamErr != nil {
+		return empty, classifyOpenFGAError(callContext, streamErr)
+	}
+	if ctxErr := callContext.Err(); ctxErr != nil {
+		return empty, contextFailure(ctxErr)
+	}
+
+	sort.Strings(objects)
+	return ListObjectsResult{
+		Objects:              objects,
+		AuthorizationModelID: request.AuthorizationModelID,
+	}, nil
+}
+
+type openFGAStatusCodeError interface {
+	ResponseStatusCode() int
+}
+
+func isOpenFGAEndpointUnsupported(err error) bool {
+	var statusErr openFGAStatusCodeError
+	if errors.As(err, &statusErr) {
+		code := statusErr.ResponseStatusCode()
+		return code == http.StatusNotFound || code == http.StatusNotImplemented
+	}
+	return false
 }
 
 func (a *OpenFGAAuthorizer) consistency(requested Consistency) (*openfga.ConsistencyPreference, error) {
