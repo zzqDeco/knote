@@ -334,6 +334,25 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 	if stdioRT.MCPHandler == nil || stdioRT.StdioClaims.PrincipalID != "alice" {
 		t.Fatalf("incomplete stdio runtime: %+v", stdioRT)
 	}
+
+	// Embedding env validation fails closed on partial or insecure config, and wires model cleanly when valid.
+	t.Setenv(embeddingEndpointEnv, "http://127.0.0.1:11434/v1/embeddings")
+	if _, err := buildServeRuntime(ctx, httpOpts); err == nil || !strings.Contains(err.Error(), embeddingModelEnv) {
+		t.Fatalf("expected missing embedding model error, got %v", err)
+	}
+	t.Setenv(embeddingEndpointEnv, "http://api.example.com/v1/embeddings")
+	t.Setenv(embeddingModelEnv, "text-embedding-3-small")
+	if _, err := buildServeRuntime(ctx, httpOpts); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("expected non-loopback HTTP embedding endpoint to fail closed, got %v", err)
+	}
+	t.Setenv(embeddingEndpointEnv, "http://127.0.0.1:11434/v1/embeddings")
+	embRT, err := buildServeRuntime(ctx, httpOpts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime with valid loopback embedding config failed: %v", err)
+	}
+	if embRT.EmbeddingModel != "text-embedding-3-small" {
+		t.Fatalf("EmbeddingModel = %q, want text-embedding-3-small", embRT.EmbeddingModel)
+	}
 }
 
 func TestCLIReconcilePersistsStateAndPlansDeltaDeletes(t *testing.T) {
@@ -695,6 +714,11 @@ func clearKnoteEnv(t *testing.T) {
 		mcpJWTAudienceEnv,
 		adminTokenEnv,
 		adminAuditPathEnv,
+		embeddingEndpointEnv,
+		embeddingModelEnv,
+		embeddingAPIKeyEnv,
+		embeddingTimeoutEnv,
+		embeddingBatchSizeEnv,
 		authz.APITokenEnv,
 	} {
 		t.Setenv(name, "")

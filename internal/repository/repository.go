@@ -158,6 +158,7 @@ type ArtifactSet struct {
 	Claims                  []protocol.Claim
 	GraphBindings           []protocol.GraphResourceBinding
 	ClaimBindings           []protocol.ClaimTripleBinding
+	Embeddings              []protocol.EmbeddingRecord
 	Summaries               []protocol.Summary
 	SchemaYAML              string
 	BuildReport             string

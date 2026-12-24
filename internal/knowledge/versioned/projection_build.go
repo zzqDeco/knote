@@ -1,10 +1,12 @@
 package versioned
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,6 +31,13 @@ type loadedSource struct {
 	digest protocol.ContentDigest
 }
 
+type embeddingBuildStats struct {
+	Model    string
+	Count    int
+	Reused   int
+	Computed int
+}
+
 type projectionBuild struct {
 	store            *catalog.ProjectionStore
 	base             catalog.Projection
@@ -36,6 +45,7 @@ type projectionBuild struct {
 	current          catalog.Projection
 	plan             catalog.ProjectionPlan
 	nonBlankDocCount int
+	embeddings       embeddingBuildStats
 	noop             bool
 }
 
@@ -96,7 +106,14 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 		return repository.ArtifactSet{}, projectionBuild{}, err
 	}
 	aclVersion := materializationScope.ACLWatermark
-	buildConfigVersion, err := nativeBuildConfigVersion(scope.KnowledgeBaseID)
+	embeddingModel := ""
+	if s.embedder != nil {
+		embeddingModel = strings.TrimSpace(s.embedder.Model())
+		if err := protocol.ValidateEmbeddingModel(embeddingModel); err != nil {
+			return repository.ArtifactSet{}, projectionBuild{}, fmt.Errorf("build embedder model: %w", err)
+		}
+	}
+	buildConfigVersion, err := nativeBuildConfigVersion(scope.KnowledgeBaseID, embeddingModel)
 	if err != nil {
 		return repository.ArtifactSet{}, projectionBuild{}, err
 	}
@@ -366,6 +383,17 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 	}
 	set.ProjectionJSON = append(projectionJSON, '\n')
 	set.ProjectionResourceCount = len(publicProjection.Resources)
+
+	var embStats embeddingBuildStats
+	if s.embedder != nil {
+		records, stats, err := s.populateBuildEmbeddings(ctx, embeddingModel, set)
+		if err != nil {
+			return repository.ArtifactSet{}, projectionBuild{}, fmt.Errorf("compute build embeddings: %w", err)
+		}
+		set.Embeddings = records
+		embStats = stats
+	}
+
 	set.BundleManifest = protocol.ArtifactBundleManifest{
 		Version: protocol.ArtifactBundleManifestVersion, ProjectionID: projectionVersion,
 		ProjectionVersion: projectionVersion, Namespace: namespaceBase + "__" + projectionVersion,
@@ -393,7 +421,8 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 	}
 	if current.Version == projectionVersion {
 		return set, projectionBuild{
-			base: current, publicationBase: publicationBase, current: current, nonBlankDocCount: nonBlankDocCount, noop: true,
+			base: current, publicationBase: publicationBase, current: current,
+			nonBlankDocCount: nonBlankDocCount, embeddings: embStats, noop: true,
 		}, nil
 	}
 	projectionRoot := filepath.Join(s.workspace, ".knote", "projections")
@@ -415,11 +444,12 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 		}
 		return set, projectionBuild{
 			store: store, base: current, publicationBase: publicationBase,
-			current: serving, nonBlankDocCount: nonBlankDocCount, noop: true,
+			current: serving, nonBlankDocCount: nonBlankDocCount, embeddings: embStats, noop: true,
 		}, nil
 	}
 	build := projectionBuild{
-		store: store, base: current, publicationBase: publicationBase, current: current, nonBlankDocCount: nonBlankDocCount,
+		store: store, base: current, publicationBase: publicationBase, current: current,
+		nonBlankDocCount: nonBlankDocCount, embeddings: embStats,
 	}
 	runID, idempotencyKey, err := nextProjectionRunIdentity(store, projectionVersion)
 	if err != nil {
@@ -600,19 +630,168 @@ func canonicalProjectionVersionForSchema(
 	return "prj_" + fullHash(data)[:32], nil
 }
 
-func nativeBuildConfigVersion(namespace string) (string, error) {
+func nativeBuildConfigVersion(namespace string, embeddingModel string) (string, error) {
 	payload := struct {
-		Schema    string `json:"schema"`
-		Namespace string `json:"namespace"`
+		Schema         string `json:"schema"`
+		Namespace      string `json:"namespace"`
+		EmbeddingModel string `json:"embedding_model,omitempty"`
 	}{
-		Schema:    "native-build-config-v1",
-		Namespace: namespace,
+		Schema:         "native-build-config-v1",
+		Namespace:      namespace,
+		EmbeddingModel: embeddingModel,
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 	return "build_" + fullHash(encoded)[:24], nil
+}
+
+func (s service) populateBuildEmbeddings(
+	ctx context.Context,
+	model string,
+	set repository.ArtifactSet,
+) ([]protocol.EmbeddingRecord, embeddingBuildStats, error) {
+	textsByDigest := collectArtifactTextsByDigest(set)
+	if len(textsByDigest) == 0 {
+		return nil, embeddingBuildStats{Model: model}, nil
+	}
+
+	digests := make([]protocol.ContentDigest, 0, len(textsByDigest))
+	for digest := range textsByDigest {
+		digests = append(digests, digest)
+	}
+	sort.Slice(digests, func(i, j int) bool { return digests[i] < digests[j] })
+
+	reusable := s.loadReusableEmbeddings(ctx, model)
+	missingDigests := make([]protocol.ContentDigest, 0)
+	missingTexts := make([]string, 0)
+	records := make([]protocol.EmbeddingRecord, 0, len(digests))
+	reusedCount := 0
+
+	for _, digest := range digests {
+		if existing, ok := reusable[digest]; ok {
+			records = append(records, existing)
+			reusedCount++
+			continue
+		}
+		missingDigests = append(missingDigests, digest)
+		missingTexts = append(missingTexts, textsByDigest[digest])
+	}
+
+	computedCount := 0
+	if len(missingTexts) > 0 {
+		vectors, err := s.embedder.Embed(ctx, missingTexts)
+		if err != nil {
+			return nil, embeddingBuildStats{}, err
+		}
+		if len(vectors) != len(missingTexts) {
+			return nil, embeddingBuildStats{}, fmt.Errorf("embedder returned %d vectors for %d texts", len(vectors), len(missingTexts))
+		}
+		for i, digest := range missingDigests {
+			unit, err := protocol.NormalizeEmbeddingVector(vectors[i])
+			if err != nil {
+				return nil, embeddingBuildStats{}, fmt.Errorf("normalize vector %d: %w", i, err)
+			}
+			records = append(records, protocol.EmbeddingRecord{
+				ContentDigest: digest,
+				Model:         model,
+				Dimensions:    len(unit),
+				Vector:        unit,
+			})
+			computedCount++
+		}
+	}
+
+	protocol.SortEmbeddingRecords(records)
+	if err := protocol.ValidateEmbeddingRecords(records); err != nil {
+		return nil, embeddingBuildStats{}, err
+	}
+	return records, embeddingBuildStats{
+		Model:    model,
+		Count:    len(records),
+		Reused:   reusedCount,
+		Computed: computedCount,
+	}, nil
+}
+
+func collectArtifactTextsByDigest(set repository.ArtifactSet) map[protocol.ContentDigest]string {
+	texts := make(map[protocol.ContentDigest]string)
+	add := func(text string) {
+		if text == "" {
+			return
+		}
+		digest := protocol.NewContentDigest(text)
+		if _, exists := texts[digest]; !exists {
+			texts[digest] = text
+		}
+	}
+	for _, doc := range set.Documents {
+		title := strings.TrimSpace(doc.Title)
+		if title == "" {
+			title = doc.Path
+		}
+		add(title)
+	}
+	for _, chunk := range set.Chunks {
+		add(chunk.Text)
+	}
+	for _, entity := range set.Entities {
+		add(entity.Name)
+	}
+	for _, claim := range set.Claims {
+		add(claim.Text)
+	}
+	for _, summary := range set.Summaries {
+		add(summary.Text)
+	}
+	return texts
+}
+
+func (s service) loadReusableEmbeddings(ctx context.Context, model string) map[protocol.ContentDigest]protocol.EmbeddingRecord {
+	reader, ok := s.repo.(repository.SelectedArtifactReader)
+	if !ok {
+		return nil
+	}
+	bundle, err := reader.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		return nil
+	}
+	raw, ok := bundle.Files[protocol.EmbeddingsArtifactPath]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	records, err := decodeEmbeddingJSONL(raw)
+	if err != nil || len(records) == 0 {
+		return nil
+	}
+	if err := protocol.ValidateEmbeddingRecords(records); err != nil {
+		return nil
+	}
+	if records[0].Model != model {
+		return nil
+	}
+	reusable := make(map[protocol.ContentDigest]protocol.EmbeddingRecord, len(records))
+	for _, record := range records {
+		reusable[record.ContentDigest] = record
+	}
+	return reusable
+}
+
+func decodeEmbeddingJSONL(raw []byte) ([]protocol.EmbeddingRecord, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var out []protocol.EmbeddingRecord
+	for {
+		var record protocol.EmbeddingRecord
+		err := dec.Decode(&record)
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, record)
+	}
 }
 
 func nextProjectionRunIdentity(store *catalog.ProjectionStore, projectionVersion string) (string, string, error) {
@@ -677,7 +856,7 @@ func (s service) executeProjectionBuild(ctx context.Context, artifacts repositor
 		return nil, err
 	}
 	if build.noop {
-		buildData := nativeBuildMetadata(artifacts, build.nonBlankDocCount)
+		buildData := nativeBuildMetadata(artifacts, build.nonBlankDocCount, build.embeddings)
 		if err := s.repo.StageArtifacts(ctx, artifacts); err != nil {
 			return nil, err
 		}
@@ -702,7 +881,7 @@ func (s service) executeProjectionBuild(ctx context.Context, artifacts repositor
 		switch operation.Kind {
 		case catalog.OperationProjectIndex:
 			if !indexProjected {
-				buildData = nativeBuildMetadata(artifacts, build.nonBlankDocCount)
+				buildData = nativeBuildMetadata(artifacts, build.nonBlankDocCount, build.embeddings)
 				indexProjected = true
 			}
 		case catalog.OperationProjectArtifact:
@@ -774,12 +953,19 @@ func (s service) reconcileArtifactPublicationFailure(
 	return false, nil
 }
 
-func nativeBuildMetadata(artifacts repository.ArtifactSet, docCount int) map[string]any {
-	return map[string]any{
+func nativeBuildMetadata(artifacts repository.ArtifactSet, docCount int, emb embeddingBuildStats) map[string]any {
+	meta := map[string]any{
 		"mode":      string(ModeNative),
 		"namespace": artifacts.BundleManifest.Namespace,
 		"documents": docCount,
 	}
+	if emb.Model != "" {
+		meta["embedding_model"] = emb.Model
+		meta["embedding_count"] = emb.Count
+		meta["embedding_reused"] = emb.Reused
+		meta["embedding_computed"] = emb.Computed
+	}
+	return meta
 }
 
 func (s service) verifySelectedBaseProjection(ctx context.Context, expected catalog.Projection) error {

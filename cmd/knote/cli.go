@@ -30,6 +30,7 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	workspaceFlag := fs.String("workspace", ".", "workspace path")
 	retainBundles := fs.Int("retain-bundles", 5, "number of recent artifact bundles to retain (0 disables GC)")
+	noEmbed := fs.Bool("no-embed", false, "skip embedding generation even if KNOTE_EMBEDDING_ENDPOINT is set")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -47,6 +48,18 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	var embedder versioned.BuildEmbedder
+	if !*noEmbed {
+		emb, err := loadOptionalEmbedder()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if emb != nil {
+			embedder = emb
+		}
+	}
+
 	ctx := context.Background()
 	store := local.New(workspace)
 	svc := versioned.New(versioned.Options{
@@ -54,6 +67,7 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 		Repo:      store,
 		Versions:  store,
 		Mode:      versioned.ModeNative,
+		Embedder:  embedder,
 	})
 	res, err := svc.Build(ctx)
 	if err != nil {
@@ -166,7 +180,12 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		primBackend, err := hybrid.New(hybrid.Options{Reader: store})
+		vectorScorer, _, err := loadOptionalVectorScorer()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		primBackend, err := hybrid.New(hybrid.Options{Reader: store, VectorScorer: vectorScorer})
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1

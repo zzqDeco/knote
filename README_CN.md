@@ -33,7 +33,7 @@
 | 维度 | 能力说明（`v0.5.0`） |
 | :--- | :--- |
 | **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；带审计日志的 `/v1/admin/{refresh,revoke}` |
-| **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；预构建中英文分词作用域倒排 BM25；FIFO 有界可选 Vector RRF 融合（上限 `10,000`）；并发 OpenFGA `BatchCheck`；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
+| **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；OpenFGA `StreamedListObjects` 排序前发现下推（单类型 > 50 对象走单次流式下推）；预构建中英文分词作用域倒排 BM25；可选离线 `embeddings.jsonl` 持久化（按内容摘要增量复用）+ `knote serve` 真实预过滤 Vector RRF 融合；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
 | **结构化 ReBAC 对账** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、`document`、`entity`、`claim`）；`knote reconcile` 原子持久化本地状态（`.knote/openfga_structural_state.json`），文档删除时向 OpenFGA 真实删边，同时绝不改动人工/IdP 授予的 ACL（`member`、`viewer`、`editor`、`restricted`） |
 | **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；仅保留三个直接 Go 依赖（`openfga/go-sdk`、`yaml.v3`、`golang.org/x/sys`）的超精简单二进制 |
 
@@ -376,13 +376,17 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | `KNOTE_OPENFGA_TIMEOUT` | `3s` | 单批 OpenFGA Check/Write 超时时间 |
 | `KNOTE_OPENFGA_CONSISTENCY` | `higher_consistency` | `higher_consistency` 或 `minimize_latency` |
 | `KNOTE_PERMISSIONED_TELEMETRY_PATH` | 未设置 | 可选闭式无内容 JSONL 遥测输出**绝对路径** |
+| `KNOTE_EMBEDDING_ENDPOINT` | 未设置 | 可选 OpenAI 兼容 `/v1/embeddings` 端点（非回环强制 HTTPS），启用离线 `embeddings.jsonl` 构建与线上 Vector RRF 混检 |
+| `KNOTE_EMBEDDING_MODEL` | 配置端点时必填 | 在 `build`（`embeddings.jsonl`）与 `serve` / `retrieve` 间强校验一致的 Embedding 模型标识 |
+| `KNOTE_EMBEDDING_API_KEY` | 未设置 | 可选 `KNOTE_EMBEDDING_ENDPOINT` Bearer 鉴权密钥 |
+| `KNOTE_EMBEDDING_TIMEOUT` / `KNOTE_EMBEDDING_BATCH_SIZE` | `15s` / `64` | 向量请求单批超时时间与批量大小（`1..256`） |
 
 ### CLI 子命令速查
 
 | 子命令 | 核心参数 | 用途 |
 | :--- | :--- | :--- |
 | `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
-| `knote build` | `--workspace`, `--retain-bundles`（`5`）, `--json` | 原生纯 Go 从 `sources/` 构建不可变知识包并执行旧版本 GC |
+| `knote build` | `--workspace`, `--retain-bundles`（`5`）, `--no-embed`, `--json` | 原生纯 Go 从 `sources/` 构建不可变知识包（可选增量生成 `embeddings.jsonl`）并执行旧版本 GC |
 | `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组并增量写入/删除至 OpenFGA |
 | `knote retrieve` | `--workspace`, `--query`（必填）, `--fake`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
 | `knote revoke` | `--endpoint`, `--resource`（逗号分隔）, `--retire`, `--refresh`, `--json` | 触发缓存 Epoch 失效、资源全局退役或线上热重载 |
@@ -404,10 +408,9 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 *120 篇文档同语料下 30 次多用户并发查询（`alice`/`bob`/`charlie`，6 并发）实测 P50 = `68.6 ms`、P95 = `168.6 ms`。*
 
 > [!NOTE]
-> **当前能力边界（面向 `v0.6.0` 演进方向）**
+> **当前能力边界**
 > - **单进程状态存储**：`ScopeManager` Epoch、缓存失效记录及限流令牌桶目前位于 `knote serve` 单进程内存内；多副本高可用部署需要接入 Redis / PostgreSQL 协调状态以同步 `/v1/admin/revoke`。
-> - **线上默认开启 BM25**：`knote serve` 默认运行预建倒排索引的纯 Go BM25 与 Claim 图谱遍历；`EmbeddingVectorScorer`（10,000 上限 FIFO 缓存）已就绪，离线构建向量持久化及线上默认混检接线仍在后续规划中。
-> - **单库 10,000 资源发现上限**：冷查询/未命中缓存的查询会对候选集执行并发 OpenFGA `BatchCheck`（单批 512 × 4 并发），耗时随单库资源数线性增长（2C2G 下 ~3k 资源约 `4.1s`）；后续将推进 Document 级 OpenFGA `ListObjects` 权限下推与增量 `knote build`。
+> - **发现上限（单库 10,000 资源）**：单类型对象数 > 50 时已下推至 OpenFGA `StreamedListObjects` 单次流式查询（仅在 `Truncated` 或 `404`/`501` 时安全回退并发 `BatchCheck`）；单库候选资源上限仍为 10,000，构建层未变更文本的向量已支持按摘要增量复用，文档解析仍为全量快照构建。
 > - **暂未开放的能力**：远程 GitOps 持久化与受权模式 `/eval` 仍处于待实现状态。
 
 ---

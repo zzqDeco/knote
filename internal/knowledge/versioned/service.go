@@ -35,11 +35,19 @@ type Service interface {
 	Mode() Mode
 }
 
+// BuildEmbedder computes dense embeddings for canonical resource texts during
+// offline bundle materialization.
+type BuildEmbedder interface {
+	Model() string
+	Embed(ctx context.Context, texts []string) ([][]float64, error)
+}
+
 type Options struct {
 	Workspace string
 	Repo      repository.ProjectionWorkspace
 	Versions  repository.Versions
 	Mode      Mode
+	Embedder  BuildEmbedder
 }
 
 type BuildResult struct {
@@ -70,6 +78,7 @@ type service struct {
 	repo      repository.ProjectionWorkspace
 	versions  repository.Versions
 	mode      Mode
+	embedder  BuildEmbedder
 }
 
 func New(opts Options) Service {
@@ -82,6 +91,7 @@ func New(opts Options) Service {
 		repo:      opts.Repo,
 		versions:  opts.Versions,
 		mode:      mode,
+		embedder:  opts.Embedder,
 	}
 }
 

@@ -33,7 +33,7 @@ Most AI knowledge tools check permissions *after* vector/BM25 retrieval or trust
 | Pillar | Capabilities (`v0.5.0`) |
 | :--- | :--- |
 | **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), and audited `/v1/admin/{refresh,revoke}` |
-| **Pure-Go Hybrid Engine** | Pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), pre-built ASCII/CJK scoped BM25 inverted-index postings, FIFO-bounded optional Vector RRF (`10,000` cap), bounded parallel OpenFGA `BatchCheck`, `15s` TTL `RetrieveEvidence` live-revalidation cache, and native Go `claim_bindings.jsonl` traversal |
+| **Pure-Go Hybrid Engine** | Pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), OpenFGA `StreamedListObjects` pre-ranking discovery pushdown (`> 50` objects/type), pre-built ASCII/CJK scoped BM25 inverted-index postings, optional offline `embeddings.jsonl` persistence (incremental digest reuse) + `knote serve` pre-filtered Vector RRF fusion, `15s` TTL `RetrieveEvidence` live-revalidation cache, and native Go `claim_bindings.jsonl` traversal |
 | **Structural ReBAC Sync** | Two-plane [OpenFGA 1.1 schema](internal/authz/model/authorization.fga) (`organization`, `knowledge_base`, `document`, `entity`, `claim`); `knote reconcile` persists atomic delta state (`.knote/openfga_structural_state.json`) to apply real structural writes & deletions without ever touching human/IdP ACLs (`member`, `viewer`, `editor`, `restricted`) |
 | **Lifecycle & CLI Control** | Immutable content-addressed bundles under `artifacts/current.json` with lock-serialized bundle GC (`--retain-bundles`), hot bundle reload via `/v1/admin/refresh`, headless `knote retrieve`, closed-schema content-free JSONL telemetry & admin audit logs, and an ultra-lean binary with only three direct Go dependencies (`openfga/go-sdk`, `yaml.v3`, `golang.org/x/sys`) |
 
@@ -376,13 +376,17 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 | `KNOTE_OPENFGA_TIMEOUT` | `3s` | Positive Go duration applied per transactional check/write call |
 | `KNOTE_OPENFGA_CONSISTENCY` | `higher_consistency` | `higher_consistency` or `minimize_latency` |
 | `KNOTE_PERMISSIONED_TELEMETRY_PATH` | Unset | Optional **absolute** path for closed-schema content-free telemetry JSONL |
+| `KNOTE_EMBEDDING_ENDPOINT` | Unset | Optional OpenAI-compatible `/v1/embeddings` URL (non-loopback requires HTTPS) enabling offline `embeddings.jsonl` build & online Vector RRF |
+| `KNOTE_EMBEDDING_MODEL` | Required if endpoint set | Embedding model identifier pinned across `build` (`embeddings.jsonl`) and `serve` / `retrieve` |
+| `KNOTE_EMBEDDING_API_KEY` | Unset | Optional Bearer API key for `KNOTE_EMBEDDING_ENDPOINT` |
+| `KNOTE_EMBEDDING_TIMEOUT` / `KNOTE_EMBEDDING_BATCH_SIZE` | `15s` / `64` | Per-batch HTTP timeout and batch size (`1..256`) for embedding requests |
 
 ### CLI Subcommands
 
 | Command | Key Flags | Purpose |
 | :--- | :--- | :--- |
 | `knote serve` | `--workspace`, `--listen` (`127.0.0.1:8090`), `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm` (`300`), `--max-concurrent` (`64`) | Start Streamable HTTP or stdio MCP gateway |
-| `knote build` | `--workspace`, `--retain-bundles` (`5`), `--json` | Build immutable bundle natively from `sources/` and prune old bundles |
+| `knote build` | `--workspace`, `--retain-bundles` (`5`), `--no-embed`, `--json` | Build immutable bundle natively from `sources/` (plus optional `embeddings.jsonl` with digest reuse) and prune old bundles |
 | `knote reconcile` | `--workspace`, `--org` (req), `--dry-run`, `--full`, `--state-file`, `--json` | Project & incrementally sync structural tuples (writes + deletes) to OpenFGA |
 | `knote retrieve` | `--workspace`, `--query` (req), `--fake`, `--include-paths`, `--json` | Run headless Evidence-First retrieval from CLI |
 | `knote revoke` | `--endpoint`, `--resource` (comma list), `--retire`, `--refresh`, `--json` | Invalidate cache epochs, retire resources, or hot-reload bundle on `knote serve` |
@@ -404,10 +408,9 @@ Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-loca
 *Same 120-doc A/B corpus also measured 30 concurrent multi-user requests (`alice`/`bob`/`charlie`, 6 workers) at `68.6 ms` P50 / `168.6 ms` P95.*
 
 > [!NOTE]
-> **Current Production Boundaries (Roadmap toward `v0.6.0`)**
+> **Current Production Boundaries**
 > - **Single-process gateway state**: `ScopeManager` epochs, cache invalidations, and `PrincipalRateLimiter` buckets reside in memory per `knote serve` instance; multi-replica clusters require an external coordinator (Redis / PostgreSQL) for synchronized `/v1/admin/revoke` propagation.
-> - **Online BM25 default**: `knote serve` runs pre-indexed scoped BM25 + Claim graph traversal out of the box; `EmbeddingVectorScorer` (FIFO-bounded at 10,000 entries) is ready in `internal/knowledge/hybrid`, while offline build-time embedding persistence and `serve` wiring remain on the roadmap.
-> - **Discovery scale (~10,000 resources per KB)**: Cold/uncached queries enumerate candidates and run parallel OpenFGA `BatchCheck` (512/batch × 4 workers), making cold latency linear with total resources (`~4.1s` at ~3k resources on 2C2G); Document-level OpenFGA `ListObjects` pushdown and incremental `knote build` are planned next.
+> - **Discovery scale (~10,000 resources per KB)**: Discovery now pushes `> 50`-object OpenFGA types down to a single `StreamedListObjects` RPC (falling back safely to parallel `BatchCheck` only on `Truncated` or `404`/`501`), while the per-KB candidate ceiling remains 10,000 resources and full rebuilds remain full-snapshot materializations (unchanged embedding digests are already reused incrementally).
 > - **Deferred surfaces**: Remote GitOps repository sync and permissioned `/eval` remain unimplemented.
 
 ---

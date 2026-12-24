@@ -32,16 +32,36 @@ type VectorScorer interface {
 	) (map[protocol.ResourceID]float64, error)
 }
 
+// BundleVectorScorer extends VectorScorer to consume verified precomputed
+// bundle vectors keyed by ContentDigest so warm queries avoid re-embedding
+// documents and only embed the caller query.
+type BundleVectorScorer interface {
+	VectorScorer
+	ScoreWithPrecomputed(
+		ctx context.Context,
+		query string,
+		allowed []protocol.ResourceHandle,
+		textByID map[protocol.ResourceID]string,
+		bundleModel string,
+		precomputed map[protocol.ContentDigest][]float64,
+	) (map[protocol.ResourceID]float64, error)
+}
+
 // EmbeddingVectorScorer wraps an Embedder and caches unit-normalized resource
 // vectors by exact content digest with bounded FIFO eviction. It only embeds
 // and scores pre-authorized resources passed to Score.
 type EmbeddingVectorScorer struct {
 	embedder   Embedder
+	model      string
 	maxEntries int
 	mu         sync.RWMutex
 	vectors    map[protocol.ContentDigest][]float64
 	order      []protocol.ContentDigest
 	orderHead  int
+}
+
+type namedModelEmbedder interface {
+	Model() string
 }
 
 // NewEmbeddingVectorScorer constructs an EmbeddingVectorScorer with defaultMaxCachedVectors capacity.
@@ -51,14 +71,30 @@ func NewEmbeddingVectorScorer(embedder Embedder) (*EmbeddingVectorScorer, error)
 
 // NewEmbeddingVectorScorerWithCapacity constructs an EmbeddingVectorScorer bounded to maxEntries cached digests.
 func NewEmbeddingVectorScorerWithCapacity(embedder Embedder, maxEntries int) (*EmbeddingVectorScorer, error) {
+	model := ""
+	if named, ok := embedder.(namedModelEmbedder); ok {
+		model = named.Model()
+	}
+	return NewEmbeddingVectorScorerWithModel(embedder, model, maxEntries)
+}
+
+// NewEmbeddingVectorScorerWithModel constructs an EmbeddingVectorScorer pinned
+// to an expected embedding model identifier when matching precomputed bundles.
+func NewEmbeddingVectorScorerWithModel(embedder Embedder, model string, maxEntries int) (*EmbeddingVectorScorer, error) {
 	if embedder == nil {
 		return nil, fmt.Errorf("embedding vector scorer requires an embedder")
 	}
 	if maxEntries < 1 {
 		return nil, fmt.Errorf("embedding vector scorer capacity must be at least 1")
 	}
+	if model != "" {
+		if err := protocol.ValidateEmbeddingModel(model); err != nil {
+			return nil, err
+		}
+	}
 	return &EmbeddingVectorScorer{
 		embedder:   embedder,
+		model:      model,
 		maxEntries: maxEntries,
 		vectors:    make(map[protocol.ContentDigest][]float64),
 	}, nil
@@ -142,6 +178,21 @@ func (s *EmbeddingVectorScorer) Score(
 	allowed []protocol.ResourceHandle,
 	textByID map[protocol.ResourceID]string,
 ) (map[protocol.ResourceID]float64, error) {
+	return s.ScoreWithPrecomputed(ctx, query, allowed, textByID, "", nil)
+}
+
+// ScoreWithPrecomputed scores pre-authorized resources using verified
+// precomputed bundle unit vectors first (avoiding document re-embedding), then
+// falls back to the bounded FIFO vector cache and Embedder for missing digests.
+// It fails closed if both bundleModel and scorer model are set and differ.
+func (s *EmbeddingVectorScorer) ScoreWithPrecomputed(
+	ctx context.Context,
+	query string,
+	allowed []protocol.ResourceHandle,
+	textByID map[protocol.ResourceID]string,
+	bundleModel string,
+	precomputed map[protocol.ContentDigest][]float64,
+) (map[protocol.ResourceID]float64, error) {
 	if s == nil || s.embedder == nil || s.maxEntries < 1 {
 		return nil, fmt.Errorf("embedding vector scorer is not initialized")
 	}
@@ -153,6 +204,9 @@ func (s *EmbeddingVectorScorer) Score(
 	}
 	if len(allowed) == 0 {
 		return nil, nil
+	}
+	if bundleModel != "" && s.model != "" && bundleModel != s.model {
+		return nil, fmt.Errorf("bundle embedding model %q does not match configured embedding model %q", bundleModel, s.model)
 	}
 
 	type pendingDoc struct {
@@ -172,6 +226,10 @@ func (s *EmbeddingVectorScorer) Score(
 		}
 		digest := protocol.NewContentDigest(text)
 		docDigests[handle.ResourceID] = digest
+		if vec, ok := precomputed[digest]; ok {
+			docVecs[digest] = vec
+			continue
+		}
 		if vec, cached := s.vectors[digest]; cached {
 			docVecs[digest] = vec
 			continue

@@ -91,6 +91,9 @@ func (b SelectedArtifactBundle) Validate() error {
 	if err := ValidateGraphArtifactPayloads(b.Manifest, b.Files); err != nil {
 		return err
 	}
+	if err := ValidateEmbeddingArtifactPayload(b.Manifest, b.Files); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -115,6 +118,7 @@ func CanonicalArtifactFiles(set ArtifactSet) ([]ArtifactFilePayload, error) {
 	claims := append([]protocol.Claim(nil), set.Claims...)
 	graphBindings := append([]protocol.GraphResourceBinding(nil), set.GraphBindings...)
 	claimBindings := append([]protocol.ClaimTripleBinding(nil), set.ClaimBindings...)
+	embeddings := append([]protocol.EmbeddingRecord(nil), set.Embeddings...)
 	summaries := append([]protocol.Summary(nil), set.Summaries...)
 	sort.Slice(documents, func(i, j int) bool {
 		if documents[i].DocumentID != documents[j].DocumentID {
@@ -128,7 +132,13 @@ func CanonicalArtifactFiles(set ArtifactSet) ([]ArtifactFilePayload, error) {
 	sort.Slice(claims, func(i, j int) bool { return claims[i].ClaimID < claims[j].ClaimID })
 	protocol.SortGraphResourceBindings(graphBindings)
 	protocol.SortClaimTripleBindings(claimBindings)
+	protocol.SortEmbeddingRecords(embeddings)
 	sort.Slice(summaries, func(i, j int) bool { return summaries[i].SummaryID < summaries[j].SummaryID })
+	if len(embeddings) > 0 {
+		if err := protocol.ValidateEmbeddingRecords(embeddings); err != nil {
+			return nil, fmt.Errorf("validate embeddings: %w", err)
+		}
+	}
 	if set.BundleManifest.GraphBindingContractVersion == 0 && (len(graphBindings) != 0 || len(claimBindings) != 0) {
 		return nil, fmt.Errorf("graph bindings require a declared graph binding contract version")
 	}
@@ -187,6 +197,11 @@ func CanonicalArtifactFiles(set ArtifactSet) ([]ArtifactFilePayload, error) {
 		jsonl = append(jsonl,
 			jsonlFile{name: protocol.GraphBindingsArtifactPath, value: graphBindings, count: len(graphBindings)},
 			jsonlFile{name: protocol.ClaimBindingsArtifactPath, value: claimBindings, count: len(claimBindings)},
+		)
+	}
+	if len(embeddings) > 0 {
+		jsonl = append(jsonl,
+			jsonlFile{name: protocol.EmbeddingsArtifactPath, value: embeddings, count: len(embeddings)},
 		)
 	}
 	payloads := make([]ArtifactFilePayload, 0, len(jsonl)+2)
@@ -273,6 +288,32 @@ func ValidateGraphArtifactPayloads(
 	if projectionErr == nil {
 		if err := validateDecodedGraphArtifactProjection(manifest, projection, claims, graphBindings, claimBindings); err != nil {
 			return ErrArtifactProjectionMismatch
+		}
+	}
+	return nil
+}
+
+// ValidateEmbeddingArtifactPayload validates the optional embeddings.jsonl file
+// when declared in the bundle manifest.
+func ValidateEmbeddingArtifactPayload(
+	manifest protocol.ArtifactBundleManifest,
+	files map[string][]byte,
+) error {
+	raw, ok := files[protocol.EmbeddingsArtifactPath]
+	if !ok {
+		return nil
+	}
+	records, err := decodeJSONL[protocol.EmbeddingRecord](raw)
+	if err != nil {
+		return fmt.Errorf("decode %s: %w", protocol.EmbeddingsArtifactPath, err)
+	}
+	if err := protocol.ValidateEmbeddingRecords(records); err != nil {
+		return fmt.Errorf("validate %s: %w", protocol.EmbeddingsArtifactPath, err)
+	}
+	for _, descriptor := range manifest.Files {
+		if descriptor.Path == protocol.EmbeddingsArtifactPath && descriptor.Count != len(records) {
+			return fmt.Errorf("%s descriptor count %d does not match %d records",
+				protocol.EmbeddingsArtifactPath, descriptor.Count, len(records))
 		}
 	}
 	return nil
@@ -548,6 +589,12 @@ func marshalJSONL(value any) ([]byte, error) {
 			}
 		}
 	case []protocol.ClaimTripleBinding:
+		for _, item := range items {
+			if err := encoder.Encode(item); err != nil {
+				return nil, err
+			}
+		}
+	case []protocol.EmbeddingRecord:
 		for _, item := range items {
 			if err := encoder.Encode(item); err != nil {
 				return nil, err
