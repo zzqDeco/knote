@@ -69,6 +69,16 @@ type RevocationLifecycle interface {
 	Allows(AuthorizationRevision, protocol.ResourceID) (bool, error)
 }
 
+// CompensatingRevocationLifecycle is optionally implemented by lifecycles that
+// can revert a failed post-write transition once compensating tuple writes have
+// restored the base tuple snapshot. Pure new grants remain fail-closed while
+// retired resources restore their pre-transition visibility so failed publishes
+// cannot cause unbounded over-revocation.
+type CompensatingRevocationLifecycle interface {
+	RevocationLifecycle
+	Compensate(context.Context, RevocationTransition) error
+}
+
 type lifecycleResourceKey struct {
 	storeID    string
 	resourceID protocol.ResourceID
@@ -78,6 +88,8 @@ type lifecycleResourceState struct {
 	revision     AuthorizationRevision
 	blocked      bool
 	pendingGrant bool
+	hasPrevious  bool
+	previous     *lifecycleResourceState
 }
 
 // EpochRevocationLifecycle gates touched resources before cache invalidation
@@ -135,11 +147,25 @@ func (l *EpochRevocationLifecycle) Prepare(ctx context.Context, transition Revoc
 	for _, resourceID := range touched {
 		key := lifecycleResourceKey{storeID: transition.TargetRevision.StoreID, resourceID: resourceID}
 		_, willGrant := granted[resourceID]
-		l.states[key] = lifecycleResourceState{
+		existing, exists := l.states[key]
+		next := lifecycleResourceState{
 			revision:     transition.TargetRevision,
 			blocked:      true,
 			pendingGrant: willGrant,
 		}
+		if exists {
+			if existing.revision == transition.TargetRevision {
+				next.hasPrevious = existing.hasPrevious
+				next.previous = existing.previous
+			} else {
+				prior := existing
+				prior.hasPrevious = false
+				prior.previous = nil
+				next.hasPrevious = true
+				next.previous = &prior
+			}
+		}
+		l.states[key] = next
 	}
 	l.mu.Unlock()
 
@@ -188,6 +214,60 @@ func (l *EpochRevocationLifecycle) Commit(ctx context.Context, transition Revoca
 		state := l.states[key]
 		state.blocked = false
 		state.pendingGrant = false
+		l.states[key] = state
+	}
+	return nil
+}
+
+// Compensate reverts a prepared or committed transition after compensating
+// tuple writes have restored the base tuple snapshot.
+//
+// Invariants:
+//   - Resources in transition.RetiredResourceIDs (whose deleted tuples were
+//     restored in OpenFGA) are restored to their exact pre-Prepare state so a
+//     failed publish cannot leave them over-revoked at BaseRevision.
+//   - Purely granted resources (in GrantedResourceIDs but not RetiredResourceIDs)
+//     remain blocked (blocked=true, pendingGrant=true at TargetRevision),
+//     keeping failed grants strictly fail-closed while allowing deterministic
+//     retry of the same transition.
+func (l *EpochRevocationLifecycle) Compensate(ctx context.Context, transition RevocationTransition) error {
+	if l == nil || ctx == nil {
+		return fmt.Errorf("%w: revocation lifecycle is not initialized", ErrInvalidRequest)
+	}
+	if err := transition.Validate(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return contextFailure(err)
+	}
+	retired := resourceIDSet(transition.RetiredResourceIDs)
+	touched := canonicalResourceIDUnion(transition.RetiredResourceIDs, transition.GrantedResourceIDs)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, resourceID := range touched {
+		key := lifecycleResourceKey{storeID: transition.TargetRevision.StoreID, resourceID: resourceID}
+		state, exists := l.states[key]
+		if !exists || state.revision != transition.TargetRevision {
+			return fmt.Errorf("%w: lifecycle transition is not active for compensation", ErrRevisionSkew)
+		}
+	}
+	for _, resourceID := range touched {
+		key := lifecycleResourceKey{storeID: transition.TargetRevision.StoreID, resourceID: resourceID}
+		state := l.states[key]
+		if _, wasRetired := retired[resourceID]; wasRetired {
+			if state.hasPrevious && state.previous != nil {
+				l.states[key] = *state.previous
+			} else {
+				delete(l.states, key)
+			}
+			continue
+		}
+		// Pure new grant: stay strictly fail-closed (blocked=true) at
+		// TargetRevision so neither BaseRevision nor TargetRevision readers can
+		// observe an unpublished grant, while retry of the same plan stays valid.
+		state.blocked = true
+		state.pendingGrant = true
 		l.states[key] = state
 	}
 	return nil
@@ -259,4 +339,7 @@ func canonicalResourceIDUnion(groups ...[]protocol.ResourceID) []protocol.Resour
 	return result
 }
 
-var _ RevocationLifecycle = (*EpochRevocationLifecycle)(nil)
+var (
+	_ RevocationLifecycle             = (*EpochRevocationLifecycle)(nil)
+	_ CompensatingRevocationLifecycle = (*EpochRevocationLifecycle)(nil)
+)

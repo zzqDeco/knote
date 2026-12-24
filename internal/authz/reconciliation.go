@@ -348,9 +348,13 @@ func (r RevisionReservation) Validate() error {
 type ReconciliationOutcome string
 
 const (
-	ReconciliationSucceeded ReconciliationOutcome = "succeeded"
-	ReconciliationNoop      ReconciliationOutcome = "noop"
-	ReconciliationFailed    ReconciliationOutcome = "failed"
+	ReconciliationSucceeded       ReconciliationOutcome = "succeeded"
+	ReconciliationNoop            ReconciliationOutcome = "noop"
+	ReconciliationCompensated     ReconciliationOutcome = "compensated"
+	ReconciliationPendingRecovery ReconciliationOutcome = "pending_recovery"
+	ReconciliationFailed          ReconciliationOutcome = "failed"
+
+	defaultCompensationTimeout = 10 * time.Second
 )
 
 // ReconciliationReport contains operational counts and revision epochs only.
@@ -365,18 +369,47 @@ type ReconciliationReport struct {
 	InvalidatedResourceCount int                   `json:"invalidated_resource_count"`
 	GrantedResourceCount     int                   `json:"granted_resource_count"`
 	RevisionPublished        bool                  `json:"revision_published"`
+	Compensated              bool                  `json:"compensated,omitempty"`
+	PendingRecovery          bool                  `json:"pending_recovery,omitempty"`
 }
 
+// TupleReconciler executes catalog tuple plans across OpenFGA tuple writes,
+// epoch revocation lifecycle transitions, and atomic revision publication.
+//
+// Failure & recovery contract:
+//  1. Pre-write failures (validation, revision skew, reserve, lifecycle
+//     Prepare, or tuple write failure) never publish the target revision and
+//     report ReconciliationFailed (telemetry outcome "failed"). Lifecycle gates
+//     remain closed on touched resources until an idempotent retry succeeds.
+//  2. Post-write failures (lifecycle.Commit or revisions.Publish failing after
+//     ApplyTupleChanges succeeded) first attempt a verified compensating
+//     transition (unless DisableCompensation is set): inverse OpenFGA tuple
+//     changes restore the base snapshot, then CompensatingRevocationLifecycle
+//     restores pre-transition visibility for retired resources (preventing
+//     unbounded over-revocation) while keeping purely granted resources
+//     fail-closed. When compensation succeeds, Reconcile reports
+//     ReconciliationCompensated (telemetry outcome "compensated") and leaves
+//     the store cleanly at BaseRevision for a fresh retry.
+//  3. When compensation is unavailable or fails, Reconcile persists a durable
+//     ReconciliationRecoveryRecord in RecoveryStore and reports
+//     ReconciliationPendingRecovery (telemetry outcome "pending_recovery").
+//     Subsequent calls reject any divergent plan with ErrReconciliationPending
+//     and deterministically resume the matching plan from the recorded stage
+//     until Publish succeeds and clears recovery state.
 type TupleReconciler struct {
-	mu        sync.Mutex
-	writer    TupleWriter
-	revisions RevisionPublisher
-	lifecycle RevocationLifecycle
-	telemetry telemetry.Sink
+	mu                  sync.Mutex
+	writer              TupleWriter
+	revisions           RevisionPublisher
+	lifecycle           RevocationLifecycle
+	recovery            ReconciliationRecoveryStore
+	disableCompensation bool
+	telemetry           telemetry.Sink
 }
 
 type TupleReconcilerOptions struct {
-	Telemetry telemetry.Sink
+	Telemetry           telemetry.Sink
+	RecoveryStore       ReconciliationRecoveryStore
+	DisableCompensation bool
 }
 
 func NewTupleReconciler(
@@ -399,8 +432,16 @@ func NewTupleReconcilerWithOptions(
 	if options.Telemetry == nil {
 		options.Telemetry = telemetry.NopSink{}
 	}
+	if options.RecoveryStore == nil {
+		options.RecoveryStore = NewMemoryReconciliationRecoveryStore()
+	}
 	return &TupleReconciler{
-		writer: writer, revisions: revisions, lifecycle: lifecycle, telemetry: options.Telemetry,
+		writer:              writer,
+		revisions:           revisions,
+		lifecycle:           lifecycle,
+		recovery:            options.RecoveryStore,
+		disableCompensation: options.DisableCompensation,
+		telemetry:           options.Telemetry,
 	}, nil
 }
 
@@ -409,7 +450,7 @@ func (r *TupleReconciler) Reconcile(
 	plan TupleReconciliationPlan,
 ) (report ReconciliationReport, err error) {
 	report = reconciliationReport(plan)
-	if r == nil || r.writer == nil || r.revisions == nil || r.lifecycle == nil || ctx == nil {
+	if r == nil || r.writer == nil || r.revisions == nil || r.lifecycle == nil || r.recovery == nil || ctx == nil {
 		return report, fmt.Errorf("%w: tuple reconciler is not initialized", ErrReconciliation)
 	}
 	startedAt := time.Now()
@@ -425,6 +466,20 @@ func (r *TupleReconciler) Reconcile(
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	pending, hasPending, loadErr := r.recovery.Load(ctx)
+	if loadErr != nil {
+		return report, fmt.Errorf("%w: load recovery state: %w", ErrReconciliation, loadErr)
+	}
+	if hasPending {
+		if !pending.MatchesPlan(plan) {
+			report.Outcome = ReconciliationPendingRecovery
+			report.PendingRecovery = true
+			return report, fmt.Errorf("%w: %w", ErrReconciliation, ErrReconciliationPending)
+		}
+		return r.resumePending(ctx, plan, pending, report)
+	}
+
 	current, err := r.revisions.Current(ctx)
 	if err != nil {
 		return report, fmt.Errorf("%w: read current revision: %w", ErrReconciliation, err)
@@ -447,19 +502,16 @@ func (r *TupleReconciler) Reconcile(
 		}
 	}()
 
-	transition := RevocationTransition{
-		BaseRevision:       plan.BaseRevision,
-		TargetRevision:     plan.TargetRevision,
-		RetiredResourceIDs: append([]protocol.ResourceID(nil), plan.RetiredResourceIDs...),
-		GrantedResourceIDs: append([]protocol.ResourceID(nil), plan.GrantedResourceIDs...),
-	}
-	if len(transition.RetiredResourceIDs) > 0 || len(transition.GrantedResourceIDs) > 0 {
+	transition := revTransitionForPlan(plan)
+	hasTransition := len(transition.RetiredResourceIDs) > 0 || len(transition.GrantedResourceIDs) > 0
+	if hasTransition {
 		if err := r.lifecycle.Prepare(ctx, transition); err != nil {
 			return report, fmt.Errorf("%w: prepare revocation lifecycle: %w", ErrReconciliation, err)
 		}
 	}
 
-	if len(plan.Writes) > 0 || len(plan.Deletes) > 0 {
+	hasTupleChanges := len(plan.Writes) > 0 || len(plan.Deletes) > 0
+	if hasTupleChanges {
 		request := TupleWriteRequest{
 			StoreID:              plan.TargetRevision.StoreID,
 			AuthorizationModelID: plan.TargetRevision.AuthorizationModelID,
@@ -473,12 +525,22 @@ func (r *TupleReconciler) Reconcile(
 
 	// Grants become eligible only for the target epoch. Readers still holding
 	// the base revision remain denied until the compare-and-swap below succeeds.
-	if len(transition.RetiredResourceIDs) > 0 || len(transition.GrantedResourceIDs) > 0 {
+	if hasTransition {
 		if err := r.lifecycle.Commit(ctx, transition); err != nil {
+			if hasTupleChanges {
+				return r.handlePostWriteFailure(
+					ctx, plan, transition, ReconciliationStageTuplesApplied, "lifecycle_commit", err, report,
+				)
+			}
 			return report, fmt.Errorf("%w: commit revocation lifecycle: %w", ErrReconciliation, err)
 		}
 	}
 	if err := r.revisions.Publish(ctx, reservation); err != nil {
+		if hasTupleChanges {
+			return r.handlePostWriteFailure(
+				ctx, plan, transition, ReconciliationStageLifecycleCommitted, "revision_publish", err, report,
+			)
+		}
 		return report, fmt.Errorf("%w: publish revision: %w", ErrReconciliation, err)
 	}
 	published = true
@@ -487,14 +549,181 @@ func (r *TupleReconciler) Reconcile(
 	return report, nil
 }
 
+func (r *TupleReconciler) resumePending(
+	ctx context.Context,
+	plan TupleReconciliationPlan,
+	pending ReconciliationRecoveryRecord,
+	report ReconciliationReport,
+) (ReconciliationReport, error) {
+	current, err := r.revisions.Current(ctx)
+	if err != nil {
+		report.Outcome = ReconciliationPendingRecovery
+		report.PendingRecovery = true
+		return report, fmt.Errorf("%w: read current revision during recovery: %w", ErrReconciliation, err)
+	}
+	if current == plan.TargetRevision {
+		if clearErr := r.recovery.Clear(ctx); clearErr != nil {
+			report.Outcome = ReconciliationPendingRecovery
+			report.PendingRecovery = true
+			return report, fmt.Errorf("%w: clear published recovery state: %w", ErrReconciliation, clearErr)
+		}
+		report.Outcome = ReconciliationSucceeded
+		report.RevisionPublished = true
+		return report, nil
+	}
+	if current != plan.BaseRevision {
+		report.Outcome = ReconciliationPendingRecovery
+		report.PendingRecovery = true
+		return report, fmt.Errorf("%w: expected epoch %d during recovery, found %d", ErrRevisionSkew, plan.BaseRevision.Epoch, current.Epoch)
+	}
+
+	reservation, err := r.revisions.Reserve(ctx, plan.BaseRevision, plan.TargetRevision)
+	if err != nil {
+		report.Outcome = ReconciliationPendingRecovery
+		report.PendingRecovery = true
+		return report, fmt.Errorf("%w: reserve revision during recovery: %w", ErrReconciliation, err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			r.revisions.Abort(reservation)
+		}
+	}()
+
+	transition := revTransitionForPlan(plan)
+	hasTransition := len(transition.RetiredResourceIDs) > 0 || len(transition.GrantedResourceIDs) > 0
+	if hasTransition {
+		// Prepare is idempotent on EpochRevocationLifecycle and also re-establishes
+		// transition state when resuming inside a fresh process after restart.
+		if err := r.lifecycle.Prepare(ctx, transition); err != nil {
+			report.Outcome = ReconciliationPendingRecovery
+			report.PendingRecovery = true
+			return report, fmt.Errorf("%w: prepare revocation lifecycle during recovery: %w", ErrReconciliation, err)
+		}
+		if err := r.lifecycle.Commit(ctx, transition); err != nil {
+			report.Outcome = ReconciliationPendingRecovery
+			report.PendingRecovery = true
+			return report, fmt.Errorf("%w: commit revocation lifecycle during recovery: %w", ErrReconciliation, err)
+		}
+		if pending.Stage != ReconciliationStageLifecycleCommitted {
+			updated := pending
+			updated.Stage = ReconciliationStageLifecycleCommitted
+			updated.UpdatedAt = time.Now().UTC()
+			if saveErr := r.recovery.Save(ctx, updated); saveErr != nil {
+				report.Outcome = ReconciliationPendingRecovery
+				report.PendingRecovery = true
+				return report, fmt.Errorf("%w: update recovery state: %w", ErrReconciliation, saveErr)
+			}
+		}
+	}
+
+	if err := r.revisions.Publish(ctx, reservation); err != nil {
+		report.Outcome = ReconciliationPendingRecovery
+		report.PendingRecovery = true
+		return report, fmt.Errorf("%w: publish revision during recovery: %w", ErrReconciliation, err)
+	}
+	published = true
+	if clearErr := r.recovery.Clear(ctx); clearErr != nil {
+		report.Outcome = ReconciliationPendingRecovery
+		report.PendingRecovery = true
+		report.RevisionPublished = true
+		return report, fmt.Errorf("%w: clear recovery state after publish: %w", ErrReconciliation, clearErr)
+	}
+	report.Outcome = ReconciliationSucceeded
+	report.RevisionPublished = true
+	return report, nil
+}
+
+func (r *TupleReconciler) handlePostWriteFailure(
+	ctx context.Context,
+	plan TupleReconciliationPlan,
+	transition RevocationTransition,
+	stage ReconciliationStage,
+	failedStep string,
+	cause error,
+	report ReconciliationReport,
+) (ReconciliationReport, error) {
+	compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCompensationTimeout)
+	defer cancel()
+
+	var compErr error
+	if !r.disableCompensation {
+		if compLifecycle, ok := r.lifecycle.(CompensatingRevocationLifecycle); ok {
+			inverse := TupleWriteRequest{
+				StoreID:              plan.BaseRevision.StoreID,
+				AuthorizationModelID: plan.BaseRevision.AuthorizationModelID,
+				Writes:               tupleBindings(plan.Deletes),
+				Deletes:              tupleBindings(plan.Writes),
+			}
+			if writeErr := r.writer.ApplyTupleChanges(compCtx, inverse); writeErr != nil {
+				compErr = fmt.Errorf("compensate tuple changes: %w", writeErr)
+			} else if len(transition.RetiredResourceIDs) > 0 || len(transition.GrantedResourceIDs) > 0 {
+				if lifeErr := compLifecycle.Compensate(compCtx, transition); lifeErr != nil {
+					compErr = fmt.Errorf("compensate revocation lifecycle: %w", lifeErr)
+				}
+			}
+			if compErr == nil {
+				report.Outcome = ReconciliationCompensated
+				report.Compensated = true
+				return report, fmt.Errorf("%w: %s (compensated): %w", ErrReconciliation, failedStep, cause)
+			}
+		} else {
+			compErr = errors.New("revocation lifecycle does not support compensation")
+		}
+	}
+
+	record := ReconciliationRecoveryRecord{
+		Version:    ReconciliationRecoveryVersion,
+		Plan:       plan,
+		Stage:      stage,
+		FailedStep: failedStep,
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if saveErr := r.recovery.Save(compCtx, record); saveErr != nil {
+		return report, fmt.Errorf(
+			"%w: %s: %w (persist recovery state failed: %v)",
+			ErrReconciliation, failedStep, cause, saveErr,
+		)
+	}
+	report.Outcome = ReconciliationPendingRecovery
+	report.PendingRecovery = true
+	if compErr != nil {
+		return report, fmt.Errorf(
+			"%w: %s (pending recovery; compensation failed: %v): %w",
+			ErrReconciliation, failedStep, compErr, cause,
+		)
+	}
+	return report, fmt.Errorf("%w: %s (pending recovery): %w", ErrReconciliation, failedStep, cause)
+}
+
+func revTransitionForPlan(plan TupleReconciliationPlan) RevocationTransition {
+	return RevocationTransition{
+		BaseRevision:       plan.BaseRevision,
+		TargetRevision:     plan.TargetRevision,
+		RetiredResourceIDs: append([]protocol.ResourceID(nil), plan.RetiredResourceIDs...),
+		GrantedResourceIDs: append([]protocol.ResourceID(nil), plan.GrantedResourceIDs...),
+	}
+}
+
 func reconciliationTelemetryRecord(
 	report ReconciliationReport,
 	reconcileErr error,
 	elapsed time.Duration,
 ) telemetry.Record {
-	outcome := telemetry.OutcomeFailed
-	if reconcileErr == nil {
-		outcome = telemetry.OutcomeOK
+	var outcome telemetry.Outcome
+	switch report.Outcome {
+	case ReconciliationSucceeded, ReconciliationNoop:
+		if reconcileErr == nil {
+			outcome = telemetry.OutcomeOK
+		} else {
+			outcome = telemetry.OutcomeFailed
+		}
+	case ReconciliationCompensated:
+		outcome = telemetry.OutcomeCompensated
+	case ReconciliationPendingRecovery:
+		outcome = telemetry.OutcomePendingRecovery
+	default:
+		outcome = telemetry.OutcomeFailed
 	}
 	budgetResult := telemetry.BudgetPass
 	if elapsed > time.Second {

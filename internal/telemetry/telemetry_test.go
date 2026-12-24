@@ -51,6 +51,16 @@ func TestOperationalRecordRejectsCohortOnlyMeasurements(t *testing.T) {
 	if err := record.Validate(); err != nil {
 		t.Fatalf("operational record rejected operational fields: %v", err)
 	}
+	for _, outcome := range []Outcome{OutcomeCompensated, OutcomePendingRecovery} {
+		rec := record
+		rec.Event = EventPermissionedReconciliation
+		rec.Stage = StageReconciliation
+		rec.Outcome = outcome
+		rec.Counts = Counts{Samples: 1, ReconciliationAdditions: 2, ReconciliationRemovals: 1}
+		if err := rec.Validate(); err != nil {
+			t.Fatalf("reconciliation operational record rejected outcome %q: %v", outcome, err)
+		}
+	}
 }
 
 func TestJSONLDeterministicOutput(t *testing.T) {

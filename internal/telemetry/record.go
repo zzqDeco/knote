@@ -53,6 +53,8 @@ const (
 	OutcomeProviderUnavailable Outcome = "provider_unavailable"
 	OutcomeBackendUnavailable  Outcome = "backend_unavailable"
 	OutcomeBudgetExceeded      Outcome = "budget_exceeded"
+	OutcomeCompensated         Outcome = "compensated"
+	OutcomePendingRecovery     Outcome = "pending_recovery"
 	OutcomeFailed              Outcome = "failed"
 )
 
@@ -189,7 +191,7 @@ func validStage(v Stage) bool {
 func validOutcome(v Outcome) bool {
 	switch v {
 	case OutcomeOK, OutcomeAllowed, OutcomeDenied, OutcomeNotFound, OutcomeProviderUnavailable,
-		OutcomeBackendUnavailable, OutcomeBudgetExceeded, OutcomeFailed:
+		OutcomeBackendUnavailable, OutcomeBudgetExceeded, OutcomeCompensated, OutcomePendingRecovery, OutcomeFailed:
 		return true
 	default:
 		return false
