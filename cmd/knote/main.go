@@ -36,6 +36,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runRetrieveCommand(args[1:], stdout, stderr)
 	case "reconcile":
 		return runReconcileCommand(args[1:], stdout, stderr)
+	case "acl":
+		return runACLCommand(args[1:], stdout, stderr)
 	case "revoke":
 		return runRevokeCommand(args[1:], stdout, stderr)
 	case "status":
@@ -85,6 +87,7 @@ func printCLIUsage(w io.Writer) {
   knote build [flags]              Build immutable knowledge bundle
   knote retrieve [flags]           Retrieve pre-authorized evidence without inner LLM
   knote reconcile [flags]          Project and reconcile structural OpenFGA tuples
+  knote acl [flags]                Compile and sync declarative .knote/acl.yaml grants
   knote revoke [flags]             Revoke resources or refresh bundle on running server
   knote status [flags]             Show workspace bundle and git status
   knote version                    Print version metadata

@@ -437,3 +437,152 @@ func canonicalTestResourceIDs(resourceIDs ...protocol.ResourceID) []protocol.Res
 	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
 	return result
 }
+
+func TestProjectCatalogStructuralTuplesNestedFoldersLocalReBACAndValidation(t *testing.T) {
+	// 1. CanonicalFolderObject encoding, special chars, long path hash fallback, and root rejection.
+	gotObj, err := CanonicalFolderObject("kb-1", "sources/eng/rfcs/")
+	if err != nil || gotObj != "folder:kb-1/eng/rfcs" {
+		t.Fatalf("CanonicalFolderObject(eng/rfcs) = (%q, %v)", gotObj, err)
+	}
+	encodedSpecial, err := CanonicalFolderObject("kb-1", "eng/q:a #1 %20")
+	if err != nil {
+		t.Fatalf("CanonicalFolderObject special chars error: %v", err)
+	}
+	if encodedSpecial != "folder:kb-1/eng/q%3Aa%20%231%20%2520" {
+		t.Fatalf("encodedSpecial = %q", encodedSpecial)
+	}
+	longRel := "eng/" + string(bytes.Repeat([]byte("a"), 260))
+	hashedObj, err := CanonicalFolderObject("kb-1", longRel)
+	if err != nil {
+		t.Fatalf("CanonicalFolderObject long path error: %v", err)
+	}
+	if len(hashedObj) > 240 || !bytes.Contains([]byte(hashedObj), []byte("/_sha256_")) {
+		t.Fatalf("expected hash fallback for long folder path, got %q", hashedObj)
+	}
+	for _, bad := range []string{"", "sources", "sources/", "../outside"} {
+		if _, err := CanonicalFolderObject("kb-1", bad); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("CanonicalFolderObject(%q) = %v, want ErrInvalidRequest", bad, err)
+		}
+	}
+
+	// 2. Build a published catalog projection with top-level + nested folders.
+	scope := catalog.Scope{TenantID: "tenant-authz", KnowledgeBaseID: "kb-nested"}
+	versions := protocol.ResourceVersions{
+		Source: "source-v1", Content: "content-v1", ACL: "acl-v1",
+		Index: "index-v1", Graph: "graph-v1", Projection: "projection-nested-v1",
+	}
+	docSpecs := []struct {
+		key string
+		obj string
+	}{
+		{"sources/root.md", "document:root"},
+		{"sources/eng/rfcs/rfc-1.md", "document:rfc-1"},
+		{"sources/eng/restricted/secret.md", "document:secret"},
+		{"sources/hr/policy.md", "document:hr-policy"},
+	}
+	var resources []catalog.ResourceMetadata
+	var snaps []catalog.SourceDocumentSnapshot
+	for _, ds := range docSpecs {
+		dig := protocol.NewContentDigest("body-" + ds.key)
+		meta := testPublishedMetadata(t, scope, protocol.ResourceDocument, ds.key, ds.obj, dig, versions)
+		resources = append(resources, meta)
+		snaps = append(snaps, catalog.SourceDocumentSnapshot{
+			SourceKey: ds.key, SourceVersion: versions.Source, ContentDigest: dig,
+			ACLVersion: versions.ACL, AuthorizationObject: ds.obj,
+			Sensitivity: catalog.SensitivityInternal, SecurityDomain: "security-authz",
+		})
+	}
+	snapshot, err := catalog.NewSourceSnapshot(scope, "src-nested", versions.Source, "security-authz", snaps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := catalog.NewProjection(scope, versions.Projection, snapshot.Ref(), catalog.StatePublished, resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	structural, err := ProjectCatalogStructuralTuples(proj, "acme")
+	if err != nil {
+		t.Fatalf("ProjectCatalogStructuralTuples nested: %v", err)
+	}
+	if err := structural.Validate(); err != nil {
+		t.Fatalf("Validate nested structural projection: %v", err)
+	}
+
+	wantTuples := map[Tuple]struct{}{
+		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "document:root"}:                 {},
+		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "folder:kb-nested/eng"}:          {},
+		{User: "folder:kb-nested/eng", Relation: RelationParent, Object: "folder:kb-nested/eng/rfcs"}:         {},
+		{User: "folder:kb-nested/eng/rfcs", Relation: RelationParent, Object: "document:rfc-1"}:               {},
+		{User: "folder:kb-nested/eng", Relation: RelationParent, Object: "folder:kb-nested/eng/restricted"}:   {},
+		{User: "folder:kb-nested/eng/restricted", Relation: RelationParent, Object: "document:secret"}:        {},
+		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "folder:kb-nested/hr"}:           {},
+		{User: "folder:kb-nested/hr", Relation: RelationParent, Object: "document:hr-policy"}:                 {},
+	}
+	for _, tuple := range structural.Tuples {
+		delete(wantTuples, tuple)
+	}
+	if len(wantTuples) != 0 {
+		t.Fatalf("missing nested folder structural tuples: %#v", wantTuples)
+	}
+
+	// 3. Evaluate LocalAuthorizer inheritance, sibling isolation, restriction, and ListObjects.
+	allTuples := append([]Tuple{}, structural.Tuples...)
+	allTuples = append(allTuples,
+		Tuple{User: "user:alice", Relation: RelationMember, Object: "organization:acme"},
+		Tuple{User: "user:bob", Relation: RelationMember, Object: "organization:acme"},
+		Tuple{User: "user:alice", Relation: RelationViewer, Object: "folder:kb-nested/eng"},
+		Tuple{User: "user:*", Relation: RelationRestricted, Object: "folder:kb-nested/eng/restricted"},
+		Tuple{User: "user:bob", Relation: RelationViewer, Object: "folder:kb-nested/eng/restricted"},
+	)
+	authorizer, err := NewLocalAuthorizer(openFGATestModelID, allTuples)
+	if err != nil {
+		t.Fatalf("NewLocalAuthorizer: %v", err)
+	}
+	ctx := context.Background()
+	check := func(user, obj string, want bool) {
+		t.Helper()
+		dec, err := authorizer.Check(ctx, CheckRequest{
+			User: user, Relation: RelationCanView, Object: obj,
+			AuthorizationModelID: openFGATestModelID, Consistency: ConsistencyHigherConsistency,
+		})
+		if err != nil || dec.Allowed != want {
+			t.Fatalf("Check(%s, %s) = (allowed=%v, err=%v), want %v", user, obj, dec.Allowed, err, want)
+		}
+	}
+	check("user:alice", "document:rfc-1", true)
+	check("user:alice", "document:secret", false)
+	check("user:alice", "document:hr-policy", false)
+	check("user:alice", "document:root", false)
+	check("user:bob", "document:secret", true)
+	check("user:bob", "document:rfc-1", false)
+
+	listFolders, err := authorizer.ListObjects(ctx, ListObjectsRequest{
+		User: "user:alice", Relation: RelationCanView, Type: TypeFolder,
+		AuthorizationModelID: openFGATestModelID, Consistency: ConsistencyHigherConsistency,
+	})
+	if err != nil {
+		t.Fatalf("ListObjects(folder): %v", err)
+	}
+	if len(listFolders.Objects) != 2 || listFolders.Objects[0] != "folder:kb-nested/eng" || listFolders.Objects[1] != "folder:kb-nested/eng/rfcs" {
+		t.Fatalf("alice ListObjects(folder) = %+v, want [eng, eng/rfcs]", listFolders.Objects)
+	}
+
+	// 4. Cycle detection in StructuralTupleProjection.Validate().
+	cyclic := StructuralTupleProjection{
+		ProjectionVersion:   "prj-cycle",
+		OrganizationObject:  "organization:acme",
+		KnowledgeBaseObject: "knowledge_base:kb-nested",
+		Tuples: []Tuple{
+			{User: "organization:acme", Relation: RelationOrganization, Object: "folder:kb-nested/a"},
+			{User: "folder:kb-nested/b", Relation: RelationParent, Object: "folder:kb-nested/a"},
+			{User: "organization:acme", Relation: RelationOrganization, Object: "folder:kb-nested/b"},
+			{User: "folder:kb-nested/a", Relation: RelationParent, Object: "folder:kb-nested/b"},
+			{User: "organization:acme", Relation: RelationOrganization, Object: "knowledge_base:kb-nested"},
+		},
+	}
+	sort.Slice(cyclic.Tuples, func(i, j int) bool { return tupleLess(cyclic.Tuples[i], cyclic.Tuples[j]) })
+	if err := cyclic.Validate(); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("cyclic folder structural projection error = %v, want ErrInvalidRequest", err)
+	}
+}

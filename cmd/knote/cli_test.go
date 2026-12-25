@@ -711,6 +711,82 @@ func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.
 	}
 }
 
+func TestCLIACLCommandAndRevokeBySource(t *testing.T) {
+	clearKnoteEnv(t)
+	workspace := t.TempDir()
+	mustWriteCLIFile(t, filepath.Join(workspace, "sources", "eng", "rfcs", "001.md"), "# RFC 001\n\nFolder ReBAC spec.\n")
+	mustWriteCLIFile(t, filepath.Join(workspace, "sources", "eng", "secret.md"), "# Secret\n\nRestricted eng doc.\n")
+	runCLIBuildJSON(t, workspace)
+
+	aclYAML := `version: 1
+organization: acme
+members:
+  - user:alice
+  - group:eng#member
+groups:
+  eng:
+    - user:alice
+folders:
+  eng:
+    viewers: [group:eng#member]
+documents:
+  sources/eng/secret.md:
+    restricted: true
+    viewers: [user:alice]
+`
+	mustWriteCLIFile(t, filepath.Join(workspace, ".knote", "acl.yaml"), aclYAML)
+
+	// Dry-run knote acl compiles cleanly without OpenFGA env.
+	var out, errBuf bytes.Buffer
+	if code := runCLI([]string{"acl", "--workspace", workspace, "--dry-run", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("knote acl --dry-run failed code=%d stderr=%s", code, errBuf.String())
+	}
+	var aclSummary struct {
+		Applied     bool          `json:"applied"`
+		TupleCount  int           `json:"tuple_count"`
+		WritesCount int           `json:"writes_count"`
+		Tuples      []authz.Tuple `json:"tuples"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &aclSummary); err != nil {
+		t.Fatalf("decode acl JSON: %v\n%s", err, out.String())
+	}
+	if aclSummary.Applied || aclSummary.TupleCount != 6 || aclSummary.WritesCount != 6 {
+		t.Fatalf("unexpected acl dry-run summary: %+v", aclSummary)
+	}
+
+	// Revoke with --source sends normalized source_paths to /v1/admin/revoke.
+	const adminSecret = "test-cli-source-revoke-token"
+	t.Setenv(adminTokenEnv, adminSecret)
+	var gotReq struct {
+		ResourceIDs []string `json:"resource_ids"`
+		SourcePaths []string `json:"source_paths"`
+		Retire      bool     `json:"retire"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+			t.Errorf("decode revoke body: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"revision_epoch":2,"cache_epoch":2,"revoked_count":5,"retired":true}`))
+	}))
+	defer srv.Close()
+
+	// Invalid path traversal fails fast with exit code 2.
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"revoke", "--endpoint", srv.URL, "--source", "../secret"}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("invalid --source code = %d, want 2", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"revoke", "--endpoint", srv.URL, "--source", "eng,sources/eng/secret.md", "--retire", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("revoke --source failed code=%d stderr=%s", code, errBuf.String())
+	}
+	if !gotReq.Retire || len(gotReq.SourcePaths) != 2 || gotReq.SourcePaths[0] != "sources/eng" || gotReq.SourcePaths[1] != "sources/eng/secret.md" {
+		t.Fatalf("unexpected --source revoke payload: %+v", gotReq)
+	}
+}
+
 func mustWriteCLIFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

@@ -75,6 +75,30 @@ func (t Tuple) Validate() error {
 		default:
 			return invalidTuple(t)
 		}
+	case TypeFolder:
+		switch t.Relation {
+		case RelationOrganization:
+			if !isDirectType(subject, TypeOrganization) {
+				return invalidTuple(t)
+			}
+		case RelationParent:
+			if !(isDirectType(subject, TypeKnowledgeBase) || isDirectType(subject, TypeFolder)) {
+				return invalidTuple(t)
+			}
+			if t.User == t.Object {
+				return invalidTuple(t)
+			}
+		case RelationViewer, RelationEditor:
+			if !(isDirectUser(subject) || isGroupMemberset(subject)) {
+				return invalidTuple(t)
+			}
+		case RelationRestricted:
+			if !isRestrictedWildcard(subject) {
+				return invalidTuple(t)
+			}
+		default:
+			return invalidTuple(t)
+		}
 	case TypeDocument:
 		switch t.Relation {
 		case RelationOrganization:
@@ -82,7 +106,7 @@ func (t Tuple) Validate() error {
 				return invalidTuple(t)
 			}
 		case RelationParent:
-			if !isDirectType(subject, TypeKnowledgeBase) {
+			if !(isDirectType(subject, TypeKnowledgeBase) || isDirectType(subject, TypeFolder)) {
 				return invalidTuple(t)
 			}
 		case RelationViewer, RelationEditor:
@@ -442,7 +466,7 @@ func (a *LocalAuthorizer) ListObjects(ctx context.Context, request ListObjectsRe
 		return empty, contextFailure(err)
 	}
 	switch request.Type {
-	case TypeGroup, TypeOrganization, TypeKnowledgeBase, TypeDocument, TypeEntity, TypeClaim:
+	case TypeGroup, TypeOrganization, TypeKnowledgeBase, TypeFolder, TypeDocument, TypeEntity, TypeClaim:
 	default:
 		return empty, fmt.Errorf("%w: unsupported object type %q", ErrInvalidRequest, request.Type)
 	}
@@ -551,6 +575,8 @@ func (a *LocalAuthorizer) evaluateLocked(user, relation, object string, state *e
 		return a.directLocked(user, relation, object, state)
 	case TypeKnowledgeBase:
 		return a.evaluateKnowledgeBaseLocked(user, relation, object, state)
+	case TypeFolder:
+		return a.evaluateFolderLocked(user, relation, object, state)
 	case TypeDocument:
 		return a.evaluateDocumentLocked(user, relation, object, state)
 	case TypeEntity:
@@ -578,6 +604,45 @@ func (a *LocalAuthorizer) evaluateKnowledgeBaseLocked(user, relation, object str
 		return a.intersectOrganizationLocked(user, RelationEditor, object, state)
 	default:
 		return false, unsupportedRelation(TypeKnowledgeBase, relation)
+	}
+}
+
+func (a *LocalAuthorizer) evaluateFolderLocked(user, relation, object string, state *evaluationState) (bool, error) {
+	switch relation {
+	case RelationOrganization, RelationParent, RelationViewer, RelationEditor, RelationRestricted:
+		return a.directLocked(user, relation, object, state)
+	case relationInheritedReader, relationInheritedEditor:
+		restricted, err := a.directLocked(user, RelationRestricted, object, state)
+		if err != nil || restricted {
+			return false, err
+		}
+		parentRelation := RelationCanView
+		if relation == relationInheritedEditor {
+			parentRelation = RelationCanEdit
+		}
+		return a.memberOfRelatedObjectsLocked(user, RelationParent, parentRelation, object, state)
+	case relationUnscopedReader:
+		viewer, err := a.directLocked(user, RelationViewer, object, state)
+		if err != nil || viewer {
+			return viewer, err
+		}
+		editor, err := a.directLocked(user, RelationEditor, object, state)
+		if err != nil || editor {
+			return editor, err
+		}
+		return a.evaluateLocked(user, relationInheritedReader, object, state)
+	case relationUnscopedEditor:
+		editor, err := a.directLocked(user, RelationEditor, object, state)
+		if err != nil || editor {
+			return editor, err
+		}
+		return a.evaluateLocked(user, relationInheritedEditor, object, state)
+	case RelationCanView:
+		return a.intersectOrganizationLocked(user, relationUnscopedReader, object, state)
+	case RelationCanEdit:
+		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
+	default:
+		return false, unsupportedRelation(TypeFolder, relation)
 	}
 }
 

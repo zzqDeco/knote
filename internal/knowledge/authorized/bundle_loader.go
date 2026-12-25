@@ -200,6 +200,132 @@ func (l *BundleEvidenceLoader) FilterHandlesByPathPrefix(
 	return filtered, nil
 }
 
+// ResolveRevocationTargets expands one or more workspace source file paths or
+// folder prefixes (e.g. "sources/eng", "eng/spec.md") into the complete sorted
+// set of serving resource IDs (documents, chunks, entities, source/object
+// claims, and dependent derived artifacts) to revoke or retire. It fails closed
+// if any input path is invalid or matches zero serving documents.
+func (l *BundleEvidenceLoader) ResolveRevocationTargets(
+	ctx context.Context,
+	sourcePaths []string,
+) ([]protocol.ResourceID, error) {
+	if len(sourcePaths) == 0 {
+		return nil, fmt.Errorf("at least one source path is required")
+	}
+	prefixes := make([]string, len(sourcePaths))
+	for i, raw := range sourcePaths {
+		if strings.TrimSpace(raw) == "" {
+			return nil, fmt.Errorf("source path cannot be empty")
+		}
+		normalized, err := protocol.NormalizeQueryPathPrefix(raw)
+		if err != nil {
+			return nil, fmt.Errorf("source path %q: %w", raw, err)
+		}
+		prefixes[i] = normalized
+	}
+	index, err := l.loadIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	matchedPaths := make(map[string]struct{})
+	for i, prefix := range prefixes {
+		count := 0
+		for docID, doc := range index.documents {
+			if _, serving := index.handles[docID]; !serving {
+				continue
+			}
+			if protocol.MatchesQueryPathPrefix(doc.Path, prefix) {
+				matchedPaths[doc.Path] = struct{}{}
+				count++
+			}
+		}
+		if count == 0 {
+			return nil, fmt.Errorf("no serving document matches source path %q", sourcePaths[i])
+		}
+	}
+
+	targetSet := make(map[protocol.ResourceID]struct{})
+	for resourceID, handle := range index.handles {
+		if srcPath, ok := index.sourcePathByResource[resourceID]; ok {
+			if _, matched := matchedPaths[srcPath]; matched {
+				targetSet[resourceID] = struct{}{}
+				continue
+			}
+		}
+		switch handle.Type {
+		case protocol.ResourceClaim:
+			meta, ok := index.metadata[resourceID]
+			if !ok || meta.ClaimRecord == nil {
+				continue
+			}
+			for _, endpointID := range []protocol.ResourceID{
+				meta.ClaimRecord.SubjectResourceID,
+				meta.ClaimRecord.ObjectResourceID,
+			} {
+				if srcPath, ok := index.sourcePathByResource[endpointID]; ok {
+					if _, matched := matchedPaths[srcPath]; matched {
+						targetSet[resourceID] = struct{}{}
+						break
+					}
+				}
+			}
+		case protocol.ResourceDerivedArtifact:
+			if index.derivedDependsOnMatchedPath(resourceID, matchedPaths) {
+				targetSet[resourceID] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]protocol.ResourceID, 0, len(targetSet))
+	for id := range targetSet {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no serving resources matched revocation targets")
+	}
+	return out, nil
+}
+
+func (i selectedBundleIndex) derivedDependsOnMatchedPath(
+	derivedID protocol.ResourceID,
+	matchedPaths map[string]struct{},
+) bool {
+	meta, ok := i.metadata[derivedID]
+	if !ok {
+		return false
+	}
+	checkDep := func(depID protocol.ResourceID) bool {
+		if srcPath, ok := i.sourcePathByResource[depID]; ok {
+			if _, matched := matchedPaths[srcPath]; matched {
+				return true
+			}
+		}
+		if doc, ok := i.documents[depID]; ok {
+			if _, matched := matchedPaths[doc.Path]; matched {
+				return true
+			}
+		}
+		return false
+	}
+	for _, depID := range meta.Dependencies {
+		if checkDep(depID) {
+			return true
+		}
+	}
+	if meta.DerivedArtifactSecurity != nil {
+		for _, group := range meta.DerivedArtifactSecurity.Supports {
+			for _, res := range group.Resources {
+				if checkDep(res.ResourceID) || checkDep(res.AuthorizationResourceID) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 type selectedBundleIndex struct {
 	snapshot             repository.SelectedArtifactBundle
 	projection           catalog.Projection

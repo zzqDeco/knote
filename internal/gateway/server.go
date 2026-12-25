@@ -299,7 +299,8 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				return
 			}
 			var req struct {
-				ResourceIDs []protocol.ResourceID `json:"resource_ids"`
+				ResourceIDs []protocol.ResourceID `json:"resource_ids,omitempty"`
+				SourcePaths []string              `json:"source_paths,omitempty"`
 				Retire      bool                  `json:"retire,omitempty"`
 			}
 			if err := decodeStrictJSON(body, &req); err != nil {
@@ -311,7 +312,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				writeJSONError(w, http.StatusBadRequest, "invalid_request")
 				return
 			}
-			result, err := cfg.Scope.Revoke(r.Context(), req.ResourceIDs, req.Retire)
+			result, err := cfg.Scope.RevokeTargets(r.Context(), req.ResourceIDs, req.SourcePaths, req.Retire)
 			if err != nil {
 				metrics.RecordAdminAction("revoke", "error")
 				audit.emit(AdminAuditEvent{

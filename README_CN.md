@@ -33,9 +33,9 @@
 | 维度 | 能力说明（`v0.7.0`） |
 | :--- | :--- |
 | **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；零外部依赖无内容 Prometheus `GET /metrics`（支持 `KNOTE_METRICS_TOKEN`）；带审计日志的 `/v1/admin/{refresh,revoke}` 及精简 distroless `Dockerfile` / `docker-compose.yml` |
-| **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；OpenFGA `StreamedListObjects` 排序前发现下推（单类型 > 50 对象走单次流式下推）；预构建中英文分词作用域倒排 BM25；可选离线 `embeddings.jsonl` 持久化（按内容摘要增量复用）+ `knote serve` 真实预过滤 Vector RRF 融合；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
-| **结构化 ReBAC 对账** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、`document`、`entity`、`claim`）；`knote reconcile` 原子持久化本地状态（`.knote/openfga_structural_state.json`），文档删除时向 OpenFGA 真实删边，同时绝不改动人工/IdP 授予的 ACL（`member`、`viewer`、`editor`、`restricted`） |
-| **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；仅保留三个直接 Go 依赖（`openfga/go-sdk`、`yaml.v3`、`golang.org/x/sys`）的超精简单二进制 |
+| **纯 Go 混合检索** | 结构感知 Markdown 编译（YAML frontmatter、标题面包屑、代码块保护、精确字节/行号跨度、全量 chunk `Statement` 索引、跨文档 Markdown/WikiLink `Claim` 与 `Relation` 构图）；`O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；OpenFGA `StreamedListObjects` 排序前发现下推（单类型 > 50 对象走单次流式下推）；预构建中英文分词作用域倒排 BM25；可选离线 `embeddings.jsonl` 持久化（按内容摘要增量复用）+ `knote serve` 真实预过滤 Vector RRF 融合；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；可读引用元数据 `EvidenceMetadata`、防探测 `top_k` / `path_prefix` 作用域检索及多谓词 `claim_bindings.jsonl` 遍历（`depends_on`、`derived_from`、`part_of`、`related_to`、`supports`） |
+| **目录 ReBAC 与声明式 ACL** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、递归 `folder`、`document`、`entity`、`claim`）；`knote reconcile` 通过 `.knote/openfga_structural_state.json` 增量同步结构边（`organization`、`parent`、`source_document`、`subject`、`object`），`knote acl` 通过 `.knote/openfga_acl_state.json` 编译并增量同步声明式 `.knote/acl.yaml` 授权（`member`、`viewer`、`editor`、`restricted`），两平面互不越界 |
+| **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；按资源 ID 或目录/源路径前缀吊销（`knote revoke --source ...`）；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；仅保留三个直接 Go 依赖（`openfga/go-sdk`、`yaml.v3`、`golang.org/x/sys`）的超精简单二进制 |
 
 ---
 
@@ -165,18 +165,21 @@ export KNOTE_OPENFGA_MODEL_ID=$(printf '%s' "$STORE_OUT" | jq -r '.model.id // .
 ./bin/knote reconcile --workspace ./my-kb --org acme --json
 ```
 
-为用户 `alice` 授予组织成员资格和知识库可读权限。**注意：`knote reconcile` 只同步知识库结构关系**，绝不管理人工或 IdP 权限；如果不写主体 ACL，所有查询默认 Fail-Closed 返回 `protected content is unavailable`：
+为用户 `alice` 授予组织成员资格和知识库可读权限。**注意：`knote reconcile` 只同步结构关系**（`organization`、`knowledge_base`、`folder`、`document`、`entity`、`claim`），主体授权（`member`、`viewer`、`editor`、`restricted`）可通过声明式 `.knote/acl.yaml`（`knote acl`）或直接由 IdP / OpenFGA CLI 同步：
 
 ```bash
-GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 tuple write \
-  --api-url "$KNOTE_OPENFGA_ENDPOINT" --api-token "$KNOTE_OPENFGA_API_TOKEN" \
-  --store-id "$KNOTE_OPENFGA_STORE_ID" --model-id "$KNOTE_OPENFGA_MODEL_ID" \
-  user:alice member organization:acme
+cat <<'EOF' > ./my-kb/.knote/acl.yaml
+version: 1
+organization: acme
+members:
+  - user:alice
+knowledge_base:
+  viewers:
+    - user:alice
+EOF
 
-GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 tuple write \
-  --api-url "$KNOTE_OPENFGA_ENDPOINT" --api-token "$KNOTE_OPENFGA_API_TOKEN" \
-  --store-id "$KNOTE_OPENFGA_STORE_ID" --model-id "$KNOTE_OPENFGA_MODEL_ID" \
-  user:alice viewer knowledge_base:KnoteKB
+# 增量同步声明式 ACL（自动持久化 .knote/openfga_acl_state.json，后续删权限自动向 OpenFGA 删边）
+./bin/knote acl --workspace ./my-kb --json
 ```
 
 ### 4. 启动在线 MCP 网关（`knote serve`）
@@ -274,12 +277,12 @@ MCP 宿主配置示例（Claude Code / Cursor / Codex）：
 ### 6. 在线撤销、零停机热重载与 Headless CLI
 
 ```bash
-# CLI 无头受权检索（适合脚本与 CI）
+# CLI 无头受权检索（支持 --top-k 与 --path-prefix 作用域过滤）
 KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alice_v1 \
-  ./bin/knote retrieve --workspace ./my-kb --query "zero-trust" --include-paths --json
+  ./bin/knote retrieve --workspace ./my-kb --query "zero-trust" --top-k 5 --path-prefix handbook.md --include-paths --json
 
-# 立即撤销资源缓存（加 --retire 可全局退役该资源）
-./bin/knote revoke --endpoint http://127.0.0.1:8090 --resource res_0123... --json
+# 按资源 ID 或源文件/目录前缀立即撤销缓存（加 --retire 可全局退役）
+./bin/knote revoke --endpoint http://127.0.0.1:8090 --source sources/handbook.md --json
 
 # 重新 build & reconcile 后热切换当前服务知识包（无需重启）
 ./bin/knote revoke --endpoint http://127.0.0.1:8090 --refresh --json
@@ -298,14 +301,14 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | `GET /healthz` | 无（无内容响应） | 返回 `200`（`status`、`backend`、`projection_ready`）；若当前知识包与工作区指针不一致则返回 `503` |
 | `GET /metrics` | 可选 `KNOTE_METRICS_TOKEN` Bearer | 闭式无内容 Prometheus `0.0.4` 指标（HTTP/MCP/工具/管理耗时与计数、Scope Epoch 与 OpenFGA BatchCheck 统计）；可通过 `--enable-metrics=false` 关闭 |
 | `POST /mcp` | Bearer JWT（`HS256` 或 `JWKS`） | Streamable HTTP MCP 端点；校验 `--allowed-origins`（`403`）、并发上限（`503`）、每主体限流（`429` + `Retry-After`）、鉴权（`401`）、方法限制（`405`）与严格 JSON 参数校验（未知/走私字段直接 `-32602`） |
-| `POST /v1/admin/revoke` | `KNOTE_ADMIN_TOKEN` Bearer | 轮转缓存 Epoch 并使 `{resource_ids, retire}` 失效，可选写入无内容审计 JSONL |
+| `POST /v1/admin/revoke` | `KNOTE_ADMIN_TOKEN` Bearer | 轮转缓存 Epoch 并使 `{resource_ids, source_paths, retire}` 失效（目录/文件路径前缀自动展开至全部关联资源），可选写入无内容审计 JSONL |
 | `POST /v1/admin/refresh` | `KNOTE_ADMIN_TOKEN` Bearer | 原子切换最新发布的知识包作用域并轮转 Epoch，无需重启进程 |
 
 ### MCP 工具契约（`additionalProperties: false`）
 
 | 工具名 | 入参 Schema | 行为说明 |
 | :--- | :--- | :--- |
-| `knote_retrieve_evidence` | `query`（string, minLength `1`, **必填**），`include_paths`（boolean, 可选） | 前置 OpenFGA 授权 + 作用域检索 + 实时 Claim 遍历；返回 `mode: "evidence_only"`、`evidence_package.items`、精准匹配 chunk 片段 `supporting_evidence` 及可选实体-断言路径 `paths` |
+| `knote_retrieve_evidence` | `query`（string, minLength `1`, **必填**），`include_paths`（boolean, 可选），`top_k`（integer `1..100`, 可选），`path_prefix`（string 相对文件/目录前缀, 可选） | 前置 OpenFGA 授权 + 防探测 `path_prefix` 过滤 + 作用域检索 + 实时 Claim 遍历；返回 `mode: "evidence_only"`、带 `metadata`（`source_path`、`title`、`heading_path`、`span`、`line_span`）的 `evidence_package.items`、精准匹配 chunk 片段 `supporting_evidence` 及可选实体-断言路径 `paths` |
 | `knote_open_citation` | `evidence_package`（object, **必填**），`citation_handle`（string, minLength `1`, **必填**） | 校验摘要与水印绑定，并在 OpenFGA 实时复核权限后返回对应原文或 chunk 片段；失败统一返回 `"citation is unavailable"` |
 | `knote_read_derived_artifact` | `resource`（object `ResourceHandle`, **必填**） | 校验派生摘要包血缘并实时检查全部支撑源权限边界 |
 | `knote_scope_status` | `{}`（空对象） | 返回当前知识包版本、OpenFGA Store/Model、Revision Epoch、Cache Epoch 与同步状态（无业务内容） |
@@ -400,9 +403,10 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | :--- | :--- | :--- |
 | `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`）, `--enable-metrics`（`true`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
 | `knote build` | `--workspace`, `--retain-bundles`（`5`）, `--no-embed`, `--json` | 原生纯 Go 从 `sources/` 构建不可变知识包（可选增量生成 `embeddings.jsonl`）并执行旧版本 GC |
-| `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组并增量写入/删除至 OpenFGA |
-| `knote retrieve` | `--workspace`, `--query`（必填）, `--fake`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
-| `knote revoke` | `--endpoint`, `--resource`（逗号分隔）, `--retire`, `--refresh`, `--json` | 触发缓存 Epoch 失效、资源全局退役或线上热重载 |
+| `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组（含递归 `folder` 目录层级）并增量写入/删除至 OpenFGA |
+| `knote acl` | `--workspace`, `--file`（`.knote/acl.yaml`）, `--dry-run`, `--full`, `--state-file`, `--json` | 编译并增量同步声明式人工/IdP 授权（`member`/`viewer`/`editor`/`restricted`）至 OpenFGA |
+| `knote retrieve` | `--workspace`, `--query`（必填）, `--top-k`, `--path-prefix`, `--fake`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
+| `knote revoke` | `--endpoint`, `--resource`（逗号分隔）, `--source`（逗号分隔路径/目录前缀）, `--retire`, `--refresh`, `--json` | 按资源 ID 或源文件/目录前缀触发缓存 Epoch 失效、全局退役或线上热重载 |
 | `knote status` | `--workspace`, `--json` | 查看当前知识包就绪状态、作用域与 Git 状态 |
 | `knote version` / `knote --version` | — | 打印内嵌版本、提交 SHA 与构建时间元数据 |
 

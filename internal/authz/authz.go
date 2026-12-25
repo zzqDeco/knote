@@ -2,11 +2,14 @@ package authz
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/zzqDeco/knote/internal/protocol"
 )
@@ -26,6 +29,7 @@ const (
 	TypeGroup         = "group"
 	TypeOrganization  = "organization"
 	TypeKnowledgeBase = "knowledge_base"
+	TypeFolder        = "folder"
 	TypeDocument      = "document"
 	TypeEntity        = "entity"
 	TypeClaim         = "claim"
@@ -356,4 +360,63 @@ func validateToken(name, value string) error {
 		}
 	}
 	return nil
+}
+
+// CanonicalFolderObject maps a knowledge base identifier and workspace-relative
+// folder path inside sources/ (e.g. "eng/rfcs" or "sources/eng/rfcs/") to a
+// deterministic, collision-free OpenFGA folder object ID.
+func CanonicalFolderObject(knowledgeBaseID, rawFolderPath string) (string, error) {
+	if err := validateToken("knowledge_base_id", knowledgeBaseID); err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(knowledgeBaseID, "/:#*") {
+		return "", fmt.Errorf("%w: knowledge_base_id %q contains invalid folder object characters", ErrInvalidRequest, knowledgeBaseID)
+	}
+	relDir, err := canonicalFolderRelativeDir(rawFolderPath)
+	if err != nil {
+		return "", err
+	}
+	encoded := encodeFolderPath(relDir)
+	obj := TypeFolder + ":" + knowledgeBaseID + "/" + encoded
+	if len(obj) > 240 {
+		sum := sha256.Sum256([]byte(knowledgeBaseID + "\x00" + relDir))
+		obj = TypeFolder + ":" + knowledgeBaseID + "/_sha256_" + hex.EncodeToString(sum[:16])
+	}
+	if err := validateObject("folder_object", obj); err != nil {
+		return "", err
+	}
+	return obj, nil
+}
+
+func canonicalFolderRelativeDir(rawFolderPath string) (string, error) {
+	normalized, err := protocol.NormalizeQueryPathPrefix(rawFolderPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	trimmed := strings.TrimSuffix(normalized, "/")
+	if trimmed == "" || trimmed == "sources" {
+		return "", fmt.Errorf("%w: folder path must specify a subdirectory under sources/", ErrInvalidRequest)
+	}
+	relDir := strings.TrimPrefix(trimmed, "sources/")
+	if relDir == "" || relDir == trimmed {
+		return "", fmt.Errorf("%w: folder path must lie inside sources/", ErrInvalidRequest)
+	}
+	return relDir, nil
+}
+
+func encodeFolderPath(relDir string) string {
+	var b strings.Builder
+	b.Grow(len(relDir))
+	var utf8Buf [utf8.UTFMax]byte
+	for _, r := range relDir {
+		if r == '%' || r == ':' || r == '#' || r == '*' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			n := utf8.EncodeRune(utf8Buf[:], r)
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&b, "%%%02X", utf8Buf[i])
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
