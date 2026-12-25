@@ -678,12 +678,8 @@ func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.
 	if _, err := os.Stat(filepath.Join(bundlesDir, lastBuild.BundleManifest.ProjectionID)); err != nil {
 		t.Fatalf("active bundle %s missing after GC: %v", lastBuild.BundleManifest.ProjectionID, err)
 	}
-	journalSuccessors, err := filepath.Glob(filepath.Join(workspace, ".knote", "projections", "by-base", "*", "successors", "*"))
-	if err != nil {
-		t.Fatalf("glob projection journals: %v", err)
-	}
-	if len(journalSuccessors) != 2 {
-		t.Fatalf("retained projection journal count = %d (%v), want 2", len(journalSuccessors), journalSuccessors)
+	if _, err := os.Stat(filepath.Join(workspace, ".knote", "projections")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected legacy .knote/projections WAL directory: %v", err)
 	}
 
 	// Status confirms active bundle serves cleanly.

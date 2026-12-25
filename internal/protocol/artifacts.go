@@ -104,7 +104,7 @@ func (m ArtifactBundleManifest) Validate() error {
 	}
 	switch m.GraphBindingContractVersion {
 	case 0:
-	case GraphBindingContractVersionV1, GraphBindingContractVersion:
+	case GraphBindingContractVersion:
 		required[GraphBindingsArtifactPath] = false
 		required[ClaimBindingsArtifactPath] = false
 	default:

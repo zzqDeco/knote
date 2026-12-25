@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,17 +15,12 @@ import (
 )
 
 type Store struct {
-	workspace                  string
-	beforePointerWrite         func(protocol.ArtifactCurrentPointer) error
-	beforeCompatibilityPublish func() error
+	workspace          string
+	beforePointerWrite func(protocol.ArtifactCurrentPointer) error
 }
 
 func New(workspace string) Store {
 	return Store{workspace: workspace}
-}
-
-func (s Store) ProjectionStoreRoot() string {
-	return filepath.Join(s.workspace, ".knote", "projections")
 }
 
 func (s Store) Config(ctx context.Context) (repository.Config, error) {
@@ -110,32 +104,22 @@ func (s Store) ReadManifest(ctx context.Context) (protocol.ArtifactManifest, err
 	if err := ctx.Err(); err != nil {
 		return protocol.ArtifactManifest{}, err
 	}
-	if manifest, err := s.ReadCurrentArtifactManifest(ctx); err == nil {
-		return manifest.Compatibility, nil
-	} else if !errors.Is(err, repository.ErrArtifactCurrentNotFound) {
-		return protocol.ArtifactManifest{}, err
-	}
-	data, err := os.ReadFile(filepath.Join(s.workspace, "artifacts", "manifest.json"))
+	manifest, err := s.ReadCurrentArtifactManifest(ctx)
 	if err != nil {
 		return protocol.ArtifactManifest{}, err
 	}
-	var manifest protocol.ArtifactManifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return protocol.ArtifactManifest{}, err
-	}
-	return manifest, nil
+	return manifest.Compatibility, nil
 }
 
 func (s Store) ReadSummaries(ctx context.Context) ([]protocol.Summary, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(s.workspace, "artifacts", "summaries.jsonl")
-	if manifest, err := s.ReadCurrentArtifactManifest(ctx); err == nil {
-		path = filepath.Join(s.workspace, "artifacts", "bundles", manifest.ProjectionID, "summaries.jsonl")
-	} else if !errors.Is(err, repository.ErrArtifactCurrentNotFound) {
+	manifest, err := s.ReadCurrentArtifactManifest(ctx)
+	if err != nil {
 		return nil, err
 	}
+	path := filepath.Join(s.workspace, "artifacts", "bundles", manifest.ProjectionID, "summaries.jsonl")
 	var summaries []protocol.Summary
 	if err := readJSONL(path, func(data []byte) error {
 		var summary protocol.Summary

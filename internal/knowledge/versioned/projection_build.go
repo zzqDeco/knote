@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -39,11 +37,8 @@ type embeddingBuildStats struct {
 }
 
 type projectionBuild struct {
-	store            *catalog.ProjectionStore
 	base             catalog.Projection
 	publicationBase  repository.ArtifactPublicationBase
-	current          catalog.Projection
-	plan             catalog.ProjectionPlan
 	nonBlankDocCount int
 	embeddings       embeddingBuildStats
 	noop             bool
@@ -55,10 +50,6 @@ type MaterializationAuthorizationScope struct {
 	TenantID        string
 	KnowledgeBaseID string
 	ACLWatermark    string
-}
-
-type projectionRootProvider interface {
-	ProjectionStoreRoot() string
 }
 
 func (s service) prepareArtifactProjection(ctx context.Context) (repository.ArtifactSet, projectionBuild, error) {
@@ -425,53 +416,13 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 	if err != nil {
 		return repository.ArtifactSet{}, projectionBuild{}, err
 	}
-	if current.Version == projectionVersion {
-		return set, projectionBuild{
-			base: current, publicationBase: publicationBase, current: current,
-			nonBlankDocCount: nonBlankDocCount, embeddings: embStats, noop: true,
-		}, nil
-	}
-	projectionRoot := filepath.Join(s.workspace, ".knote", "projections")
-	if provider, ok := s.repo.(projectionRootProvider); ok {
-		projectionRoot = provider.ProjectionStoreRoot()
-	}
-	storeRoot := projectionJournalRoot(projectionRoot, current.Version, projectionVersion)
-	store, err := catalog.NewProjectionStore(storeRoot)
-	if err != nil {
-		return repository.ArtifactSet{}, projectionBuild{}, err
-	}
-	if err := store.InitializeServing(current); err != nil {
-		if !errors.Is(err, catalog.ErrJournalConflict) {
-			return repository.ArtifactSet{}, projectionBuild{}, err
-		}
-		serving, servingErr := store.ServingProjection()
-		if servingErr != nil || serving.Version != projectionVersion {
-			return repository.ArtifactSet{}, projectionBuild{}, err
-		}
-		return set, projectionBuild{
-			store: store, base: current, publicationBase: publicationBase,
-			current: serving, nonBlankDocCount: nonBlankDocCount, embeddings: embStats, noop: true,
-		}, nil
-	}
-	build := projectionBuild{
-		store: store, base: current, publicationBase: publicationBase, current: current,
-		nonBlankDocCount: nonBlankDocCount, embeddings: embStats,
-	}
-	runID, idempotencyKey, err := nextProjectionRunIdentity(store, projectionVersion)
-	if err != nil {
-		return repository.ArtifactSet{}, projectionBuild{}, err
-	}
-	run := catalog.SyncRun{
-		RunID: runID, Scope: scope, SourceSnapshot: snapshot.Ref(),
-		BaseProjectionVersion: current.Version, ProjectionVersion: projectionVersion,
-		IdempotencyKey: idempotencyKey, Reconciliation: catalog.ReconciliationFull,
-		State: catalog.RunStaged,
-	}
-	build.plan, err = catalog.PlanResources(run, current, resources)
-	if err != nil {
-		return repository.ArtifactSet{}, projectionBuild{}, err
-	}
-	return set, build, nil
+	return set, projectionBuild{
+		base:             current,
+		publicationBase:  publicationBase,
+		nonBlankDocCount: nonBlankDocCount,
+		embeddings:       embStats,
+		noop:             current.Version == projectionVersion,
+	}, nil
 }
 
 func derivedArtifactSecurityIdentity(metadata catalog.ResourceMetadata) protocol.DerivedArtifactResourceIdentity {
@@ -527,10 +478,6 @@ func permissionedDerivedBuildConfigVersion(
 		authorization.ACLWatermark,
 	}
 	return "build_" + fullHash([]byte(strings.Join(bindings, "\x00")))[:24]
-}
-
-func projectionJournalRoot(root, baseVersion, projectionVersion string) string {
-	return filepath.Join(root, "by-base", baseVersion, "successors", projectionVersion)
 }
 
 func (s service) selectedBaseProjection(ctx context.Context, scope catalog.Scope) (catalog.Projection, error) {
@@ -894,37 +841,6 @@ func (s service) loadReusableDocumentChunks(ctx context.Context, scope catalog.S
 	return out
 }
 
-func nextProjectionRunIdentity(store *catalog.ProjectionStore, projectionVersion string) (string, string, error) {
-	for attempt := 0; attempt < 10_000; attempt++ {
-		suffix := ""
-		if attempt > 0 {
-			suffix = fmt.Sprintf("-retry-%d", attempt)
-		}
-		runID := "run-" + projectionVersion + suffix
-		idempotencyKey := "sync-" + projectionVersion + suffix
-		run, err := store.Run(runID)
-		if errors.Is(err, os.ErrNotExist) {
-			return runID, idempotencyKey, nil
-		}
-		if err != nil {
-			return "", "", err
-		}
-		if run.State == catalog.RunSucceeded {
-			pointer, pointerErr := store.ServingPointer()
-			if pointerErr != nil {
-				return "", "", pointerErr
-			}
-			if pointer.ProjectionVersion != projectionVersion || pointer.RunID != runID {
-				continue
-			}
-		}
-		if run.State != catalog.RunFailed {
-			return runID, idempotencyKey, nil
-		}
-	}
-	return "", "", fmt.Errorf("projection %s exceeded retry limit", projectionVersion)
-}
-
 func canonicalACLVersion(scope catalog.Scope) string {
 	payload := strings.Join([]string{
 		projectionSchema,
@@ -955,102 +871,21 @@ func (s service) executeProjectionBuild(ctx context.Context, artifacts repositor
 	if err := s.verifySelectedBaseProjection(ctx, build.base); err != nil {
 		return nil, err
 	}
-	if build.noop {
-		buildData := nativeBuildMetadata(artifacts, build.nonBlankDocCount, build.embeddings)
-		if err := s.repo.StageArtifacts(ctx, artifacts); err != nil {
-			return nil, err
-		}
-		if err := s.verifySelectedBaseProjection(ctx, build.base); err != nil {
-			return nil, err
-		}
-		if err := s.repo.PublishArtifacts(ctx, build.publicationBase, artifacts.BundleManifest); err != nil {
-			return nil, err
-		}
-		buildData["projection_version"] = artifacts.BundleManifest.ProjectionVersion
-		buildData["idempotent_noop"] = true
-		return buildData, nil
-	}
-	var buildData map[string]any
-	var operationErr error
-	indexProjected := false
-	artifactsStaged := false
-	executor := catalog.OperationExecutorFunc(func(ctx context.Context, operation catalog.ProjectionOperation) (catalog.OperationResult, error) {
-		succeed := func() (catalog.OperationResult, error) {
-			return catalog.OperationResult{OperationID: operation.OperationID, Outcome: catalog.OperationSucceeded}, nil
-		}
-		switch operation.Kind {
-		case catalog.OperationProjectIndex:
-			if !indexProjected {
-				buildData = nativeBuildMetadata(artifacts, build.nonBlankDocCount, build.embeddings)
-				indexProjected = true
-			}
-		case catalog.OperationProjectArtifact:
-			if !artifactsStaged {
-				if err := s.repo.StageArtifacts(ctx, artifacts); err != nil {
-					operationErr = err
-					return catalog.OperationResult{}, err
-				}
-				artifactsStaged = true
-			}
-		}
-		return succeed()
-	})
-	execution, err := build.store.ExecuteBatch(ctx, build.plan, build.current, executor)
-	if err != nil {
+	buildData := nativeBuildMetadata(artifacts, build.nonBlankDocCount, build.embeddings)
+	if err := s.repo.StageArtifacts(ctx, artifacts); err != nil {
 		return nil, err
-	}
-	if execution.Report.RunState != catalog.RunSucceeded || execution.Projection.Version != artifacts.BundleManifest.ProjectionVersion {
-		if operationErr != nil {
-			return nil, operationErr
-		}
-		return nil, fmt.Errorf("projection build did not reach a successful serving state")
 	}
 	if err := s.verifySelectedBaseProjection(ctx, build.base); err != nil {
 		return nil, err
 	}
 	if err := s.repo.PublishArtifacts(ctx, build.publicationBase, artifacts.BundleManifest); err != nil {
-		committed, reconcileErr := s.reconcileArtifactPublicationFailure(ctx, build, artifacts.BundleManifest)
-		if committed {
-			return buildData, nil
-		}
-		if reconcileErr != nil {
-			return nil, fmt.Errorf("publish artifact serving pointer: %v; restore Catalog serving projection: %w", err, reconcileErr)
-		}
 		return nil, fmt.Errorf("publish artifact serving pointer: %w", err)
 	}
+	if build.noop {
+		buildData["projection_version"] = artifacts.BundleManifest.ProjectionVersion
+		buildData["idempotent_noop"] = true
+	}
 	return buildData, nil
-}
-
-func (s service) reconcileArtifactPublicationFailure(
-	ctx context.Context,
-	build projectionBuild,
-	candidate protocol.ArtifactBundleManifest,
-) (bool, error) {
-	selected, selectedErr := s.repo.ReadCurrentArtifactManifest(ctx)
-	if selectedErr == nil && selected.ProjectionVersion == candidate.ProjectionVersion {
-		return true, nil
-	}
-	baseStillSelected := selectedErr == nil && selected.ProjectionVersion == build.base.Version
-	if errors.Is(selectedErr, repository.ErrArtifactCurrentNotFound) && build.publicationBase.Absent {
-		baseStillSelected = true
-	}
-	if !baseStillSelected {
-		if selectedErr != nil {
-			return false, selectedErr
-		}
-		return false, repository.ErrArtifactPublicationStaleBase
-	}
-	if err := build.store.RollbackServing(build.plan, build.base); err != nil {
-		return false, err
-	}
-	serving, err := build.store.ServingProjection()
-	if err != nil {
-		return false, err
-	}
-	if serving.Scope != build.base.Scope || serving.Version != build.base.Version {
-		return false, catalog.ErrStaleServingPointer
-	}
-	return false, nil
 }
 
 func nativeBuildMetadata(artifacts repository.ArtifactSet, docCount int, emb embeddingBuildStats) map[string]any {
@@ -1076,7 +911,7 @@ func (s service) verifySelectedBaseProjection(ctx context.Context, expected cata
 	if selected.Scope != expected.Scope || selected.Version != expected.Version {
 		return fmt.Errorf(
 			"public projection base changed from %s to %s: %w",
-			expected.Version, selected.Version, catalog.ErrStaleServingPointer,
+			expected.Version, selected.Version, repository.ErrArtifactPublicationStaleBase,
 		)
 	}
 	return nil

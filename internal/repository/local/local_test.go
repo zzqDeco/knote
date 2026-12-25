@@ -90,22 +90,8 @@ func TestArtifactsEvalAndGate(t *testing.T) {
 	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: test\n")
 	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "stable\n")
 
-	manifest := protocol.ArtifactManifest{
-		Version:      1,
-		Workspace:    workspace,
-		GeneratedAt:  time.Now().UTC(),
-		SourceCount:  1,
-		SummaryCount: 1,
-	}
-	if err := store.WriteArtifacts(ctx, repository.ArtifactSet{
-		Manifest: manifest,
-		Summaries: []protocol.Summary{
-			{SummaryID: "b", Text: "second"},
-			{SummaryID: "a", Text: "first"},
-		},
-		SchemaYAML:  "version: 1\n",
-		BuildReport: "# report\n",
-	}); err != nil {
+	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
+	if err := store.WriteArtifacts(ctx, set); err != nil {
 		t.Fatal(err)
 	}
 	readManifest, err := store.ReadManifest(ctx)
@@ -119,7 +105,7 @@ func TestArtifactsEvalAndGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(summaries) != 2 || summaries[0].SummaryID != "a" {
+	if len(summaries) != 1 || summaries[0].Text != "first" {
 		t.Fatalf("summaries should be sorted and readable: %+v", summaries)
 	}
 
@@ -139,7 +125,7 @@ func TestArtifactsEvalAndGate(t *testing.T) {
 	}
 }
 
-func TestArtifactBundleCutoverIsImmutableDeterministicAndKeepsV1Exports(t *testing.T) {
+func TestArtifactBundleCutoverIsImmutableDeterministicAndHasNoV1FlatExports(t *testing.T) {
 	ctx := context.Background()
 	workspace := t.TempDir()
 	store := New(workspace)
@@ -168,25 +154,18 @@ func TestArtifactBundleCutoverIsImmutableDeterministicAndKeepsV1Exports(t *testi
 		current.Namespace != set.BundleManifest.Namespace || current.AuthorizationObject != set.BundleManifest.AuthorizationObject {
 		t.Fatalf("unexpected current bundle manifest: %+v", current)
 	}
-	var compatibility protocol.ArtifactManifest
-	if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(workspace, "artifacts", "manifest.json"))), &compatibility); err != nil {
-		t.Fatal(err)
-	}
-	if compatibility.Version != 1 || compatibility.SummaryCount != 1 {
-		t.Fatalf("v1 compatibility manifest changed contract: %+v", compatibility)
-	}
-	if got := mustRead(t, filepath.Join(workspace, "artifacts", "summaries.jsonl")); !strings.Contains(got, "first") {
-		t.Fatalf("v1 summary compatibility export missing: %s", got)
+	for _, flat := range []string{"manifest.json", "summaries.jsonl", "documents.jsonl"} {
+		if _, err := os.Stat(filepath.Join(workspace, "artifacts", flat)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected flat v1 compatibility file artifacts/%s: %v", flat, err)
+		}
 	}
 
-	// Flat compatibility files are not the serving source of truth.
-	mustWrite(t, filepath.Join(workspace, "artifacts", "summaries.jsonl"), "{\"summary_id\":\"flat\",\"text\":\"wrong\",\"evidence_chunk_ids\":[]}\n")
 	summaries, err := store.ReadSummaries(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(summaries) != 1 || summaries[0].Text != "first" {
-		t.Fatalf("retrieval read flat compatibility export instead of bundle: %+v", summaries)
+		t.Fatalf("unexpected bundle summaries: %+v", summaries)
 	}
 
 	mustWrite(t, filepath.Join(bundleDir, "summaries.jsonl"), "tampered\n")
@@ -204,7 +183,6 @@ func TestArtifactPointerFailurePreservesPreviouslyServingBundle(t *testing.T) {
 	if err := store.WriteArtifacts(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	legacyBefore := mustRead(t, filepath.Join(workspace, "artifacts", "summaries.jsonl"))
 	failing := Store{
 		workspace: workspace,
 		beforePointerWrite: func(protocol.ArtifactCurrentPointer) error {
@@ -228,76 +206,8 @@ func TestArtifactPointerFailurePreservesPreviouslyServingBundle(t *testing.T) {
 	if len(summaries) != 1 || summaries[0].Text != "first" {
 		t.Fatalf("failed build changed serving bundle: %+v", summaries)
 	}
-	if legacyAfter := mustRead(t, filepath.Join(workspace, "artifacts", "summaries.jsonl")); legacyAfter != legacyBefore {
-		t.Fatalf("failed pointer publication changed v1 compatibility export:\nbefore=%s\nafter=%s", legacyBefore, legacyAfter)
-	}
 	if _, err := os.Stat(filepath.Join(workspace, "artifacts", "bundles", second.BundleManifest.ProjectionID)); err != nil {
 		t.Fatalf("fully written failed candidate may remain immutable for retry: %v", err)
-	}
-}
-
-func TestArtifactCompatibilityPreparationFailurePreservesCurrentPointer(t *testing.T) {
-	ctx := context.Background()
-	workspace := t.TempDir()
-	store := New(workspace)
-	first := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	second := testBundleArtifactSet(t, "prj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "second")
-	if err := store.WriteArtifacts(ctx, first); err != nil {
-		t.Fatal(err)
-	}
-	pointerBefore := mustRead(t, filepath.Join(workspace, "artifacts", "current.json"))
-	summariesPath := filepath.Join(workspace, "artifacts", "summaries.jsonl")
-	if err := os.Remove(summariesPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(summariesPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	err := store.WriteArtifacts(ctx, second)
-	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected compatibility preparation failure, got %v", err)
-	}
-	if pointerAfter := mustRead(t, filepath.Join(workspace, "artifacts", "current.json")); pointerAfter != pointerBefore {
-		t.Fatalf("compatibility preparation failure advanced current pointer:\nbefore=%s\nafter=%s", pointerBefore, pointerAfter)
-	}
-	current, err := store.ReadCurrentArtifactManifest(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.ProjectionID != first.BundleManifest.ProjectionID {
-		t.Fatalf("compatibility preparation failure selected candidate bundle: %+v", current)
-	}
-}
-
-func TestArtifactCompatibilityPublishFailureIsNonFatalAfterPointerAdvance(t *testing.T) {
-	ctx := context.Background()
-	workspace := t.TempDir()
-	store := New(workspace)
-	first := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	second := testBundleArtifactSet(t, "prj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "second")
-	if err := store.WriteArtifacts(ctx, first); err != nil {
-		t.Fatal(err)
-	}
-	legacyBefore := mustRead(t, filepath.Join(workspace, "artifacts", "summaries.jsonl"))
-	failing := Store{
-		workspace: workspace,
-		beforeCompatibilityPublish: func() error {
-			return errors.New("injected compatibility failure")
-		},
-	}
-	if err := failing.WriteArtifacts(ctx, second); err != nil {
-		t.Fatalf("post-pointer compatibility failure failed build: %v", err)
-	}
-	current, err := store.ReadCurrentArtifactManifest(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.ProjectionID != second.BundleManifest.ProjectionID {
-		t.Fatalf("successful build did not advance current pointer: %+v", current)
-	}
-	if legacyAfter := mustRead(t, filepath.Join(workspace, "artifacts", "summaries.jsonl")); legacyAfter != legacyBefore {
-		t.Fatalf("injected compatibility failure changed legacy export:\nbefore=%s\nafter=%s", legacyBefore, legacyAfter)
 	}
 }
 
@@ -945,7 +855,7 @@ func TestCommitIncludesDeletedKnowledgePaths(t *testing.T) {
 	}
 }
 
-func TestStatusDirtyIgnoresRuntimeSessionFiles(t *testing.T) {
+func TestStatusDirtyIgnoresRuntimeFiles(t *testing.T) {
 	ctx := context.Background()
 	workspace := initRepo(t)
 	store := New(workspace)
@@ -953,13 +863,14 @@ func TestStatusDirtyIgnoresRuntimeSessionFiles(t *testing.T) {
 	runGit(t, workspace, "add", ".")
 	runGit(t, workspace, "commit", "-m", "initial")
 
-	mustWrite(t, filepath.Join(workspace, ".knote", "sessions", "sess.jsonl"), "{}\n")
+	mustWrite(t, filepath.Join(workspace, ".knote", "cache", "idx.bin"), "{}\n")
+	mustWrite(t, filepath.Join(workspace, ".knote", "openfga_structural_state.json"), "{}\n")
 	status, err := store.Status(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if status.Dirty {
-		t.Fatal("runtime session files should not make the knowledge workspace dirty")
+		t.Fatal("runtime cache/state files should not make the knowledge workspace dirty")
 	}
 	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "dirty\n")
 	status, err = store.Status(ctx)
@@ -986,9 +897,9 @@ func TestGitDirtyIgnoresLeadingSpaceRuntimePathsAndDetectsRenames(t *testing.T) 
 		want bool
 	}{
 		{name: "empty", out: "", want: false},
-		{name: "leading space tracked runtime file", out: " M .knote/sessions/sess_1.jsonl\x00", want: false},
-		{name: "untracked runtime directory", out: "?? .knote/checkpoints/\x00", want: false},
-		{name: "multiple runtime files", out: " M .knote/sessions/a.jsonl\x00?? .knote/projections/p1\x00", want: false},
+		{name: "leading space tracked runtime file", out: " M .knote/cache/entry.bin\x00", want: false},
+		{name: "untracked runtime state file", out: "?? .knote/openfga_structural_state.json\x00", want: false},
+		{name: "multiple runtime files", out: " M .knote/cache/a.bin\x00?? .knote/cluster_state.json\x00", want: false},
 		{name: "runtime rename within runtime dir", out: "R  .knote/cache/b\x00.knote/cache/a\x00", want: false},
 		{name: "rename out of sources into runtime", out: "R  .knote/cache/leaked.md\x00sources/doc.md\x00", want: true},
 		{name: "modified knowledge source", out: " M sources/doc.md\x00", want: true},
