@@ -30,7 +30,7 @@
 
 ## 核心能力
 
-| 维度 | 能力说明（`v0.6.0`） |
+| 维度 | 能力说明（`v0.7.0`） |
 | :--- | :--- |
 | **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；零外部依赖无内容 Prometheus `GET /metrics`（支持 `KNOTE_METRICS_TOKEN`）；带审计日志的 `/v1/admin/{refresh,revoke}` 及精简 distroless `Dockerfile` / `docker-compose.yml` |
 | **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；OpenFGA `StreamedListObjects` 排序前发现下推（单类型 > 50 对象走单次流式下推）；预构建中英文分词作用域倒排 BM25；可选离线 `embeddings.jsonl` 持久化（按内容摘要增量复用）+ `knote serve` 真实预过滤 Vector RRF 融合；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
@@ -87,7 +87,7 @@ flowchart TB
 从 [GitHub Releases](https://github.com/zzqDeco/knote/releases) 下载对应平台压缩包（`linux`/`darwin`/`windows`，`amd64`/`arm64`）和 `checksums.txt`：
 
 ```bash
-VERSION=v0.6.0
+VERSION=v0.7.0
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 TAR="knote_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -421,6 +421,8 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 
 *120 篇文档同语料下 30 次多用户并发查询（`alice`/`bob`/`charlie`，6 并发）从 `1074.9 / 4214.7 ms`（`v0.5.0`）提升至 **`646.5 / 1534.7 ms`**（`v0.6.0`）；端到端向量混检在真实 OpenFGA 上验证了改 1 篇文档增量复用（`reused=5, computed=2`）、零词汇重叠语义命中（`query_embed_calls=1`，`77.0 ms`）与跨主体严格隔离。*
 
+*同台阿里云 ECS（真实 OpenFGA `v1.15.1`）`v0.6.0` vs **`v0.7.0`**（`13.13 MiB` → `13.41 MiB`）实测：`ExecuteBatch` 将 600 篇文档回执文件由 `21,049`/`24,056` 个压至 **`1`** 个（冷/增量构建 `140.8s`/`223.8s` → **`16.3s`/`16.8s`**，提速 **8.6x–13.3x**），journal GC 将 120 篇多 chunk 4 次构建工作区体积由 `164.0 MB`（`4` 个 journal）降至 **`90.7 MB`**（`2` 个 journal，`-44.7%`）；600 篇查询保持稳定（全量 `735.2 ms` / 稀疏 `230.0 ms` / 缓存 `46.7 ms`），`GET /metrics` 通过 `401` + `0.0.4` + 防泄漏校验，双副本 HA 通过跨副本 revoke/retire/refresh（文件 `149.7 ms` / RESP2 Redis `194.9 ms`）、脱敏键分布式 `429` 及协调器断连 `503` Fail-Closed 验证。*
+
 > [!NOTE]
 > **当前能力边界**
 > - **多副本高可用协同**：单实例部署保持零配置开箱即用；多副本集群可通过共享卷（`KNOTE_CLUSTER_STATE_PATH`）或零外部依赖纯 Go RESP2 Redis（`KNOTE_CLUSTER_REDIS_URL`，同时启用分布式每主体限流）Fail-Closed 同步 `/v1/admin/revoke`、全局 `--retire` 与 `/v1/admin/refresh`。各副本需共享或同步最新不可变知识包，落后副本在追平前自动 Fail-Closed。
@@ -451,7 +453,7 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 - [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — 详细检索流水线、模块拓扑、架构决策记录与安全不变量
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC 权限模型定义
-- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.6.0`）
+- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.7.0`）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 主干分支开发、PR 门禁与发版流程
 - [`AGENTS.md`](AGENTS.md) — 工程约束与包依赖边界（由 `tests/boundary/boundary_test.go` 强制校验）
 

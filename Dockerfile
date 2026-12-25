@@ -11,11 +11,11 @@ COPY cmd ./cmd
 COPY internal ./internal
 
 ARG VERSION=dev
-ARG COMMIT=unknown
-ARG BUILD_TIME=unknown
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
 
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
-    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildTime=${BUILD_TIME}" \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${BUILD_DATE}" \
     -o /out/knote ./cmd/knote
 
 FROM gcr.io/distroless/static-debian12:nonroot

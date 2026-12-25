@@ -30,7 +30,7 @@ Most AI knowledge tools check permissions *after* vector/BM25 retrieval or trust
 
 ## Highlights
 
-| Pillar | Capabilities (`v0.6.0`) |
+| Pillar | Capabilities (`v0.7.0`) |
 | :--- | :--- |
 | **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), content-free Prometheus `GET /metrics` (`KNOTE_METRICS_TOKEN`), audited `/v1/admin/{refresh,revoke}`, and minimal distroless `Dockerfile` / `docker-compose.yml` |
 | **Pure-Go Hybrid Engine** | Pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), OpenFGA `StreamedListObjects` pre-ranking discovery pushdown (`> 50` objects/type), pre-built ASCII/CJK scoped BM25 inverted-index postings, optional offline `embeddings.jsonl` persistence (incremental digest reuse) + `knote serve` pre-filtered Vector RRF fusion, `15s` TTL `RetrieveEvidence` live-revalidation cache, and native Go `claim_bindings.jsonl` traversal |
@@ -87,7 +87,7 @@ Run an end-to-end permissioned MCP gateway locally in five minutes with zero Pyt
 Download your platform archive (`linux`/`darwin`/`windows`, `amd64`/`arm64`) and `checksums.txt` from [GitHub Releases](https://github.com/zzqDeco/knote/releases):
 
 ```bash
-VERSION=v0.6.0
+VERSION=v0.7.0
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 TAR="knote_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -421,6 +421,8 @@ Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-loca
 
 *On the same 120-doc A/B corpus, 30 concurrent multi-user requests (`alice`/`bob`/`charlie`, 6 workers) improved from `1074.9 / 4214.7 ms` (`v0.5.0`) to **`646.5 / 1534.7 ms`** (`v0.6.0`). End-to-end semantic hybrid retrieval on live OpenFGA verified incremental digest reuse (`reused=5, computed=2` on a 1-doc edit), zero-lexical-overlap vector hits (`query_embed_calls=1`, `77.0 ms`), and strict cross-principal isolation.*
 
+*In `v0.6.0` vs **`v0.7.0`** (`13.13 MiB` → `13.41 MiB`) on the same Aliyun ECS host (`tmpfs` `/tmp` + real OpenFGA `v1.15.1`): `ExecuteBatch` reduced 600-doc receipt files from `21,049`/`24,056` to **`1`** (`140.8s`/`223.8s` → **`16.3s`/`16.8s`**, **8.6x–13.3x faster**), journal GC reduced 120-doc multi-chunk 4-build workspace size from `164.0 MB` (`4` journals) to **`90.7 MB`** (`2` journals, `-44.7%`), 600-doc query latency held steady (`735.2 ms` full / `230.0 ms` sparse / `46.7 ms` cached), `GET /metrics` passed `401` + `0.0.4` + anti-leak checks, and live 2-replica HA passed cross-replica revoke/retire/refresh (`149.7 ms` file / `194.9 ms` RESP2 Redis), distributed `429` with hashed keys, and fail-closed `503` on outage.*
+
 > [!NOTE]
 > **Current Production Boundaries**
 > - **Multi-replica HA coordination**: Single-node deployments remain zero-config; multi-replica clusters can synchronize `/v1/admin/revoke`, global `--retire`, and `/v1/admin/refresh` fail-closed via either a shared volume (`KNOTE_CLUSTER_STATE_PATH`) or pure-Go stdlib RESP2 Redis (`KNOTE_CLUSTER_REDIS_URL`, which also enforces distributed per-principal RPM limits). Replicas must share or sync published immutable bundles before refreshing; lagging replicas fail closed until caught up.
@@ -451,7 +453,7 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 - [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — Detailed pipeline internals, package topology, architecture decision records, and security invariants
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC model definition
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.6.0`)
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.7.0`)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Trunk-Based workflow, release cutting, and CI rules
 - [`AGENTS.md`](AGENTS.md) — Engineering invariants and package import boundaries (`tests/boundary/boundary_test.go`)
 
