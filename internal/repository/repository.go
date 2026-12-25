@@ -9,8 +9,7 @@ import (
 )
 
 var (
-	ErrArtifactPublicationStaleBase         = errors.New("artifact publication base is stale")
-	ErrSessionAuthorizationEnvelopeNotFound = errors.New("session authorization envelope not found")
+	ErrArtifactPublicationStaleBase = errors.New("artifact publication base is stale")
 )
 
 // ArtifactPublicationBase identifies the public artifact pointer that a
@@ -86,27 +85,6 @@ type SelectedArtifactReader interface {
 // manifest or projection payloads on warm hits.
 type SelectedArtifactPointerReader interface {
 	ReadCurrentArtifactPointer(context.Context) (protocol.ArtifactCurrentPointer, error)
-}
-
-type Sessions interface {
-	Append(ctx context.Context, event protocol.Event) error
-	Load(ctx context.Context, sessionID string) ([]protocol.Event, error)
-	List(ctx context.Context, limit int) ([]SessionSummary, error)
-}
-
-type PermissionedSessions interface {
-	Sessions
-	BindAuthorization(ctx context.Context, envelope protocol.SessionAuthorizationEnvelope) error
-	LoadAuthorization(ctx context.Context, sessionID string) (protocol.SessionAuthorizationEnvelope, error)
-	ListAuthorization(ctx context.Context) ([]protocol.SessionAuthorizationEnvelope, error)
-}
-
-// RebindablePermissionedSessions supports an explicit compare-and-swap
-// transition after a confirmed artifact scope change. Ordinary session binds
-// remain immutable through PermissionedSessions.BindAuthorization.
-type RebindablePermissionedSessions interface {
-	PermissionedSessions
-	RebindAuthorization(ctx context.Context, expected, replacement protocol.SessionAuthorizationEnvelope) error
 }
 
 type Versions interface {
@@ -187,13 +165,6 @@ type EvalReport struct {
 	AdapterErrors  int
 	KnowledgeHash  string
 	ReportMarkdown string
-}
-
-type SessionSummary struct {
-	ID          string
-	EventCount  int
-	LastEventAt time.Time
-	UpdatedAt   time.Time
 }
 
 type Status struct {

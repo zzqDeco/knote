@@ -647,19 +647,6 @@ func TestVisibilityFingerprintIncludesConsistency(t *testing.T) {
 	}
 }
 
-func TestActionApprovalCompatibilityAliases(t *testing.T) {
-	legacy := PermissionRequest{RequestID: "request-1", Tool: "knote_build"}
-	var canonical ActionApprovalRequest = legacy
-	if canonical.RequestID != legacy.RequestID || canonical.Tool != legacy.Tool {
-		t.Fatal("action approval alias changed legacy values")
-	}
-	confirm := ConfirmRequest{RequestID: "request-2", Action: "build"}
-	var canonicalConfirm ActionConfirmationRequest = confirm
-	if canonicalConfirm != confirm {
-		t.Fatal("action confirmation alias changed legacy values")
-	}
-}
-
 func testAuthorizationContext() AuthorizationContext {
 	return AuthorizationContext{
 		Version:              SecurityContractVersion,

@@ -3,6 +3,53 @@
 This project follows semantic versioning. GitHub Releases remains the source of
 truth for published tags and binary assets.
 
+## [0.6.0] - 2026-12-24
+
+### Added
+
+- **OpenFGA `StreamedListObjects` Pre-Ranking Pushdown (`internal/authz`, `internal/knowledge/authorized`)**:
+  Added `authz.ObjectLister` (`OpenFGAAuthorizer.ListObjects` and
+  `LocalAuthorizer.ListObjects`) and wired discovery pushdown when unique
+  OpenFGA objects for a pushdown-eligible type (`document`, `entity`, `claim`)
+  exceed `MaxBatchChecks` (`50`), reducing discovery checks to a single
+  streaming RPC per type with fail-closed fallback to parallel `BatchCheck` only
+  on `Truncated` or `ErrUnsupported` (`404`/`501`) (#137).
+- **Offline `embeddings.jsonl` Persistence & Hybrid Vector RRF (`internal/protocol`, `internal/repository`, `internal/knowledge/hybrid`, `internal/knowledge/versioned`, `cmd/knote`)**:
+  Added content-addressed `embeddings.jsonl` bundle persistence with incremental
+  `ContentDigest` reuse across rebuilds, pure-Go stdlib `OpenAICompatibleEmbedder`,
+  and `BundleVectorScorer` wired into `knote build` (`--no-embed`),
+  `knote serve`, and `knote retrieve` (`KNOTE_EMBEDDING_ENDPOINT`,
+  `KNOTE_EMBEDDING_MODEL`, `KNOTE_EMBEDDING_API_KEY`, `KNOTE_EMBEDDING_TIMEOUT`,
+  `KNOTE_EMBEDDING_BATCH_SIZE`) (#138).
+
+### Fixed
+
+- **Recoverable `TupleReconciler` Post-Write Publish Failures (`internal/authz`, `internal/telemetry`)**:
+  Added `CompensatingRevocationLifecycle`, `FileReconciliationRecoveryStore`,
+  and `OutcomeCompensated` / `OutcomePendingRecovery` so post-write `Commit` or
+  `Publish` failures either cleanly compensate OpenFGA and pre-transition
+  visibility or persist an atomic recovery record that blocks divergent plans
+  fail-closed (`ErrReconciliationPending`) and converges on retry (#135).
+
+### Changed
+
+- **Neutral Retrieval Contract (`internal/knowledge/primitive`, `internal/knowledge/versioned`)**:
+  Extracted neutral `primitive.Backend` and contract types out of legacy KAG
+  code and standardized pure-Go `ModeNative` builds (#133).
+- **Documentation & Licensing (`README.md`, `README_CN.md`, `LICENSE`)**:
+  Overhauled bilingual documentation for the online MCP-first gateway, adopted
+  `FSL-1.1-MIT`, and consolidated repository docs (#131, #132).
+
+### Removed
+
+- **KAG / Python Adapter Runtime & Legacy TUI / Eino Runtime**:
+  Removed `internal/knowledge/kag`, `adapters/`, `internal/tui`,
+  `internal/runtime`, `internal/eino`, and `tests/eino_tools` (documented in
+  `doc/adr/0007-remove-tui-and-eino-runtime.md`), trimming `go.mod` to 3 direct
+  external dependencies (`github.com/openfga/go-sdk`, `gopkg.in/yaml.v3`,
+  `golang.org/x/sys`) and cutting the static `linux/amd64` binary by 64.3% to
+  `13.13 MiB` (#134, #136).
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

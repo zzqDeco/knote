@@ -14,8 +14,8 @@
 - `internal/knowledge/authorized` (and `authorized/fixture`) owns the fail-closed permissioned query and Evidence-First (`RetrieveEvidence`) gateway, bounded parallel `BatchCheck` & per-hop Claim traversal, pointer-keyed bundle cache, epoch-rotated & TTL-bounded query cache, citations, and revocation handling over `primitive.Backend`.
 - `internal/authz` owns the OpenFGA 1.1 ReBAC model, local/OpenFGA clients, full structural Catalog tuple projection (`ProjectCatalogStructuralTuples`), stateful delta tuple reconciliation (`StructuralReconcileState`), recoverable Claim tuple reconciliation (`TupleReconciler` + `ReconciliationRecoveryStore`), and epoch-based revocation lifecycle.
 - `internal/catalog` owns deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe cross-platform projection storage.
-- `internal/repository` (`local`) owns workspace, config, session, eval, lightweight artifact pointer reads, bundle GC (`PruneOldArtifactBundles`), atomic artifact bundle, and Git version persistence.
-- `internal/protocol` contains stable event, artifact, graph-query, and security contract types.
+- `internal/repository` (`local`) owns workspace, config, eval, lightweight artifact pointer reads, bundle GC (`PruneOldArtifactBundles`), atomic artifact bundle, and Git version persistence.
+- `internal/protocol` contains stable artifact, graph-query, and security contract types.
 - `internal/telemetry` owns the content-free closed-schema operational telemetry contract and JSONL sink.
 
 ## Rules

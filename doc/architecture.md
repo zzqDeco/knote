@@ -10,7 +10,7 @@
 6. `internal/authz` owns OpenFGA 1.1 ReBAC checks and batch checks, full structural Catalog tuple projection (`ProjectCatalogStructuralTuples`), stateful delta Claim/structural tuple reconciliation (`StructuralReconcileState`), transactional per-batch tuple writes, atomic revision publishing, and epoch revocation lifecycle gates.
 7. `internal/catalog` owns deterministic source snapshots, reconciliation planning, graph bindings, and crash-safe cross-platform projection storage.
 8. `internal/knowledge/versioned` owns pure-Go `ModeNative` versioned build/query/explain/eval/diff/commit/release/checkout orchestration and deterministic immutable bundle builds.
-9. `internal/repository` defines workspace/session/version contracts (including `SelectedArtifactPointerReader`); `internal/repository/local` implements them over atomic filesystem bundles, bundle GC (`PruneOldArtifactBundles`), and the Git CLI.
+9. `internal/repository` defines workspace and version contracts (including `SelectedArtifactPointerReader`); `internal/repository/local` implements them over atomic filesystem bundles, bundle GC (`PruneOldArtifactBundles`), and the Git CLI.
 
 ## Dependency Flow
 

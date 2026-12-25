@@ -226,59 +226,6 @@ func (s Store) KnowledgeHash(ctx context.Context) (string, error) {
 	return knowledgeHash(s.workspace)
 }
 
-func (s Store) Append(ctx context.Context, event protocol.Event) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return appendSessionEvent(s.workspace, event)
-}
-
-func (s Store) Load(ctx context.Context, sessionID string) ([]protocol.Event, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return loadSessionEvents(s.workspace, sessionID)
-}
-
-func (s Store) List(ctx context.Context, limit int) ([]repository.SessionSummary, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return listSessions(s.workspace, limit)
-}
-
-func (s Store) BindAuthorization(ctx context.Context, envelope protocol.SessionAuthorizationEnvelope) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return bindSessionAuthorization(ctx, s.workspace, envelope)
-}
-
-func (s Store) RebindAuthorization(
-	ctx context.Context,
-	expected protocol.SessionAuthorizationEnvelope,
-	replacement protocol.SessionAuthorizationEnvelope,
-) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return rebindSessionAuthorization(ctx, s.workspace, expected, replacement)
-}
-
-func (s Store) LoadAuthorization(ctx context.Context, sessionID string) (protocol.SessionAuthorizationEnvelope, error) {
-	if err := ctx.Err(); err != nil {
-		return protocol.SessionAuthorizationEnvelope{}, err
-	}
-	return loadSessionAuthorization(s.workspace, sessionID)
-}
-
-func (s Store) ListAuthorization(ctx context.Context) ([]protocol.SessionAuthorizationEnvelope, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return listSessionAuthorization(s.workspace)
-}
-
 func (s Store) Status(ctx context.Context) (repository.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return repository.Status{}, err
