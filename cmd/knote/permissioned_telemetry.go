@@ -34,6 +34,41 @@ func newPermissionedTelemetrySink(path string) telemetry.Sink {
 	}
 }
 
+type multiTelemetrySink struct {
+	sinks []telemetry.Sink
+}
+
+func combineTelemetrySinks(sinks ...telemetry.Sink) telemetry.Sink {
+	active := make([]telemetry.Sink, 0, len(sinks))
+	for _, sink := range sinks {
+		if sink == nil {
+			continue
+		}
+		if _, isNop := sink.(telemetry.NopSink); isNop {
+			continue
+		}
+		active = append(active, sink)
+	}
+	switch len(active) {
+	case 0:
+		return telemetry.NopSink{}
+	case 1:
+		return active[0]
+	default:
+		return &multiTelemetrySink{sinks: active}
+	}
+}
+
+func (m *multiTelemetrySink) Emit(ctx context.Context, record telemetry.Record) error {
+	var errs []error
+	for _, sink := range m.sinks {
+		if err := sink.Emit(ctx, record); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (s *permissionedTelemetryFileSink) Emit(ctx context.Context, record telemetry.Record) error {
 	if ctx == nil {
 		return telemetry.ErrInvalidRecord

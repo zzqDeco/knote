@@ -1,0 +1,12 @@
+.git
+.gitignore
+.knote
+artifacts
+bin
+dist
+*.out
+*.test
+*.tar.gz
+*.zip
+coverage*
+.DS_Store

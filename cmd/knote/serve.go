@@ -29,6 +29,7 @@ const (
 	mcpJWTAudienceEnv = "KNOTE_MCP_JWT_AUDIENCE"
 	adminTokenEnv     = "KNOTE_ADMIN_TOKEN"
 	adminAuditPathEnv = "KNOTE_ADMIN_AUDIT_PATH"
+	metricsTokenEnv   = "KNOTE_METRICS_TOKEN"
 
 	defaultServeRateLimitRPM  = 300
 	defaultServeMaxConcurrent = 64
@@ -43,6 +44,7 @@ type serveOptions struct {
 	JWTAudience    string
 	RateLimitRPM   int
 	MaxConcurrent  int
+	DisableMetrics bool
 }
 
 type serveRuntime struct {
@@ -120,6 +122,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	jwtAudience := fs.String("jwt-audience", strings.TrimSpace(os.Getenv(mcpJWTAudienceEnv)), "required JWT aud claim")
 	rateLimitRPM := fs.Int("rate-limit-rpm", defaultServeRateLimitRPM, "per-principal request rate limit per minute (0 disables)")
 	maxConcurrent := fs.Int("max-concurrent", defaultServeMaxConcurrent, "maximum concurrent HTTP MCP requests (0 disables)")
+	enableMetrics := fs.Bool("enable-metrics", true, "expose content-free Prometheus metrics at GET /metrics")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -150,6 +153,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		JWTAudience:    strings.TrimSpace(*jwtAudience),
 		RateLimitRPM:   *rateLimitRPM,
 		MaxConcurrent:  *maxConcurrent,
+		DisableMetrics: !*enableMetrics,
 	}, 0, nil
 }
 
@@ -179,12 +183,21 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if err != nil {
 		return nil, err
 	}
-	telemetrySink := newPermissionedTelemetrySink(telemetryPath)
+	fileTelemetrySink := newPermissionedTelemetrySink(telemetryPath)
+	var gatewayMetrics *gateway.Metrics
+	if !opts.DisableMetrics {
+		gatewayMetrics = gateway.NewMetrics()
+	}
+	telemetrySink := fileTelemetrySink
+	if gatewayMetrics != nil {
+		telemetrySink = combineTelemetrySinks(fileTelemetrySink, gatewayMetrics.TelemetrySink())
+	}
 
 	var (
 		authBackend      gateway.Authenticator
 		stdioClaims      gateway.PrincipalClaims
 		adminToken       string
+		metricsToken     string
 		adminAuditWriter io.Writer
 	)
 	if opts.MCPStdio {
@@ -245,6 +258,12 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 				return nil, fmt.Errorf("%s must not contain leading or trailing whitespace", adminTokenEnv)
 			}
 			adminToken = adminValue
+		}
+		if metricsValue := os.Getenv(metricsTokenEnv); metricsValue != "" {
+			if metricsValue != strings.TrimSpace(metricsValue) {
+				return nil, fmt.Errorf("%s must not contain leading or trailing whitespace", metricsTokenEnv)
+			}
+			metricsToken = metricsValue
 		}
 		if auditPath := strings.TrimSpace(os.Getenv(adminAuditPathEnv)); auditPath != "" {
 			if !filepath.IsAbs(auditPath) {
@@ -311,6 +330,9 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if err != nil {
 		return nil, err
 	}
+	if gatewayMetrics != nil {
+		mcpHandler.SetMetrics(gatewayMetrics)
+	}
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
 		Service:               service,
 		Scope:                 scopeMgr,
@@ -321,6 +343,9 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		RateLimitPerMinute:    opts.RateLimitRPM,
 		MaxConcurrentRequests: opts.MaxConcurrent,
 		AdminAuditWriter:      adminAuditWriter,
+		Metrics:               gatewayMetrics,
+		DisableMetrics:        opts.DisableMetrics,
+		MetricsToken:          metricsToken,
 	})
 	if err != nil {
 		return nil, err
