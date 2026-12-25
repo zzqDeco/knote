@@ -25,40 +25,35 @@ func TestQueryCacheRebindsValidatedHitToCurrentRequest(t *testing.T) {
 		document.ResourceID: queryTestItem(document),
 	}}
 	cache := mustQueryCache(t, 8)
-	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 
 	firstAuthorization := queryTestAuthorization("alice", "request-cache-1")
-	first, err := service.Query(context.Background(), protocol.QueryRequest{
+	first, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "cache question", Authorization: firstAuthorization,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	first.Generation.Answer = "mutated answer"
-	first.Generation.Citations[0].Handle = "mutated-citation"
 	first.Evidence.Items[0].Content = "mutated content"
 	first.Evidence.Items[0].Supports[0].Evidence = nil
 
 	current := firstAuthorization
 	current.SessionID = "session-2"
 	current.RequestID = "request-cache-2"
-	second, err := service.Query(context.Background(), protocol.QueryRequest{
+	second, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "cache question", Authorization: current,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if backend.retrieveCalls != 1 || backend.generateCalls != 1 {
-		t.Fatalf("valid hit called retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+	if backend.retrieveCalls != 1 {
+		t.Fatalf("valid hit called retrieve=%d, want 1", backend.retrieveCalls)
 	}
 	if len(authorizer.calls) != 4 {
 		t.Fatalf("authorization calls = %d, want fresh and cache pre/final checks", len(authorizer.calls))
 	}
 	if len(loader.calls) != 2 {
 		t.Fatalf("loader calls = %d, want exact reload on cache hit", len(loader.calls))
-	}
-	if second.Generation.Answer != "authorized answer" || second.Generation.Citations[0].Handle == "mutated-citation" {
-		t.Fatalf("cache was mutated through caller result: %#v", second.Generation)
 	}
 	if second.Evidence.Items[0].Content != "content" || len(second.Evidence.Items[0].Supports[0].Evidence) != 1 {
 		t.Fatalf("cached evidence was mutated through caller result: %#v", second.Evidence.Items[0])
@@ -81,11 +76,11 @@ func TestQueryCacheSeparatesVisibilityAndExecutionVersions(t *testing.T) {
 		document.ResourceID: queryTestItem(document),
 	}}
 	cache := mustQueryCache(t, 32)
-	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 	base := queryTestAuthorization("alice", "request-base")
 	query := func(current protocol.AuthorizationContext, currentService *Service) {
 		t.Helper()
-		if _, err := currentService.Query(context.Background(), protocol.QueryRequest{
+		if _, err := currentService.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "same question", Authorization: current,
 		}); err != nil {
 			t.Fatal(err)
@@ -128,35 +123,26 @@ func TestQueryCacheSeparatesVisibilityAndExecutionVersions(t *testing.T) {
 		})
 	}
 
-	for _, test := range []struct {
-		name      string
-		retriever string
-		prompt    string
-	}{
-		{name: "retriever", retriever: "retriever-v2", prompt: "prompt-v1"},
-		{name: "prompt", retriever: "retriever-v1", prompt: "prompt-v2"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			versioned := cacheTestService(t, backend, authorizer, loader, cache, test.retriever, test.prompt)
-			current := base
-			current.RequestID = "request-" + test.name
-			before := backend.retrieveCalls
-			query(current, versioned)
-			if backend.retrieveCalls != before+1 {
-				t.Fatalf("%s version reused another cache entry", test.name)
-			}
-		})
-	}
+	t.Run("retriever", func(t *testing.T) {
+		versioned := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v2")
+		current := base
+		current.RequestID = "request-retriever"
+		before := backend.retrieveCalls
+		query(current, versioned)
+		if backend.retrieveCalls != before+1 {
+			t.Fatalf("retriever version reused another cache entry")
+		}
+	})
 }
 
 func TestQueryCacheSeparatesQueryPlanLimits(t *testing.T) {
 	request := protocol.QueryRequest{
 		Question: "same plan question", Authorization: queryTestAuthorization("alice", "request-plan"),
 	}
-	base := newQueryCacheKey(request, "retriever-v1", "prompt-v1", 10, 1, traversalPlanDigest{}, traversalPlanDigest{})
+	base := newQueryCacheKey(request, "retriever-v1", 10, 1, traversalPlanDigest{})
 	for name, changed := range map[string]queryCacheKey{
-		"retrieve": newQueryCacheKey(request, "retriever-v1", "prompt-v1", 11, 1, traversalPlanDigest{}, traversalPlanDigest{}),
-		"evidence": newQueryCacheKey(request, "retriever-v1", "prompt-v1", 10, 2, traversalPlanDigest{}, traversalPlanDigest{}),
+		"retrieve": newQueryCacheKey(request, "retriever-v1", 11, 1, traversalPlanDigest{}),
+		"evidence": newQueryCacheKey(request, "retriever-v1", 10, 2, traversalPlanDigest{}),
 	} {
 		if base == changed {
 			t.Fatalf("%s limit did not change cache key", name)
@@ -173,12 +159,12 @@ func TestQueryCacheSeparatesQueryPlanLimits(t *testing.T) {
 	}}
 	cache := mustQueryCache(t, 4)
 	small := cacheTestServiceWithLimits(
-		t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1", 10, 1,
+		t, backend, authorizer, loader, cache, "retriever-v1", 10, 1,
 	)
 	large := cacheTestServiceWithLimits(
-		t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1", 10, 2,
+		t, backend, authorizer, loader, cache, "retriever-v1", 10, 2,
 	)
-	first, err := small.Query(context.Background(), request)
+	first, err := small.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,12 +172,12 @@ func TestQueryCacheSeparatesQueryPlanLimits(t *testing.T) {
 		t.Fatalf("small plan evidence count = %d", len(first.Evidence.Items))
 	}
 	request.Authorization.RequestID = "request-plan-large"
-	second, err := large.Query(context.Background(), request)
+	second, err := large.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if backend.retrieveCalls != 2 || backend.generateCalls != 2 {
-		t.Fatalf("larger plan reused smaller result: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+	if backend.retrieveCalls != 2 {
+		t.Fatalf("larger plan reused smaller result: retrieve=%d", backend.retrieveCalls)
 	}
 	if len(second.Evidence.Items) != 2 {
 		t.Fatalf("large plan evidence count = %d, want 2", len(second.Evidence.Items))
@@ -205,7 +191,7 @@ func TestQueryCacheKeySeparatesTraversalPlanDigests(t *testing.T) {
 	baseDigest := cacheTestTraversalPlanDigest(
 		t, 1, protocol.ClaimPredicateLocatedIn, protocol.ClaimPredicateSupports,
 	)
-	base := newQueryCacheKey(request, "retriever-v1", "prompt-v1", 10, 4, baseDigest, traversalPlanDigest{})
+	base := newQueryCacheKey(request, "retriever-v1", 10, 4, baseDigest)
 	variations := []struct {
 		name   string
 		digest traversalPlanDigest
@@ -227,7 +213,7 @@ func TestQueryCacheKeySeparatesTraversalPlanDigests(t *testing.T) {
 				t.Fatal("different canonical traversal plans produced the same digest")
 			}
 			changed := newQueryCacheKey(
-				request, "retriever-v1", "prompt-v1", 10, 4, variation.digest, traversalPlanDigest{},
+				request, "retriever-v1", 10, 4, variation.digest,
 			)
 			if changed == base {
 				t.Fatal("different traversal plan digests shared a cache key")
@@ -250,8 +236,8 @@ func TestQueryCacheKeyReusesEqualCanonicalTraversalPlanDigest(t *testing.T) {
 		Question:      "canonical traversal question",
 		Authorization: queryTestAuthorization("alice", "request-canonical-traversal-plan"),
 	}
-	first := newQueryCacheKey(request, "retriever-v1", "prompt-v1", 10, 4, firstDigest, traversalPlanDigest{})
-	second := newQueryCacheKey(request, "retriever-v1", "prompt-v1", 10, 4, secondDigest, traversalPlanDigest{})
+	first := newQueryCacheKey(request, "retriever-v1", 10, 4, firstDigest)
+	second := newQueryCacheKey(request, "retriever-v1", 10, 4, secondDigest)
 	if first != second {
 		t.Fatal("equal canonical traversal plan digests did not share a cache key")
 	}
@@ -272,48 +258,45 @@ func TestQueryCacheRevocationFallsBackToFreshAuthorizedEvidence(t *testing.T) {
 		alternative.ResourceID: queryTestItem(alternative),
 	}}
 	cache := mustQueryCache(t, 8)
-	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 	authorization := queryTestAuthorization("alice", "request-before-revoke")
 	authorization.Consistency = protocol.ConsistencyMinimizeLatency
 	request := protocol.QueryRequest{Question: "revoked question", Authorization: authorization}
-	first, err := service.Query(context.Background(), request)
+	first, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(first.Generation.EvidenceResourceIDs, []protocol.ResourceID{revoked.ResourceID}) {
-		t.Fatalf("initial generation evidence = %v", first.Generation.EvidenceResourceIDs)
+	if len(first.Evidence.Items) != 1 || first.Evidence.Items[0].Resource != revoked {
+		t.Fatalf("initial evidence = %#v", first.Evidence.Items)
 	}
 
 	allowedObject = alternative.AuthorizationID
 	backend.retrieveResult = queryTestRetrieve(revoked, alternative)
 	request.Authorization.RequestID = "request-after-revoke"
-	second, err := service.Query(context.Background(), request)
+	second, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatalf("fresh fallback after cache revocation: %v", err)
 	}
-	if got := second.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{alternative.ResourceID}) {
-		t.Fatalf("fresh generation evidence = %v", got)
+	if len(second.Evidence.Items) != 1 || second.Evidence.Items[0].Resource != alternative {
+		t.Fatalf("fresh evidence = %#v", second.Evidence.Items)
 	}
-	if len(backend.lastGenerate.Evidence) != 1 || backend.lastGenerate.Evidence[0].Resource != alternative {
-		t.Fatalf("unauthorized evidence reached generation: %#v", backend.lastGenerate.Evidence)
-	}
-	if backend.retrieveCalls != 2 || backend.generateCalls != 2 {
-		t.Fatalf("fresh fallback calls: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+	if backend.retrieveCalls != 2 {
+		t.Fatalf("fresh fallback retrieve calls=%d, want 2", backend.retrieveCalls)
 	}
 	if got := authorizer.calls[2].Consistency; got != authz.ConsistencyHigherConsistency {
 		t.Fatalf("cache live recheck consistency = %q", got)
 	}
 
 	request.Authorization.RequestID = "request-after-refresh"
-	third, err := service.Query(context.Background(), request)
+	third, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if backend.retrieveCalls != 2 || backend.generateCalls != 2 {
-		t.Fatalf("fresh result was not cached: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+	if backend.retrieveCalls != 2 {
+		t.Fatalf("fresh result was not cached: retrieve=%d", backend.retrieveCalls)
 	}
-	if got := third.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{alternative.ResourceID}) {
-		t.Fatalf("refreshed cache evidence = %v", got)
+	if len(third.Evidence.Items) != 1 || third.Evidence.Items[0].Resource != alternative {
+		t.Fatalf("refreshed cache evidence = %#v", third.Evidence.Items)
 	}
 	if err := third.Evidence.ValidateFor(request.Authorization); err != nil {
 		t.Fatalf("refreshed cache binding: %v", err)
@@ -321,6 +304,7 @@ func TestQueryCacheRevocationFallsBackToFreshAuthorizedEvidence(t *testing.T) {
 }
 
 func TestQueryCacheStaleRevisionDoesNotDeleteConcurrentRefresh(t *testing.T) {
+	serviceNow := time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC)
 	stale := queryTestDocument(queryTestModelID, "content", "projection-v1")
 	fresh := queryTestDocument(queryTestOtherID, "b", "projection-v1")
 	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(stale)}
@@ -342,17 +326,20 @@ func TestQueryCacheStaleRevisionDoesNotDeleteConcurrentRefresh(t *testing.T) {
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 		stale.ResourceID: queryTestItem(stale), fresh.ResourceID: queryTestItem(fresh),
 	}}
-	cache := mustQueryCache(t, 8)
-	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
-	request := protocol.QueryRequest{
-		Question: "revision race", Authorization: queryTestAuthorization("alice", "request-prime"),
-	}
-	prime, err := service.Query(context.Background(), request)
+	cache, err := newQueryCache(8, func() time.Time { return serviceNow })
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := cacheTestKey(request, "retriever-v1", "prompt-v1")
-	staleSnapshot, ok := cache.get(key)
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
+	request := protocol.QueryRequest{
+		Question: "revision race", Authorization: queryTestAuthorization("alice", "request-prime"),
+	}
+	prime, err := service.RetrieveEvidence(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := cacheTestKey(request, "retriever-v1")
+	staleSnapshot, ok := cache.getEvidence(key, serviceNow)
 	if !ok {
 		t.Fatal("primed cache entry missing")
 	}
@@ -360,22 +347,22 @@ func TestQueryCacheStaleRevisionDoesNotDeleteConcurrentRefresh(t *testing.T) {
 	backend.retrieveResult = queryTestRetrieve(fresh)
 	request.Authorization.RequestID = "request-racing"
 	type queryOutcome struct {
-		result QueryResult
+		result EvidenceResult
 		err    error
 	}
 	outcomes := make(chan queryOutcome, 1)
 	go func() {
-		result, queryErr := service.Query(context.Background(), request)
+		result, queryErr := service.RetrieveEvidence(context.Background(), request)
 		outcomes <- queryOutcome{result: result, err: queryErr}
 	}()
 	<-cacheCheckStarted
 
-	concurrent := cloneQueryResult(prime)
-	concurrent.Generation.Answer = "concurrent refresh"
-	if !cache.put(key, concurrent) {
+	concurrent := cloneEvidenceResult(prime)
+	concurrent.Evidence.Items[0].Content = "concurrent refresh"
+	if !cache.putEvidenceAtEpochAt(cache.Epoch(), key, concurrent, serviceNow, 15*time.Second) {
 		t.Fatal("concurrent cache refresh was rejected")
 	}
-	refreshedSnapshot, ok := cache.get(key)
+	refreshedSnapshot, ok := cache.getEvidence(key, serviceNow)
 	if !ok || refreshedSnapshot.revision == staleSnapshot.revision {
 		t.Fatalf("concurrent refresh revision = %d, stale = %d", refreshedSnapshot.revision, staleSnapshot.revision)
 	}
@@ -386,8 +373,8 @@ func TestQueryCacheStaleRevisionDoesNotDeleteConcurrentRefresh(t *testing.T) {
 		t.Fatalf("stale revision returned before fresh path: result=%#v err=%v", outcome.result, outcome.err)
 	}
 
-	duringFresh, ok := cache.get(key)
-	if !ok || duringFresh.revision != refreshedSnapshot.revision || duringFresh.result.Generation.Answer != "concurrent refresh" {
+	duringFresh, ok := cache.getEvidence(key, serviceNow)
+	if !ok || duringFresh.revision != refreshedSnapshot.revision || duringFresh.result.Evidence.Items[0].Content != "concurrent refresh" {
 		t.Fatalf("concurrent refresh was deleted: %#v", duringFresh)
 	}
 	close(continueFreshCheck)
@@ -395,15 +382,15 @@ func TestQueryCacheStaleRevisionDoesNotDeleteConcurrentRefresh(t *testing.T) {
 	if outcome.err != nil {
 		t.Fatal(outcome.err)
 	}
-	if got := outcome.result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{fresh.ResourceID}) {
-		t.Fatalf("fresh race result evidence = %v", got)
+	if len(outcome.result.Evidence.Items) != 1 || outcome.result.Evidence.Items[0].Resource != fresh {
+		t.Fatalf("fresh race result evidence = %#v", outcome.result.Evidence.Items)
 	}
-	finalSnapshot, ok := cache.get(key)
+	finalSnapshot, ok := cache.getEvidence(key, serviceNow)
 	if !ok || finalSnapshot.revision <= refreshedSnapshot.revision {
 		t.Fatalf("fresh result did not replace concurrent cache entry: %#v", finalSnapshot)
 	}
-	if got := finalSnapshot.result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{fresh.ResourceID}) {
-		t.Fatalf("final cache evidence = %v", got)
+	if len(finalSnapshot.result.Evidence.Items) != 1 || finalSnapshot.result.Evidence.Items[0].Resource != fresh {
+		t.Fatalf("final cache evidence = %#v", finalSnapshot.result.Evidence.Items)
 	}
 }
 
@@ -445,27 +432,24 @@ func TestQueryCacheReauthorizesLocalTupleRevocations(t *testing.T) {
 				document.ResourceID: queryTestItem(document),
 			}}
 			cache := mustQueryCache(t, 4)
-			service := cacheTestService(t, backend, local, loader, cache, "retriever-v1", "prompt-v1")
+			service := cacheTestService(t, backend, local, loader, cache, "retriever-v1")
 			authorization := queryTestAuthorization(test.principal, "request-before")
 			authorization.AuthorizationModelID = cacheTestLocalModel
 			authorization.Consistency = protocol.ConsistencyMinimizeLatency
 			request := protocol.QueryRequest{Question: "tuple revoke", Authorization: authorization}
-			if _, err := service.Query(context.Background(), request); err != nil {
+			if _, err := service.RetrieveEvidence(context.Background(), request); err != nil {
 				t.Fatal(err)
 			}
 			if err := local.RemoveTuple(test.revoke); err != nil {
 				t.Fatal(err)
 			}
 			request.Authorization.RequestID = "request-after"
-			_, err = service.Query(context.Background(), request)
+			_, err = service.RetrieveEvidence(context.Background(), request)
 			if !errors.Is(err, errNoEvidence) {
 				t.Fatalf("revoked tuple returned error %v", err)
 			}
-			if backend.retrieveCalls != 1 || backend.generateCalls != 1 {
-				t.Fatalf(
-					"revoked tuple reached retrieval or generation: retrieve=%d generate=%d",
-					backend.retrieveCalls, backend.generateCalls,
-				)
+			if backend.retrieveCalls != 1 {
+				t.Fatalf("revoked tuple reached retrieval: retrieve=%d", backend.retrieveCalls)
 			}
 			if strings.Contains(err.Error(), test.principal) ||
 				strings.Contains(err.Error(), string(document.ResourceID)) {
@@ -484,14 +468,13 @@ func TestQueryCacheInvalidationMeasuresLatencyAndCoversProvenance(t *testing.T) 
 	parent := queryTestDocument(queryTestOtherID, "parent", "projection-v1")
 	chunk := queryTestChunk(queryTestModelID, parent, "chunk")
 	request := protocol.QueryRequest{Question: "sensitive question", Authorization: queryTestAuthorization("alice", "request-invalidate")}
-	cache.put(cacheTestKey(request, "retriever-v1", "prompt-v1"), QueryResult{
-		Generation: primitive.GenerateResult{Answer: "sensitive answer"},
+	key := cacheTestKey(request, "retriever-v1")
+	cache.putEvidenceAtEpoch(cache.Epoch(), key, EvidenceResult{
 		Evidence: protocol.EvidencePackage{Items: []protocol.EvidenceItem{
 			queryTestChunkItem(chunk, parent),
 		}},
-	})
-	key := cacheTestKey(request, "retriever-v1", "prompt-v1")
-	snapshot, ok := cache.get(key)
+	}, 15*time.Second)
+	snapshot, ok := cache.getEvidence(key, now)
 	if !ok {
 		t.Fatal("cache entry missing before invalidation")
 	}
@@ -503,103 +486,25 @@ func TestQueryCacheInvalidationMeasuresLatencyAndCoversProvenance(t *testing.T) 
 	if report.ObservedAt != now || report.PropagationLatency != 3*time.Second || report.RemovedEntries != 1 {
 		t.Fatalf("invalidation report = %#v", report)
 	}
-	if strings.Contains(fmt.Sprintf("%+v", report), request.Question) || strings.Contains(fmt.Sprintf("%+v", report), "sensitive answer") {
+	if strings.Contains(fmt.Sprintf("%+v", report), request.Question) {
 		t.Fatalf("invalidation report leaked content: %#v", report)
 	}
-	if cache.containsRevision(key, snapshot.revision) {
+	if cache.containsEvidenceRevision(key, snapshot.revision) {
 		t.Fatal("in-flight snapshot remained current after invalidation")
 	}
-	if _, ok := cache.get(key); ok {
+	if _, ok := cache.getEvidence(key, now); ok {
 		t.Fatal("provenance-bound cache entry survived parent revocation")
 	}
-	if accepted := cache.put(key, QueryResult{
+	if accepted := cache.putEvidenceAtEpoch(cache.Epoch(), key, EvidenceResult{
 		Evidence: protocol.EvidencePackage{Items: []protocol.EvidenceItem{
 			queryTestChunkItem(chunk, parent),
 		}},
-	}); accepted {
+	}, 15*time.Second); accepted {
 		t.Fatal("in-flight result was accepted after resource invalidation")
 	}
-	if _, ok := cache.get(key); ok {
+	if _, ok := cache.getEvidence(key, now); ok {
 		t.Fatal("in-flight result repopulated a resource-invalidated cache entry")
 	}
-}
-
-func TestQueryCacheClonesValuesAndEvictsOldestDeterministically(t *testing.T) {
-	cache := mustQueryCache(t, 2)
-	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
-	result := QueryResult{
-		Generation: primitive.GenerateResult{
-			Answer:              "answer",
-			Citations:           []primitive.CitationHandle{{Handle: "citation", ResourceID: document.ResourceID}},
-			EvidenceResourceIDs: []protocol.ResourceID{document.ResourceID},
-			Trace:               primitive.GenerationTrace{ResourceIDs: []protocol.ResourceID{document.ResourceID}, Count: 1},
-		},
-		Evidence: protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
-	}
-	key := func(question string) queryCacheKey {
-		return cacheTestKey(protocol.QueryRequest{
-			Question: question, Authorization: queryTestAuthorization("alice", "request-"+question),
-		}, "retriever-v1", "prompt-v1")
-	}
-	cache.put(key("one"), result)
-	cache.put(key("two"), result)
-	first, ok := cache.get(key("one"))
-	if !ok {
-		t.Fatal("first entry missing")
-	}
-	first.result.Generation.Citations[0].Handle = "changed"
-	first.result.Generation.Trace.ResourceIDs[0] = queryTestOtherID
-	first.result.Evidence.Items[0].Supports[0].Evidence[0] = queryTestDocument(queryTestOtherID, "parent", "projection-v1")
-	again, ok := cache.get(key("one"))
-	if !ok || again.result.Generation.Citations[0].Handle != "citation" ||
-		again.result.Generation.Trace.ResourceIDs[0] != document.ResourceID ||
-		again.result.Evidence.Items[0].Supports[0].Evidence[0] != document {
-		t.Fatalf("cache returned caller-mutated value: %#v", again.result)
-	}
-
-	cache.put(key("three"), result)
-	if _, ok := cache.get(key("one")); ok {
-		t.Fatal("oldest inserted entry was not evicted")
-	}
-	if _, ok := cache.get(key("two")); !ok {
-		t.Fatal("second entry was evicted instead of oldest")
-	}
-	if _, ok := cache.get(key("three")); !ok {
-		t.Fatal("new entry missing")
-	}
-}
-
-func TestQueryCacheConcurrentAccess(t *testing.T) {
-	cache := mustQueryCache(t, 16)
-	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
-	result := QueryResult{
-		Generation: primitive.GenerateResult{Answer: "answer"},
-		Evidence:   protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
-	}
-	revokedAt := time.Now().Add(-time.Second)
-	var workers sync.WaitGroup
-	for worker := 0; worker < 24; worker++ {
-		workers.Add(1)
-		go func(worker int) {
-			defer workers.Done()
-			for iteration := 0; iteration < 50; iteration++ {
-				request := protocol.QueryRequest{
-					Question:      fmt.Sprintf("question-%d", (worker+iteration)%20),
-					Authorization: queryTestAuthorization("alice", fmt.Sprintf("request-%d-%d", worker, iteration)),
-				}
-				key := cacheTestKey(request, "retriever-v1", "prompt-v1")
-				cache.put(key, result)
-				cache.get(key)
-				if iteration%10 == 0 {
-					if _, err := cache.InvalidateResource(document.ResourceID, revokedAt); err != nil {
-						t.Errorf("invalidate: %v", err)
-						return
-					}
-				}
-			}
-		}(worker)
-	}
-	workers.Wait()
 }
 
 func TestQueryCacheConfigurationFailsClosed(t *testing.T) {
@@ -618,10 +523,6 @@ func TestQueryCacheConfigurationFailsClosed(t *testing.T) {
 	}
 	if _, err := New(options); err == nil || !strings.Contains(err.Error(), "retriever_version") {
 		t.Fatalf("missing cache versions error = %v", err)
-	}
-	options.RetrieverVersion = "retriever-v1"
-	if _, err := New(options); err == nil || !strings.Contains(err.Error(), "prompt_version") {
-		t.Fatalf("missing prompt version error = %v", err)
 	}
 	if _, err := cache.InvalidateResource("not-a-resource", time.Now()); err == nil {
 		t.Fatal("invalid resource invalidation succeeded")
@@ -647,10 +548,9 @@ func cacheTestService(
 	loader *queryTestLoader,
 	cache *QueryCache,
 	retrieverVersion string,
-	promptVersion string,
 ) *Service {
 	return cacheTestServiceWithLimits(
-		t, backend, authorizer, loader, cache, retrieverVersion, promptVersion, 10, 4,
+		t, backend, authorizer, loader, cache, retrieverVersion, 10, 4,
 	)
 }
 
@@ -661,15 +561,14 @@ func cacheTestServiceWithLimits(
 	loader *queryTestLoader,
 	cache *QueryCache,
 	retrieverVersion string,
-	promptVersion string,
 	retrieveLimit int,
 	evidenceLimit int,
 ) *Service {
 	t.Helper()
 	service, err := New(Options{
 		Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
-		RetrieverVersion: retrieverVersion, PromptVersion: promptVersion,
-		RetrieveLimit: retrieveLimit, EvidenceLimit: evidenceLimit,
+		RetrieverVersion: retrieverVersion,
+		RetrieveLimit:    retrieveLimit, EvidenceLimit: evidenceLimit,
 		Now: func() time.Time { return time.Date(2026, 7, 13, 6, 0, 0, 0, time.UTC) },
 	})
 	if err != nil {
@@ -690,9 +589,9 @@ func TestQueryCacheRotatesEpochInsteadOfDisablingAfter10000Revocations(t *testin
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 		document.ResourceID: queryTestItem(document),
 	}}
-	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 
-	if _, err := service.Query(context.Background(), protocol.QueryRequest{
+	if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "before-rotation", Authorization: queryTestAuthorization("alice", "req-before"),
 	}); err != nil {
 		t.Fatalf("initial query failed: %v", err)
@@ -722,17 +621,17 @@ func TestQueryCacheRotatesEpochInsteadOfDisablingAfter10000Revocations(t *testin
 	}
 
 	// Unrelated valid resources must remain queryable and cacheable (no permanent global DoS).
-	after, err := service.Query(context.Background(), protocol.QueryRequest{
+	after, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "after-12k-revocations", Authorization: queryTestAuthorization("alice", "req-after-1"),
 	})
 	if err != nil {
 		t.Fatalf("query after 12,000 revocations failed (global DoS regression): %v", err)
 	}
-	if after.Generation.Answer != "authorized answer" {
-		t.Fatalf("unexpected answer after rotation: %q", after.Generation.Answer)
+	if len(after.Evidence.Items) != 1 || after.Evidence.Items[0].Content != "content" {
+		t.Fatalf("unexpected evidence after rotation: %#v", after.Evidence.Items)
 	}
 	beforeCalls := backend.retrieveCalls
-	if _, err := service.Query(context.Background(), protocol.QueryRequest{
+	if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "after-12k-revocations", Authorization: queryTestAuthorization("alice", "req-after-2"),
 	}); err != nil {
 		t.Fatalf("cached query after rotation failed: %v", err)
@@ -752,10 +651,9 @@ func TestQueryCacheEpochRotationRejectsInFlightQueryFromPriorEpoch(t *testing.T)
 	request := protocol.QueryRequest{
 		Question: "in-flight", Authorization: queryTestAuthorization("alice", "req-inflight"),
 	}
-	key := cacheTestKey(request, "retriever-v1", "prompt-v1")
-	result := QueryResult{
-		Generation: primitive.GenerateResult{Answer: "answer"},
-		Evidence:   protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
+	key := cacheTestKey(request, "retriever-v1")
+	result := EvidenceResult{
+		Evidence: protocol.EvidencePackage{Items: []protocol.EvidenceItem{queryTestItem(document)}},
 	}
 
 	startEpoch := cache.currentEpoch()
@@ -776,7 +674,7 @@ func TestQueryCacheEpochRotationRejectsInFlightQueryFromPriorEpoch(t *testing.T)
 	if !cache.containsInvalidatedSince(startEpoch, []protocol.ResourceID{document.ResourceID}) {
 		t.Fatal("in-flight operation from prior epoch must fail closed after rotation")
 	}
-	if cache.putAtEpoch(startEpoch, key, result) {
+	if cache.putEvidenceAtEpoch(startEpoch, key, result, 15*time.Second) {
 		t.Fatal("in-flight result from prior epoch must not repopulate cache")
 	}
 	// A fresh operation starting in epoch 2 succeeds and populates the cache.
@@ -784,7 +682,7 @@ func TestQueryCacheEpochRotationRejectsInFlightQueryFromPriorEpoch(t *testing.T)
 	if cache.containsInvalidatedSince(freshEpoch, []protocol.ResourceID{document.ResourceID}) {
 		t.Fatal("fresh operation for unrelated resource in new epoch should not be blocked")
 	}
-	if !cache.putAtEpoch(freshEpoch, key, result) {
+	if !cache.putEvidenceAtEpoch(freshEpoch, key, result, 15*time.Second) {
 		t.Fatal("fresh operation in new epoch should populate cache")
 	}
 	// Explicit RotateEpoch clears entries and bumps epoch to 3.
@@ -795,7 +693,7 @@ func TestQueryCacheEpochRotationRejectsInFlightQueryFromPriorEpoch(t *testing.T)
 	if !explicit.EpochRotated || explicit.Epoch != 3 || explicit.RemovedEntries != 1 {
 		t.Fatalf("explicit RotateEpoch = %+v, want epoch=3 removed=1", explicit)
 	}
-	if _, ok := cache.get(key); ok {
+	if _, ok := cache.getEvidence(key, now); ok {
 		t.Fatal("RotateEpoch did not evict prior epoch entry")
 	}
 }
@@ -805,8 +703,8 @@ func TestQueryCacheQuestionDigestIsExact(t *testing.T) {
 	changed := base
 	changed.Question = "question "
 	if reflect.DeepEqual(
-		cacheTestKey(base, "retriever-v1", "prompt-v1"),
-		cacheTestKey(changed, "retriever-v1", "prompt-v1"),
+		cacheTestKey(base, "retriever-v1"),
+		cacheTestKey(changed, "retriever-v1"),
 	) {
 		t.Fatal("different exact questions shared a cache key")
 	}
@@ -839,8 +737,8 @@ func TestEvidenceCacheClonesValuesTTLEvictionAndEpochInvalidation(t *testing.T) 
 				Question:      question,
 				Authorization: queryTestAuthorization("alice", "req-"+question),
 			},
-			"retriever-v1", "evidence-only", 10, 4,
-			traversalPlanDigest{}, traversalPlanDigest{},
+			"retriever-v1", 10, 4,
+			traversalPlanDigest{},
 		)
 	}
 	sampleResult := EvidenceResult{
@@ -984,7 +882,7 @@ func TestEvidenceCacheConcurrentAccess(t *testing.T) {
 					Question:      fmt.Sprintf("ev-q-%d", (worker+iteration)%12),
 					Authorization: queryTestAuthorization("alice", fmt.Sprintf("ev-req-%d-%d", worker, iteration)),
 				}
-				key := newQueryCacheKey(req, "retriever-v1", "evidence-only", 10, 4, traversalPlanDigest{}, traversalPlanDigest{})
+				key := newQueryCacheKey(req, "retriever-v1", 10, 4, traversalPlanDigest{})
 				epoch := cache.Epoch()
 				cache.putEvidenceAtEpoch(epoch, key, result, 15*time.Second)
 				cache.getEvidence(key, now.Add(time.Duration(iteration%20)*time.Second))
@@ -1008,7 +906,7 @@ func TestRetrieveEvidenceCacheHitSkipsDiscoveryAndReauthorizesHigherConsistency(
 		document.ResourceID: queryTestItem(document),
 	}}
 	cache := mustQueryCache(t, 8)
-	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 
 	firstAuth := queryTestAuthorization("alice", "req-ev-1")
 	firstAuth.Consistency = protocol.ConsistencyMinimizeLatency
@@ -1029,9 +927,9 @@ func TestRetrieveEvidenceCacheHitSkipsDiscoveryAndReauthorizesHigherConsistency(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if backend.discoverCalls != 1 || backend.retrieveCalls != 1 || backend.generateCalls != 0 {
-		t.Fatalf("cache hit unexpected backend calls: discover=%d retrieve=%d generate=%d",
-			backend.discoverCalls, backend.retrieveCalls, backend.generateCalls)
+	if backend.discoverCalls != 1 || backend.retrieveCalls != 1 {
+		t.Fatalf("cache hit unexpected backend calls: discover=%d retrieve=%d",
+			backend.discoverCalls, backend.retrieveCalls)
 	}
 	if len(authorizer.calls) != 4 {
 		t.Fatalf("authorizer calls = %d, want 4 (2 fresh + 2 live cache checks)", len(authorizer.calls))
@@ -1050,15 +948,15 @@ func TestRetrieveEvidenceCacheHitSkipsDiscoveryAndReauthorizesHigherConsistency(
 	if err := second.Evidence.ValidateFor(secondAuth); err != nil {
 		t.Fatalf("rebound evidence package invalid: %v", err)
 	}
-	if len(cache.entries) != 0 || len(cache.evidenceEntries) != 1 {
-		t.Fatalf("cache maps: entries=%d evidenceEntries=%d, want 0/1", len(cache.entries), len(cache.evidenceEntries))
+	if len(cache.evidenceEntries) != 1 {
+		t.Fatalf("cache evidenceEntries=%d, want 1", len(cache.evidenceEntries))
 	}
 }
 
-func cacheTestKey(request protocol.QueryRequest, retrieverVersion, promptVersion string) queryCacheKey {
+func cacheTestKey(request protocol.QueryRequest, retrieverVersion string) queryCacheKey {
 	return newQueryCacheKey(
-		request, retrieverVersion, promptVersion, 10, 4,
-		traversalPlanDigest{}, traversalPlanDigest{},
+		request, retrieverVersion, 10, 4,
+		traversalPlanDigest{},
 	)
 }
 

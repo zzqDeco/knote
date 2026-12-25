@@ -26,28 +26,13 @@ func TestConfigSourcesAndSafeRead(t *testing.T) {
 	workspace := t.TempDir()
 	store := New(workspace)
 
-	cfg := repository.Config{
-		Workspace: workspace,
-		Permissions: repository.PermissionConfig{
-			BuildDefault: "confirm",
-			GitDefault:   "allow-once",
-		},
-		Knowledge: repository.KnowledgeConfig{
-			Namespace: "CustomKB",
-		},
-		Models: map[string]repository.ModelProfile{
-			"default": {Provider: "local", Model: "deterministic"},
-		},
-	}
-	if err := store.SaveConfig(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: "+workspace+"\nknowledge:\n  namespace: CustomKB\n")
 	loaded, err := store.Config(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Workspace != workspace || loaded.Knowledge.Namespace != cfg.Knowledge.Namespace {
-		t.Fatalf("config round trip lost fields: %+v", loaded)
+	if loaded.Workspace != workspace || loaded.Knowledge.Namespace != "CustomKB" {
+		t.Fatalf("config load lost fields: %+v", loaded)
 	}
 
 	mustWrite(t, filepath.Join(workspace, "sources", "b.txt"), "second\n")
@@ -83,60 +68,18 @@ func TestConfigSourcesAndSafeRead(t *testing.T) {
 	}
 }
 
-func TestArtifactsEvalAndGate(t *testing.T) {
-	ctx := context.Background()
-	workspace := t.TempDir()
-	store := New(workspace)
-	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: test\n")
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "stable\n")
-
-	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
-		t.Fatal(err)
-	}
-	readManifest, err := store.ReadManifest(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if readManifest.SourceCount != 1 || readManifest.SummaryCount != 1 {
-		t.Fatalf("unexpected manifest: %+v", readManifest)
-	}
-	summaries, err := store.ReadSummaries(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(summaries) != 1 || summaries[0].Text != "first" {
-		t.Fatalf("summaries should be sorted and readable: %+v", summaries)
-	}
-
-	if err := store.WriteEval(ctx, repository.EvalReport{
-		Results: []repository.EvalResult{
-			{ID: "smoke", Question: "What is here?", Answer: "stable", KnowledgeHash: "stale-hash"},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.EvalGate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "changed\n")
-	if err := store.EvalGate(ctx); err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("stale eval should block release gate, got %v", err)
-	}
-}
-
 func TestArtifactBundleCutoverIsImmutableDeterministicAndHasNoV1FlatExports(t *testing.T) {
 	ctx := context.Background()
 	workspace := t.TempDir()
 	store := New(workspace)
 	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
+	if err := writeTestBundle(ctx, store, set); err != nil {
 		t.Fatal(err)
 	}
 	bundleDir := filepath.Join(workspace, "artifacts", "bundles", set.BundleManifest.ProjectionID)
 	manifestBefore := mustRead(t, filepath.Join(bundleDir, "manifest.json"))
 	pointerBefore := mustRead(t, filepath.Join(workspace, "artifacts", "current.json"))
-	if err := store.WriteArtifacts(ctx, set); err != nil {
+	if err := writeTestBundle(ctx, store, set); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustRead(t, filepath.Join(bundleDir, "manifest.json")); got != manifestBefore {
@@ -160,16 +103,8 @@ func TestArtifactBundleCutoverIsImmutableDeterministicAndHasNoV1FlatExports(t *t
 		}
 	}
 
-	summaries, err := store.ReadSummaries(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(summaries) != 1 || summaries[0].Text != "first" {
-		t.Fatalf("unexpected bundle summaries: %+v", summaries)
-	}
-
 	mustWrite(t, filepath.Join(bundleDir, "summaries.jsonl"), "tampered\n")
-	if err := store.WriteArtifacts(ctx, set); err == nil || !strings.Contains(err.Error(), "immutable artifact bundle") {
+	if err := writeTestBundle(ctx, store, set); err == nil || !strings.Contains(err.Error(), "immutable artifact bundle") {
 		t.Fatalf("tampered immutable bundle was accepted: %v", err)
 	}
 }
@@ -180,7 +115,7 @@ func TestArtifactPointerFailurePreservesPreviouslyServingBundle(t *testing.T) {
 	first := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
 	second := testBundleArtifactSet(t, "prj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "second")
 	store := New(workspace)
-	if err := store.WriteArtifacts(ctx, first); err != nil {
+	if err := writeTestBundle(ctx, store, first); err != nil {
 		t.Fatal(err)
 	}
 	failing := Store{
@@ -189,7 +124,7 @@ func TestArtifactPointerFailurePreservesPreviouslyServingBundle(t *testing.T) {
 			return errors.New("injected pointer failure")
 		},
 	}
-	if err := failing.WriteArtifacts(ctx, second); err == nil || !strings.Contains(err.Error(), "injected pointer failure") {
+	if err := writeTestBundle(ctx, failing, second); err == nil || !strings.Contains(err.Error(), "injected pointer failure") {
 		t.Fatalf("expected pointer failure, got %v", err)
 	}
 	current, err := store.ReadCurrentArtifactManifest(ctx)
@@ -198,13 +133,6 @@ func TestArtifactPointerFailurePreservesPreviouslyServingBundle(t *testing.T) {
 	}
 	if current.ProjectionID != first.BundleManifest.ProjectionID {
 		t.Fatalf("failed build advanced current pointer: %+v", current)
-	}
-	summaries, err := store.ReadSummaries(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(summaries) != 1 || summaries[0].Text != "first" {
-		t.Fatalf("failed build changed serving bundle: %+v", summaries)
 	}
 	if _, err := os.Stat(filepath.Join(workspace, "artifacts", "bundles", second.BundleManifest.ProjectionID)); err != nil {
 		t.Fatalf("fully written failed candidate may remain immutable for retry: %v", err)
@@ -235,7 +163,7 @@ func TestPublishArtifactsSameBaseAllowsExactlyOneDivergentSuccessor(t *testing.T
 	base := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "base")
 	first := testBundleArtifactSet(t, "prj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "first")
 	second := testBundleArtifactSet(t, "prj_cccccccccccccccccccccccccccccccc", "second")
-	if err := store.WriteArtifacts(ctx, base); err != nil {
+	if err := writeTestBundle(ctx, store, base); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.StageArtifacts(ctx, first); err != nil {
@@ -406,7 +334,7 @@ func TestPublishArtifactsRejectsDamagedStagedBundleAndRecovers(t *testing.T) {
 				store := New(workspace)
 				first := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
 				candidate := testBundleArtifactSet(t, "prj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "second")
-				if err := store.WriteArtifacts(ctx, first); err != nil {
+				if err := writeTestBundle(ctx, store, first); err != nil {
 					t.Fatal(err)
 				}
 				if err := store.StageArtifacts(ctx, candidate); err != nil {
@@ -454,45 +382,20 @@ func TestPublishArtifactsRejectsDamagedStagedBundleAndRecovers(t *testing.T) {
 	}
 }
 
-func TestKnowledgeHashUsesOnlyCurrentPointerAndSelectedBundle(t *testing.T) {
-	ctx := context.Background()
-	workspace := t.TempDir()
-	store := New(workspace)
-	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: test\n")
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "stable\n")
-	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
-		t.Fatal(err)
-	}
-	before, err := store.KnowledgeHash(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mustWrite(t, filepath.Join(workspace, "artifacts", "bundles", "prj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "orphan"), "ignored\n")
-	mustWrite(t, filepath.Join(workspace, "artifacts", "summaries.jsonl"), "legacy compatibility changed\n")
-	after, err := store.KnowledgeHash(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after != before {
-		t.Fatalf("orphan bundle or v1 compatibility export changed serving knowledge hash: before=%s after=%s", before, after)
-	}
-}
-
 func TestArtifactReadsFailClosedWhenCurrentPointerIsMalformed(t *testing.T) {
 	ctx := context.Background()
 	workspace := t.TempDir()
 	store := New(workspace)
 	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
+	if err := writeTestBundle(ctx, store, set); err != nil {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(workspace, "artifacts", "current.json"), "{}\n")
-	if _, err := store.ReadManifest(ctx); err == nil {
-		t.Fatal("malformed v2 current pointer fell back to flat v1 manifest")
+	if _, err := store.ReadCurrentArtifactManifest(ctx); err == nil {
+		t.Fatal("malformed v2 current pointer succeeded unexpectedly")
 	}
-	if _, err := store.ReadSummaries(ctx); err == nil {
-		t.Fatal("malformed v2 current pointer fell back to flat v1 summaries")
+	if _, err := store.ReadCurrentArtifactBundle(ctx); err == nil {
+		t.Fatal("malformed v2 current pointer read bundle unexpectedly")
 	}
 }
 
@@ -501,7 +404,7 @@ func TestArtifactReadsFailClosedWhenSelectedBundleIsMissing(t *testing.T) {
 	workspace := t.TempDir()
 	store := New(workspace)
 	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
+	if err := writeTestBundle(ctx, store, set); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(
@@ -509,14 +412,11 @@ func TestArtifactReadsFailClosedWhenSelectedBundleIsMissing(t *testing.T) {
 	)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ReadManifest(ctx); err == nil {
-		t.Fatal("missing selected bundle fell back to flat v1 manifest")
+	if _, err := store.ReadCurrentArtifactManifest(ctx); err == nil {
+		t.Fatal("missing selected bundle succeeded unexpectedly")
 	}
-	if _, err := store.ReadSummaries(ctx); err == nil {
-		t.Fatal("missing selected bundle fell back to flat v1 summaries")
-	}
-	if _, err := store.KnowledgeHash(ctx); err == nil {
-		t.Fatal("missing selected bundle produced a legacy knowledge hash")
+	if _, err := store.ReadCurrentArtifactBundle(ctx); err == nil {
+		t.Fatal("missing selected bundle read bundle unexpectedly")
 	}
 }
 
@@ -532,7 +432,7 @@ func TestArtifactBundleRejectsSymlinkedProjectionDirectory(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(bundlesDir, set.BundleManifest.ProjectionID)); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	if err := New(workspace).WriteArtifacts(ctx, set); err == nil || !strings.Contains(err.Error(), "real directory") {
+	if err := writeTestBundle(ctx, New(workspace), set); err == nil || !strings.Contains(err.Error(), "real directory") {
 		t.Fatalf("symlinked bundle directory was accepted: %v", err)
 	}
 }
@@ -554,7 +454,7 @@ func TestArtifactBundleRejectsSymlinkedParents(t *testing.T) {
 				t.Skipf("symlink unavailable: %v", err)
 			}
 			set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-			if err := New(workspace).WriteArtifacts(ctx, set); err == nil || !strings.Contains(err.Error(), "real directory") {
+			if err := writeTestBundle(ctx, New(workspace), set); err == nil || !strings.Contains(err.Error(), "real directory") {
 				t.Fatalf("symlinked %s directory was accepted: %v", parent, err)
 			}
 			escapedBundle := filepath.Join(outside, set.BundleManifest.ProjectionID)
@@ -573,7 +473,7 @@ func TestArtifactBundleReadRejectsSymlinkedBundlesParent(t *testing.T) {
 	workspace := t.TempDir()
 	store := New(workspace)
 	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
+	if err := writeTestBundle(ctx, store, set); err != nil {
 		t.Fatal(err)
 	}
 	bundlesDir := filepath.Join(workspace, "artifacts", "bundles")
@@ -587,6 +487,17 @@ func TestArtifactBundleReadRejectsSymlinkedBundlesParent(t *testing.T) {
 	if _, err := store.ReadCurrentArtifactManifest(ctx); err == nil || !strings.Contains(err.Error(), "real directory") {
 		t.Fatalf("read accepted symlinked bundles directory: %v", err)
 	}
+}
+
+func writeTestBundle(ctx context.Context, store Store, set repository.ArtifactSet) error {
+	base, err := store.currentArtifactPublicationBase(ctx)
+	if err != nil {
+		return err
+	}
+	if err := store.StageArtifacts(ctx, set); err != nil {
+		return err
+	}
+	return store.PublishArtifacts(ctx, base, set.BundleManifest)
 }
 
 func testBundleArtifactSet(t *testing.T, projectionID, summary string) repository.ArtifactSet {
@@ -668,191 +579,6 @@ func mustRead(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
-}
-
-func TestEvalQuestionsFallbackAndSorting(t *testing.T) {
-	ctx := context.Background()
-	workspace := t.TempDir()
-	store := New(workspace)
-
-	questions, err := store.LoadQuestions(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(questions) != 1 || questions[0].ID != "smoke" || questions[0].Question == "" {
-		t.Fatalf("unexpected smoke question: %+v", questions)
-	}
-
-	mustWrite(t, filepath.Join(workspace, "evals", "questions.jsonl"), `{"id":"b","question":"second"}
-{"question":"first"}
-`)
-	questions, err = store.LoadQuestions(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := questions[0].ID + ":" + questions[1].ID; got != "b:q002" {
-		t.Fatalf("questions not sorted or assigned as expected: %+v", questions)
-	}
-}
-
-func TestVersionsReturnsEmptyForUnbornRepository(t *testing.T) {
-	versions, err := New(initRepo(t)).Versions(context.Background(), 20)
-	if err != nil {
-		t.Fatalf("list versions in unborn repository: %v", err)
-	}
-	if len(versions) != 0 {
-		t.Fatalf("unborn repository versions = %+v, want none", versions)
-	}
-}
-
-func TestVersionsContract(t *testing.T) {
-	ctx := context.Background()
-	workspace := initRepo(t)
-	store := New(workspace)
-	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: test\n")
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "initial\n")
-	runGit(t, workspace, "add", ".")
-	runGit(t, workspace, "commit", "-m", "initial")
-
-	status, err := store.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.Branch == "" || status.Dirty {
-		t.Fatalf("unexpected clean status: %+v", status)
-	}
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "updated\n")
-	diff, err := store.Diff(ctx, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(diff, "sources/intro.md") {
-		t.Fatalf("diff missing knowledge path:\n%s", diff)
-	}
-	commit, err := store.Commit(ctx, "knowledge update")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if commit.Hash == "" || !strings.Contains(commit.Summary, "knowledge update") {
-		t.Fatalf("unexpected commit result: %+v", commit)
-	}
-	versions, err := store.Versions(ctx, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(versions) != 1 || versions[0].Subject != "knowledge update" || !versions[0].Current {
-		t.Fatalf("unexpected versions: %+v", versions)
-	}
-	if err := store.Tag(ctx, "v0.0.1"); err != nil {
-		t.Fatal(err)
-	}
-	versions, err = store.Versions(ctx, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(versions[0].Tags) != 1 || versions[0].Tags[0] != "v0.0.1" {
-		t.Fatalf("tag was not parsed from decorations: %+v", versions[0])
-	}
-	if err := store.Checkout(ctx, "HEAD", repository.CheckoutOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "dirty\n")
-	if err := store.Checkout(ctx, "HEAD", repository.CheckoutOptions{}); err == nil || !strings.Contains(err.Error(), "dirty") {
-		t.Fatalf("dirty checkout should require confirmation, got %v", err)
-	}
-}
-
-func TestCommitOnlyIncludesKnowledgePaths(t *testing.T) {
-	ctx := context.Background()
-	workspace := initRepo(t)
-	store := New(workspace)
-	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: test\n")
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "intro\n")
-	runGit(t, workspace, "add", ".")
-	runGit(t, workspace, "commit", "-m", "initial")
-
-	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: changed\n")
-	mustWrite(t, filepath.Join(workspace, "evals", "results.jsonl"), "{}\n")
-	mustWrite(t, filepath.Join(workspace, "unrelated.txt"), "do not commit\n")
-	runGit(t, workspace, "add", "unrelated.txt")
-
-	if _, err := store.Commit(ctx, "knowledge update"); err != nil {
-		t.Fatal(err)
-	}
-	show := runGit(t, workspace, "show", "--name-only", "--format=", "HEAD")
-	if !strings.Contains(show, ".knote/config.yaml") || !strings.Contains(show, "evals/results.jsonl") {
-		t.Fatalf("commit did not include knowledge paths:\n%s", show)
-	}
-	if strings.Contains(show, "unrelated.txt") {
-		t.Fatalf("commit included unrelated staged file:\n%s", show)
-	}
-	cached := runGit(t, workspace, "diff", "--cached", "--name-only")
-	if strings.TrimSpace(cached) != "unrelated.txt" {
-		t.Fatalf("unrelated staged file should remain staged, got %q", cached)
-	}
-}
-
-func TestCommitPreservesBothSidesOfUnrelatedStagedRename(t *testing.T) {
-	ctx := context.Background()
-	workspace := initRepo(t)
-	store := New(workspace)
-	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: test\n")
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "intro\n")
-	mustWrite(t, filepath.Join(workspace, "unrelated-old.txt"), "keep staged\n")
-	runGit(t, workspace, "add", ".")
-	runGit(t, workspace, "commit", "-m", "initial")
-
-	runGit(t, workspace, "mv", "unrelated-old.txt", "unrelated-new.txt")
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "updated\n")
-	if _, err := store.Commit(ctx, "knowledge update"); err != nil {
-		t.Fatal(err)
-	}
-
-	show := runGit(t, workspace, "show", "--name-only", "--format=", "HEAD")
-	if strings.Contains(show, "unrelated-old.txt") || strings.Contains(show, "unrelated-new.txt") {
-		t.Fatalf("knowledge commit included unrelated rename:\n%s", show)
-	}
-	cached := runGit(t, workspace, "diff", "--cached", "--name-status", "-M")
-	if !strings.Contains(cached, "R100\tunrelated-old.txt\tunrelated-new.txt") {
-		t.Fatalf("unrelated rename should remain fully staged, got %q", cached)
-	}
-}
-
-func TestCommitIncludesDeletedKnowledgePaths(t *testing.T) {
-	ctx := context.Background()
-	workspace := initRepo(t)
-	store := New(workspace)
-	mustWrite(t, filepath.Join(workspace, ".knote", "config.yaml"), "workspace: test\n")
-	mustWrite(t, filepath.Join(workspace, "sources", "intro.md"), "intro\n")
-	mustWrite(t, filepath.Join(workspace, "artifacts", "manifest.json"), "{}\n")
-	runGit(t, workspace, "add", ".knote/config.yaml", "sources", "artifacts")
-	runGit(t, workspace, "commit", "-m", "initial")
-
-	if err := os.Remove(filepath.Join(workspace, ".knote", "config.yaml")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.RemoveAll(filepath.Join(workspace, "artifacts")); err != nil {
-		t.Fatal(err)
-	}
-	diff, err := store.Diff(ctx, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(diff, ".knote/config.yaml") || !strings.Contains(diff, "artifacts/manifest.json") {
-		t.Fatalf("diff should include deleted knowledge paths:\n%s", diff)
-	}
-
-	if _, err := store.Commit(ctx, "remove knowledge paths"); err != nil {
-		t.Fatal(err)
-	}
-	show := runGit(t, workspace, "show", "--name-status", "--format=", "HEAD")
-	if !strings.Contains(show, "D\t.knote/config.yaml") || !strings.Contains(show, "D\tartifacts/manifest.json") {
-		t.Fatalf("commit did not include deleted knowledge paths:\n%s", show)
-	}
-	status := runGit(t, workspace, "status", "--short")
-	if strings.Contains(status, ".knote/config.yaml") || strings.Contains(status, "artifacts/manifest.json") {
-		t.Fatalf("deleted knowledge paths should be clean after commit:\n%s", status)
-	}
 }
 
 func TestStatusDirtyIgnoresRuntimeFiles(t *testing.T) {

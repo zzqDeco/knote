@@ -326,7 +326,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		Loader:           loader,
 		Cache:            cache,
 		RetrieverVersion: permissionedRetrieverVersion,
-		PromptVersion:    permissionedPromptVersion,
 		RetrieveLimit:    20,
 		EvidenceLimit:    8,
 		Traversal:        productionTraversalConfig(),

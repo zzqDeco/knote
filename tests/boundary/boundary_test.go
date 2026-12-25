@@ -56,6 +56,40 @@ func TestKAGAndAdaptersRemoved(t *testing.T) {
 	}
 }
 
+func TestLegacyPrototypeSurfacesRemoved(t *testing.T) {
+	for _, rel := range []string{
+		filepath.Join("internal", "knowledge", "service.go"),
+		filepath.Join("internal", "catalog", "projection_store.go"),
+		filepath.Join("internal", "authz", "reconciliation.go"),
+		filepath.Join("internal", "protocol", "protected_content.go"),
+		filepath.Join("internal", "protocol", "protected_query.go"),
+	} {
+		if _, err := os.Stat(filepath.Join(repoRoot(), rel)); !os.IsNotExist(err) {
+			t.Fatalf("%s must remain removed in pure-Go knote, stat err=%v", rel, err)
+		}
+	}
+}
+
+func TestCatalogPackageIsPureInMemory(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/catalog")
+	cmd.Dir = repoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list catalog imports: %v", err)
+	}
+	for _, imp := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		imp = strings.TrimSpace(imp)
+		if imp == "" {
+			continue
+		}
+		if imp == "os" || imp == "syscall" ||
+			strings.HasPrefix(imp, "golang.org/x/sys") ||
+			strings.Contains(imp, "/internal/repository") {
+			t.Fatalf("internal/catalog must stay pure in-memory; forbidden import %q:\n%s", imp, out)
+		}
+	}
+}
+
 func TestVersionedKnowledgePackageImportBoundary(t *testing.T) {
 	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/knowledge/versioned")
 	cmd.Dir = repoRoot()

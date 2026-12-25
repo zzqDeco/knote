@@ -39,7 +39,6 @@ func TestVersionedBuildIncrementalChunkReuseParityWithColdBuild(t *testing.T) {
 	incSvc := New(Options{
 		Workspace: incWS,
 		Repo:      incStore,
-		Versions:  incStore,
 		Mode:      ModeNative,
 	})
 	if _, err := incSvc.Build(ctx); err != nil {
@@ -70,7 +69,6 @@ func TestVersionedBuildIncrementalChunkReuseParityWithColdBuild(t *testing.T) {
 	coldSvc := New(Options{
 		Workspace: coldWS,
 		Repo:      coldStore,
-		Versions:  coldStore,
 		Mode:      ModeNative,
 	})
 	coldRes, err := coldSvc.Build(ctx)

@@ -30,7 +30,7 @@ func TestPruneOldArtifactBundlesNoOpsAndSafety(t *testing.T) {
 		b2 := testBundleArtifactSetWithTime(t, "prj_22222222222222222222222222222222", "two", time.Unix(200, 0).UTC())
 		b3 := testBundleArtifactSetWithTime(t, "prj_33333333333333333333333333333333", "three", time.Unix(300, 0).UTC())
 		for _, set := range []repository.ArtifactSet{b1, b2, b3} {
-			if err := store.WriteArtifacts(ctx, set); err != nil {
+			if err := writeTestBundle(ctx, store, set); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -72,7 +72,7 @@ func TestPruneOldArtifactBundlesNoOpsAndSafety(t *testing.T) {
 		b2 := testBundleArtifactSetWithTime(t, "prj_22222222222222222222222222222222", "two", time.Unix(200, 0).UTC())
 		b3 := testBundleArtifactSetWithTime(t, "prj_33333333333333333333333333333333", "three", time.Unix(300, 0).UTC())
 		for _, set := range []repository.ArtifactSet{b1, b2, b3} {
-			if err := store.WriteArtifacts(ctx, set); err != nil {
+			if err := writeTestBundle(ctx, store, set); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -125,7 +125,7 @@ func TestPruneOldArtifactBundlesPreservesActiveServingBundleEvenIfOldest(t *test
 	b4 := testBundleArtifactSetWithTime(t, "prj_44444444444444444444444444444444", "newest-staged", time.Unix(400, 0).UTC())
 
 	// Publish b1 as active serving bundle, then stage newer unselected candidates b2, b3, b4.
-	if err := store.WriteArtifacts(ctx, b1); err != nil {
+	if err := writeTestBundle(ctx, store, b1); err != nil {
 		t.Fatal(err)
 	}
 	for _, set := range []repository.ArtifactSet{b2, b3, b4} {
@@ -183,7 +183,7 @@ func TestPruneOldArtifactBundlesTieBreakAndModTimeFallback(t *testing.T) {
 		b2 := testBundleArtifactSetWithTime(t, "prj_22222222222222222222222222222222", "two", sameTime)
 		b3 := testBundleArtifactSetWithTime(t, "prj_33333333333333333333333333333333", "three", sameTime)
 
-		if err := store.WriteArtifacts(ctx, b1); err != nil {
+		if err := writeTestBundle(ctx, store, b1); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.StageArtifacts(ctx, b2); err != nil {
@@ -212,7 +212,7 @@ func TestPruneOldArtifactBundlesTieBreakAndModTimeFallback(t *testing.T) {
 		workspace := t.TempDir()
 		store := New(workspace)
 		active := testBundleArtifactSetWithTime(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "active", time.Unix(10, 0).UTC())
-		if err := store.WriteArtifacts(ctx, active); err != nil {
+		if err := writeTestBundle(ctx, store, active); err != nil {
 			t.Fatal(err)
 		}
 

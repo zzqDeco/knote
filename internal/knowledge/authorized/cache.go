@@ -12,7 +12,7 @@ import (
 
 const maxQueryCacheCapacity = 10_000
 
-// QueryCache is a bounded, insertion-ordered cache for authorized query
+// QueryCache is a bounded, insertion-ordered cache for authorized evidence
 // results. Entries are only usable through Service, which revalidates every
 // authorization and evidence boundary before returning a hit.
 //
@@ -28,7 +28,6 @@ type QueryCache struct {
 	now              func() time.Time
 	epoch            uint64
 	nextRevision     uint64
-	entries          map[queryCacheKey]queryCacheEntry
 	evidenceEntries  map[queryCacheKey]evidenceCacheEntry
 	invalidated      map[protocol.ResourceID]struct{}
 }
@@ -46,22 +45,9 @@ type queryCacheKey struct {
 	taskID              string
 	consistency         protocol.ConsistencyPreference
 	retrieverVersion    string
-	promptVersion       string
 	retrieveLimit       int
 	evidenceLimit       int
 	traversalPlanDigest traversalPlanDigest
-	traversalPathDigest traversalPlanDigest
-}
-
-type queryCacheEntry struct {
-	revision    uint64
-	result      QueryResult
-	resourceIDs map[protocol.ResourceID]struct{}
-}
-
-type queryCacheSnapshot struct {
-	revision uint64
-	result   QueryResult
 }
 
 type evidenceCacheEntry struct {
@@ -86,8 +72,8 @@ type CacheInvalidationResult struct {
 	EpochRotated       bool          `json:"epoch_rotated,omitempty"`
 }
 
-// NewQueryCache creates a bounded cache. Capacity is counted in complete query
-// results rather than bytes.
+// NewQueryCache creates a bounded cache. Capacity is counted in complete
+// evidence results rather than bytes.
 func NewQueryCache(capacity int) (*QueryCache, error) {
 	return newQueryCache(capacity, time.Now)
 }
@@ -111,7 +97,6 @@ func newQueryCacheWithLimits(capacity int, maxInvalidations int, now func() time
 		maxInvalidations: maxInvalidations,
 		now:              now,
 		epoch:            1,
-		entries:          make(map[queryCacheKey]queryCacheEntry, capacity),
 		evidenceEntries:  make(map[queryCacheKey]evidenceCacheEntry, capacity),
 		invalidated:      make(map[protocol.ResourceID]struct{}),
 	}, nil
@@ -120,11 +105,9 @@ func newQueryCacheWithLimits(capacity int, maxInvalidations int, now func() time
 func newQueryCacheKey(
 	request protocol.QueryRequest,
 	retrieverVersion string,
-	promptVersion string,
 	retrieveLimit int,
 	evidenceLimit int,
 	traversalPlanDigest traversalPlanDigest,
-	traversalPathDigest traversalPlanDigest,
 ) queryCacheKey {
 	authorization := request.Authorization
 	return queryCacheKey{
@@ -140,16 +123,14 @@ func newQueryCacheKey(
 		taskID:              authorization.TaskID,
 		consistency:         authorization.Consistency,
 		retrieverVersion:    retrieverVersion,
-		promptVersion:       promptVersion,
 		retrieveLimit:       retrieveLimit,
 		evidenceLimit:       evidenceLimit,
 		traversalPlanDigest: traversalPlanDigest,
-		traversalPathDigest: traversalPathDigest,
 	}
 }
 
 func (c *QueryCache) initialized() bool {
-	return c != nil && c.capacity > 0 && c.maxInvalidations > 0 && c.epoch > 0 && c.now != nil && c.entries != nil && c.evidenceEntries != nil && c.invalidated != nil
+	return c != nil && c.capacity > 0 && c.maxInvalidations > 0 && c.epoch > 0 && c.now != nil && c.evidenceEntries != nil && c.invalidated != nil
 }
 
 // Epoch returns the current monotonic cache generation epoch, or 0 if nil.
@@ -164,73 +145,6 @@ func (c *QueryCache) currentEpoch() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.epoch
-}
-
-func (c *QueryCache) get(key queryCacheKey) (queryCacheSnapshot, bool) {
-	if c == nil {
-		return queryCacheSnapshot{}, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[key]
-	if !ok {
-		return queryCacheSnapshot{}, false
-	}
-	return queryCacheSnapshot{revision: entry.revision, result: cloneQueryResult(entry.result)}, true
-}
-
-// put returns false when a revocation tombstone prevents this result from
-// becoming current. Service uses the result to fail an in-flight query closed.
-func (c *QueryCache) put(key queryCacheKey, result QueryResult) bool {
-	return c.putAtEpoch(0, key, result)
-}
-
-func (c *QueryCache) putAtEpoch(startEpoch uint64, key queryCacheKey, result QueryResult) bool {
-	if c == nil {
-		return false
-	}
-	cloned := cloneQueryResult(result)
-	resourceIDs := queryResultResourceIDs(cloned)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if startEpoch != 0 && c.epoch != startEpoch {
-		return false
-	}
-	for resourceID := range resourceIDs {
-		if _, revoked := c.invalidated[resourceID]; revoked {
-			return false
-		}
-	}
-	c.nextRevision++
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.capacity {
-		c.evictOldestLocked()
-	}
-	c.entries[key] = queryCacheEntry{
-		revision: c.nextRevision, result: cloned, resourceIDs: resourceIDs,
-	}
-	return true
-}
-
-func (c *QueryCache) deleteIfRevision(key queryCacheKey, revision uint64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if entry, ok := c.entries[key]; ok && entry.revision == revision {
-		delete(c.entries, key)
-	}
-}
-
-func (c *QueryCache) containsRevision(key queryCacheKey, revision uint64) bool {
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[key]
-	return ok && entry.revision == revision
 }
 
 func (c *QueryCache) getEvidence(key queryCacheKey, now time.Time) (evidenceCacheSnapshot, bool) {
@@ -352,9 +266,8 @@ func (c *QueryCache) RotateEpoch(revokedAt time.Time) (CacheInvalidationResult, 
 	if observedAt.IsZero() {
 		return CacheInvalidationResult{}, fmt.Errorf("authorized query cache clock returned a zero timestamp")
 	}
-	removed := len(c.entries) + len(c.evidenceEntries)
+	removed := len(c.evidenceEntries)
 	c.epoch++
-	clear(c.entries)
 	clear(c.evidenceEntries)
 	clear(c.invalidated)
 	latency := observedAt.Sub(revokedAt.UTC())
@@ -371,7 +284,7 @@ func (c *QueryCache) RotateEpoch(revokedAt time.Time) (CacheInvalidationResult, 
 }
 
 // InvalidateResource removes every entry whose evidence, provenance, decision,
-// citation, or trace references resourceID. Within the current epoch, the
+// citation, or path references resourceID. Within the current epoch, the
 // resource stays tombstoned so an in-flight query cannot repopulate it. When
 // the bounded tombstone set reaches maxInvalidations, QueryCache rotates to a
 // new epoch (clearing old entries and tombstones and rejecting in-flight reads
@@ -393,9 +306,8 @@ func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedA
 		return CacheInvalidationResult{}, fmt.Errorf("authorized query cache clock returned a zero timestamp")
 	}
 	if _, exists := c.invalidated[resourceID]; !exists && len(c.invalidated) >= c.maxInvalidations {
-		removed := len(c.entries) + len(c.evidenceEntries)
+		removed := len(c.evidenceEntries)
 		c.epoch++
-		clear(c.entries)
 		clear(c.evidenceEntries)
 		clear(c.invalidated)
 		c.invalidated[resourceID] = struct{}{}
@@ -413,13 +325,6 @@ func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedA
 	}
 	c.invalidated[resourceID] = struct{}{}
 	removed := 0
-	for key, entry := range c.entries {
-		if _, contains := entry.resourceIDs[resourceID]; !contains {
-			continue
-		}
-		delete(c.entries, key)
-		removed++
-	}
 	for key, entry := range c.evidenceEntries {
 		if _, contains := entry.resourceIDs[resourceID]; !contains {
 			continue
@@ -439,22 +344,6 @@ func (c *QueryCache) InvalidateResource(resourceID protocol.ResourceID, revokedA
 	}, nil
 }
 
-func (c *QueryCache) evictOldestLocked() {
-	var oldestKey queryCacheKey
-	var oldestRevision uint64
-	found := false
-	for key, entry := range c.entries {
-		if !found || entry.revision < oldestRevision {
-			oldestKey = key
-			oldestRevision = entry.revision
-			found = true
-		}
-	}
-	if found {
-		delete(c.entries, oldestKey)
-	}
-}
-
 func (c *QueryCache) evictOldestEvidenceLocked() {
 	var oldestKey queryCacheKey
 	var oldestRevision uint64
@@ -469,14 +358,6 @@ func (c *QueryCache) evictOldestEvidenceLocked() {
 	if found {
 		delete(c.evidenceEntries, oldestKey)
 	}
-}
-
-func cloneQueryResult(source QueryResult) QueryResult {
-	clone := source
-	clone.Traversal = nil
-	clone.Generation = cloneGeneration(source.Generation)
-	clone.Evidence = cloneEvidencePackage(source.Evidence)
-	return clone
 }
 
 func cloneEvidenceResult(source EvidenceResult) EvidenceResult {
@@ -502,20 +383,6 @@ func cloneEvidencePackage(source protocol.EvidencePackage) protocol.EvidencePack
 	return clone
 }
 
-func cloneGeneration(source primitive.GenerateResult) primitive.GenerateResult {
-	clone := source
-	if source.Citations != nil {
-		clone.Citations = append([]primitive.CitationHandle(nil), source.Citations...)
-	}
-	if source.EvidenceResourceIDs != nil {
-		clone.EvidenceResourceIDs = append([]protocol.ResourceID(nil), source.EvidenceResourceIDs...)
-	}
-	if source.Trace.ResourceIDs != nil {
-		clone.Trace.ResourceIDs = append([]protocol.ResourceID(nil), source.Trace.ResourceIDs...)
-	}
-	return clone
-}
-
 func cloneEvidenceItems(source []protocol.EvidenceItem) []protocol.EvidenceItem {
 	if source == nil {
 		return nil
@@ -537,27 +404,6 @@ func cloneEvidenceItems(source []protocol.EvidenceItem) []protocol.EvidenceItem 
 		}
 	}
 	return clone
-}
-
-func queryResultResourceIDs(result QueryResult) map[protocol.ResourceID]struct{} {
-	resourceIDs := make(map[protocol.ResourceID]struct{})
-	addEvidencePackageResourceIDs(resourceIDs, result.Evidence)
-	for _, citation := range result.Generation.Citations {
-		if citation.ResourceID != "" {
-			resourceIDs[citation.ResourceID] = struct{}{}
-		}
-	}
-	for _, resourceID := range result.Generation.EvidenceResourceIDs {
-		if resourceID != "" {
-			resourceIDs[resourceID] = struct{}{}
-		}
-	}
-	for _, resourceID := range result.Generation.Trace.ResourceIDs {
-		if resourceID != "" {
-			resourceIDs[resourceID] = struct{}{}
-		}
-	}
-	return resourceIDs
 }
 
 func queryEvidenceResourceIDs(result EvidenceResult) map[protocol.ResourceID]struct{} {

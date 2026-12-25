@@ -31,15 +31,12 @@ type queryTestKAG struct {
 	retrieveErr    error
 	expandResult   primitive.ExpandResult
 	expandErr      error
-	generateErr    error
 	discoverCalls  int
 	retrieveCalls  int
 	expandCalls    int
-	generateCalls  int
 	lastDiscover   primitive.DiscoverRequest
 	lastRetrieve   primitive.RetrieveRequest
 	lastExpand     primitive.ExpandRequest
-	lastGenerate   primitive.GenerateRequest
 	events         *[]string
 }
 
@@ -99,25 +96,6 @@ func (f *queryTestKAG) Expand(_ context.Context, request primitive.ExpandRequest
 	f.lastExpand = request
 	f.event("expand")
 	return f.expandResult, f.expandErr
-}
-
-func (f *queryTestKAG) Generate(_ context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
-	f.generateCalls++
-	f.lastGenerate = request.Clone()
-	f.event("generate")
-	if f.generateErr != nil {
-		return primitive.GenerateResult{}, f.generateErr
-	}
-	result := primitive.GenerateResult{Mode: "fake", Answer: "authorized answer"}
-	for _, evidence := range request.Evidence {
-		result.Citations = append(result.Citations, primitive.CitationHandle{
-			Handle: evidence.CitationHandle, ResourceID: evidence.Resource.ResourceID,
-		})
-		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
-		result.Trace.ResourceIDs = append(result.Trace.ResourceIDs, evidence.Resource.ResourceID)
-	}
-	result.Trace.Count = len(result.Trace.ResourceIDs)
-	return result, nil
 }
 
 func (f *queryTestKAG) event(value string) {
@@ -210,7 +188,7 @@ func TestQueryScopesEvidencePerPrincipal(t *testing.T) {
 			service := queryTestService(t, backend, authorizer, loader, 0, 4)
 			authorization := queryTestAuthorization(test.principal, "request-query")
 
-			result, err := service.Query(context.Background(), protocol.QueryRequest{
+			result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "shared question", Authorization: authorization,
 			})
 			if err != nil {
@@ -219,8 +197,8 @@ func TestQueryScopesEvidencePerPrincipal(t *testing.T) {
 			if err := result.Evidence.ValidateFor(authorization); err != nil {
 				t.Fatalf("evidence package: %v", err)
 			}
-			if got := result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{test.allowed.ResourceID}) {
-				t.Fatalf("generation evidence = %v", got)
+			if len(result.Evidence.Items) != 1 || result.Evidence.Items[0].Resource != test.allowed {
+				t.Fatalf("evidence items = %#v, want only %#v", result.Evidence.Items, test.allowed)
 			}
 			if len(loader.calls) != 1 || len(loader.calls[0]) != 1 || loader.calls[0][0] != test.allowed {
 				t.Fatalf("loader received %#v", loader.calls)
@@ -228,10 +206,10 @@ func TestQueryScopesEvidencePerPrincipal(t *testing.T) {
 			if got := backend.lastRetrieve.AllowedResources; !reflect.DeepEqual(got, []protocol.ResourceHandle{test.allowed}) {
 				t.Fatalf("retrieval authorization scope = %#v, want only %#v", got, test.allowed)
 			}
-			if strings.Contains(result.Generation.Answer, string(test.denied.ResourceID)) {
-				t.Fatal("denied resource reached generation")
+			if strings.Contains(fmt.Sprintf("%+v", result.Evidence), string(test.denied.ResourceID)) {
+				t.Fatal("denied resource reached evidence output")
 			}
-			if got, want := events, []string{"discover", "authz", "retrieve", "load", "authz", "generate"}; !reflect.DeepEqual(got, want) {
+			if got, want := events, []string{"discover", "authz", "retrieve", "load", "authz"}; !reflect.DeepEqual(got, want) {
 				t.Fatalf("events = %v, want %v", got, want)
 			}
 			for _, call := range authorizer.calls {
@@ -262,16 +240,16 @@ func TestQueryFailsClosedBeforeRankingWhenDiscoveryIsIncomplete(t *testing.T) {
 	service := queryTestService(t, backend, authorizer, loader, 0, 4)
 	service.maxDiscoveryResources = maxPrimitiveLimit
 
-	_, err := service.Query(context.Background(), protocol.QueryRequest{
+	_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-incomplete-discovery"),
 	})
 	if !errors.Is(err, errIncompleteCandidateDiscovery) {
 		t.Fatalf("incomplete discovery error = %v", err)
 	}
-	if len(authorizer.calls) != 0 || backend.retrieveCalls != 0 || len(loader.calls) != 0 || backend.generateCalls != 0 {
+	if len(authorizer.calls) != 0 || backend.retrieveCalls != 0 || len(loader.calls) != 0 {
 		t.Fatalf(
-			"incomplete discovery crossed a protected boundary: authz=%d retrieve=%d load=%d generate=%d",
-			len(authorizer.calls), backend.retrieveCalls, len(loader.calls), backend.generateCalls,
+			"incomplete discovery crossed a protected boundary: authz=%d retrieve=%d load=%d",
+			len(authorizer.calls), backend.retrieveCalls, len(loader.calls),
 		)
 	}
 }
@@ -320,7 +298,7 @@ func TestQueryPaginatesDiscoveryBeyond100Resources(t *testing.T) {
 	}}
 	service := queryTestService(t, backend, authorizer, &queryTestLoader{items: items}, 0, 3)
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-paginated-250"),
 	})
 	if err != nil {
@@ -374,7 +352,7 @@ func TestQueryFailsClosedOnCrossPageProjectionDriftAndStuckCursor(t *testing.T) 
 		}
 		authorizer := &queryTestAuthorizer{}
 		service := queryTestService(t, backend, authorizer, &queryTestLoader{}, 0, 4)
-		_, err := service.Query(context.Background(), protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-page-drift"),
 		})
 		if err == nil || !strings.Contains(err.Error(), "projection drifted") {
@@ -391,7 +369,7 @@ func TestQueryFailsClosedOnCrossPageProjectionDriftAndStuckCursor(t *testing.T) 
 		}
 		authorizer := &queryTestAuthorizer{}
 		service := queryTestService(t, backend, authorizer, &queryTestLoader{}, 0, 4)
-		_, err := service.Query(context.Background(), protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-stuck-cursor"),
 		})
 		if err == nil || !strings.Contains(err.Error(), "strictly advance") {
@@ -410,13 +388,13 @@ func TestQueryHidesDeniedResourceExistence(t *testing.T) {
 	}
 
 	absentService := queryTestService(t, &queryTestKAG{retrieveResult: queryTestRetrieve()}, &queryTestAuthorizer{}, &queryTestLoader{}, 0, 2)
-	_, absentErr := absentService.Query(context.Background(), request)
+	_, absentErr := absentService.RetrieveEvidence(context.Background(), request)
 
 	hiddenAuthorizer := &queryTestAuthorizer{decide: func(_ int, batch authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(batch, func(authz.BatchCheckItem) bool { return false }), nil
 	}}
 	hiddenService := queryTestService(t, &queryTestKAG{retrieveResult: queryTestRetrieve(document)}, hiddenAuthorizer, &queryTestLoader{}, 0, 2)
-	_, hiddenErr := hiddenService.Query(context.Background(), request)
+	_, hiddenErr := hiddenService.RetrieveEvidence(context.Background(), request)
 
 	revokedAuthorizer := &queryTestAuthorizer{decide: func(call int, batch authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(batch, func(authz.BatchCheckItem) bool { return call == 0 }), nil
@@ -426,7 +404,7 @@ func TestQueryHidesDeniedResourceExistence(t *testing.T) {
 		document.ResourceID: queryTestItem(document),
 	}}
 	revokedService := queryTestService(t, revokedBackend, revokedAuthorizer, revokedLoader, 0, 2)
-	_, revokedErr := revokedService.Query(context.Background(), request)
+	_, revokedErr := revokedService.RetrieveEvidence(context.Background(), request)
 
 	for name, err := range map[string]error{"absent": absentErr, "hidden": hiddenErr, "revoked": revokedErr} {
 		if !errors.Is(err, errNoEvidence) {
@@ -438,9 +416,6 @@ func TestQueryHidesDeniedResourceExistence(t *testing.T) {
 	}
 	if absentErr.Error() != hiddenErr.Error() || absentErr.Error() != revokedErr.Error() {
 		t.Fatalf("externally visible errors differ: absent=%q hidden=%q revoked=%q", absentErr, hiddenErr, revokedErr)
-	}
-	if revokedBackend.generateCalls != 0 {
-		t.Fatal("revoked evidence reached generation")
 	}
 }
 
@@ -479,13 +454,13 @@ func TestQueryFailsClosedOnMalformedBatchResults(t *testing.T) {
 			}}
 			loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{}}
 			service := queryTestService(t, backend, authorizer, loader, 0, 4)
-			if _, err := service.Query(context.Background(), protocol.QueryRequest{
+			if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-batch"),
 			}); err == nil {
 				t.Fatal("malformed authorization response should fail")
 			}
-			if len(loader.calls) != 0 || backend.generateCalls != 0 {
-				t.Fatal("authorization failure reached content or generation")
+			if len(loader.calls) != 0 {
+				t.Fatal("authorization failure reached content loader")
 			}
 		})
 	}
@@ -513,7 +488,7 @@ func TestQueryChunksFinalAuthorizationChecks(t *testing.T) {
 	authorizer := &queryTestAuthorizer{}
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{resources[0].ResourceID: item}}
 	service := queryTestService(t, backend, authorizer, loader, 0, 1)
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-large-provenance"),
 	})
 	if err != nil {
@@ -530,9 +505,6 @@ func TestQueryChunksFinalAuthorizationChecks(t *testing.T) {
 	}
 	if got, want := len(result.Evidence.Decisions), len(resources); got != want {
 		t.Fatalf("evidence decisions = %d, want %d", got, want)
-	}
-	if backend.generateCalls != 1 {
-		t.Fatalf("generate calls = %d, want 1", backend.generateCalls)
 	}
 }
 
@@ -554,13 +526,10 @@ func TestQueryRejectsChunkBoundaryFromAnotherEvidenceItem(t *testing.T) {
 		parent.ResourceID: queryTestItem(parent),
 	}}
 	service := queryTestService(t, backend, &queryTestAuthorizer{}, loader, 0, 2)
-	if _, err := service.Query(context.Background(), protocol.QueryRequest{
+	if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-item-boundary"),
 	}); err == nil {
 		t.Fatal("a different evidence item's provenance must not supply the chunk parent boundary")
-	}
-	if backend.generateCalls != 0 {
-		t.Fatal("malformed chunk provenance reached generation")
 	}
 }
 
@@ -585,13 +554,10 @@ func TestQueryRejectsChunkBoundaryFromAnotherAnySupport(t *testing.T) {
 	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(chunk)}
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{chunk.ResourceID: item}}
 	service := queryTestService(t, backend, &queryTestAuthorizer{}, loader, 0, 1)
-	if _, err := service.Query(context.Background(), protocol.QueryRequest{
+	if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-support-boundary"),
 	}); err == nil {
 		t.Fatal("an any_support branch must not borrow a chunk parent from another support")
-	}
-	if backend.generateCalls != 0 {
-		t.Fatal("cross-support chunk boundary reached generation")
 	}
 }
 
@@ -616,12 +582,12 @@ func TestQueryRejectsInvalidRetrievalBeforeAuthorization(t *testing.T) {
 			authorizer := &queryTestAuthorizer{}
 			loader := &queryTestLoader{}
 			service := queryTestService(t, backend, authorizer, loader, 0, 4)
-			if _, err := service.Query(context.Background(), protocol.QueryRequest{
+			if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-invalid"),
 			}); err == nil {
 				t.Fatal("invalid retrieval should fail")
 			}
-			if len(authorizer.calls) != 0 || len(loader.calls) != 0 || backend.generateCalls != 0 {
+			if len(authorizer.calls) != 0 || len(loader.calls) != 0 {
 				t.Fatal("invalid retrieval crossed an authorization boundary")
 			}
 		})
@@ -654,13 +620,10 @@ func TestQueryRejectsLoaderMutationAndFinalRevocation(t *testing.T) {
 			return []protocol.EvidenceItem{mutated}, nil
 		}}
 		service := queryTestService(t, backend, authorizer, loader, 0, 2)
-		if _, err := service.Query(context.Background(), protocol.QueryRequest{
+		if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-loader"),
 		}); err == nil {
 			t.Fatal("mutated loader handle should fail")
-		}
-		if backend.generateCalls != 0 {
-			t.Fatal("loader mutation reached generation")
 		}
 	})
 
@@ -675,13 +638,10 @@ func TestQueryRejectsLoaderMutationAndFinalRevocation(t *testing.T) {
 			document.ResourceID: queryTestItem(document),
 		}}
 		service := queryTestService(t, backend, authorizer, loader, 0, 2)
-		if _, err := service.Query(context.Background(), protocol.QueryRequest{
+		if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-revoke"),
 		}); err == nil {
 			t.Fatal("final revocation should fail")
-		}
-		if backend.generateCalls != 0 {
-			t.Fatal("final revocation reached generation")
 		}
 		if got, want := events, []string{"discover", "authz", "retrieve", "load", "authz"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("events = %v, want %v", got, want)
@@ -689,7 +649,7 @@ func TestQueryRejectsLoaderMutationAndFinalRevocation(t *testing.T) {
 	})
 }
 
-func TestQueryRejectsExistingTombstoneBeforeGenerate(t *testing.T) {
+func TestQueryRejectsExistingTombstoneBeforeEvidenceReturn(t *testing.T) {
 	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
 	parent := queryTestDocument(queryTestOtherID, "parent", "projection-v1")
 	chunk := queryTestChunk(queryTestThirdID, parent, "chunk")
@@ -712,17 +672,17 @@ func TestQueryRejectsExistingTombstoneBeforeGenerate(t *testing.T) {
 				test.resource.ResourceID: test.item,
 			}}
 			service := cacheTestService(
-				t, backend, &queryTestAuthorizer{}, loader, cache, "retriever-v1", "prompt-v1",
+				t, backend, &queryTestAuthorizer{}, loader, cache, "retriever-v1",
 			)
 
-			_, err := service.Query(context.Background(), protocol.QueryRequest{
+			_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-tombstone-"+test.name),
 			})
 			if !errors.Is(err, ErrProtectedContentUnavailable) {
 				t.Fatalf("query error = %v, want protected content unavailable", err)
 			}
-			if backend.retrieveCalls != 1 || backend.generateCalls != 0 {
-				t.Fatalf("backend calls: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+			if backend.retrieveCalls != 1 {
+				t.Fatalf("backend retrieveCalls = %d, want 1", backend.retrieveCalls)
 			}
 		})
 	}
@@ -735,12 +695,12 @@ func TestQueryFailsClosedWithoutFallback(t *testing.T) {
 		authorizer := &queryTestAuthorizer{}
 		loader := &queryTestLoader{}
 		service := queryTestService(t, backend, authorizer, loader, 0, 2)
-		if _, err := service.Query(context.Background(), protocol.QueryRequest{
+		if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-retrieve-error"),
 		}); err == nil {
 			t.Fatal("retrieve failure should fail closed")
 		}
-		if len(authorizer.calls) != 0 || len(loader.calls) != 0 || backend.generateCalls != 0 {
+		if len(authorizer.calls) != 0 || len(loader.calls) != 0 {
 			t.Fatal("retrieve failure triggered a fallback path")
 		}
 	})
@@ -759,13 +719,10 @@ func TestQueryFailsClosedWithoutFallback(t *testing.T) {
 			backend := &queryTestKAG{retrieveResult: queryTestRetrieve(document)}
 			loader := &queryTestLoader{load: test.load}
 			service := queryTestService(t, backend, &queryTestAuthorizer{}, loader, 0, 2)
-			if _, err := service.Query(context.Background(), protocol.QueryRequest{
+			if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-loader-"+test.name),
 			}); err == nil {
 				t.Fatalf("loader %s result should fail", test.name)
-			}
-			if backend.generateCalls != 0 {
-				t.Fatal("invalid loader result reached generation")
 			}
 		})
 	}
@@ -780,7 +737,7 @@ func TestOpenCitationReauthorizesChunkBoundary(t *testing.T) {
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{chunk.ResourceID: chunkItem}}
 	service := queryTestService(t, backend, authorizer, loader, 0, 2)
 	authorization := queryTestAuthorization("alice", "request-query")
-	result, err := service.Query(context.Background(), protocol.QueryRequest{Question: "q", Authorization: authorization})
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{Question: "q", Authorization: authorization})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -823,7 +780,7 @@ func TestOpenCitationFailsClosed(t *testing.T) {
 	baseAuthorizer := &queryTestAuthorizer{}
 	baseLoader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{document.ResourceID: item}}
 	baseService := queryTestService(t, baseBackend, baseAuthorizer, baseLoader, 0, 2)
-	result, err := baseService.Query(context.Background(), protocol.QueryRequest{Question: "q", Authorization: authorization})
+	result, err := baseService.RetrieveEvidence(context.Background(), protocol.QueryRequest{Question: "q", Authorization: authorization})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,7 +877,7 @@ func TestOpenCitationUsesCurrentModelWithStaleWatermarks(t *testing.T) {
 		0,
 		2,
 	)
-	result, err := baseService.Query(context.Background(), protocol.QueryRequest{Question: "q", Authorization: original})
+	result, err := baseService.RetrieveEvidence(context.Background(), protocol.QueryRequest{Question: "q", Authorization: original})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -967,7 +924,7 @@ func TestOpenCitationRejectsTombstoneIntroducedDuringFinalCheck(t *testing.T) {
 		0,
 		2,
 	)
-	result, err := baseService.Query(context.Background(), protocol.QueryRequest{Question: "q", Authorization: authorization})
+	result, err := baseService.RetrieveEvidence(context.Background(), protocol.QueryRequest{Question: "q", Authorization: authorization})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -983,7 +940,7 @@ func TestOpenCitationRejectsTombstoneIntroducedDuringFinalCheck(t *testing.T) {
 		return queryTestDecisions(request, func(authz.BatchCheckItem) bool { return true }), nil
 	}}
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{document.ResourceID: item}}
-	service := cacheTestService(t, &queryTestKAG{}, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	service := cacheTestService(t, &queryTestKAG{}, authorizer, loader, cache, "retriever-v1")
 	current := authorization
 	current.RequestID = "request-citation"
 
@@ -1018,7 +975,7 @@ func TestRetrieveEvidenceSkipsGenerateAndEnforcesAuthorizationAndRevocation(t *t
 		deniedDoc.ResourceID:  queryTestItem(deniedDoc),
 	}}
 	cache := mustQueryCache(t, 8)
-	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+	service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 	auth := queryTestAuthorization("alice", "req-retrieve-evidence-1")
 
 	res, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
@@ -1026,9 +983,6 @@ func TestRetrieveEvidenceSkipsGenerateAndEnforcesAuthorizationAndRevocation(t *t
 	})
 	if err != nil {
 		t.Fatalf("RetrieveEvidence: %v", err)
-	}
-	if backend.generateCalls != 0 {
-		t.Fatalf("RetrieveEvidence invoked Generate %d times, want 0", backend.generateCalls)
 	}
 	if len(res.Evidence.Items) != 1 || res.Evidence.Items[0].Resource != allowedDoc {
 		t.Fatalf("evidence items = %+v, want only allowedDoc", res.Evidence.Items)
@@ -1050,9 +1004,6 @@ func TestRetrieveEvidenceSkipsGenerateAndEnforcesAuthorizationAndRevocation(t *t
 	}); !errors.Is(err, ErrProtectedContentUnavailable) {
 		t.Fatalf("revoked RetrieveEvidence error = %v, want ErrProtectedContentUnavailable", err)
 	}
-	if backend.generateCalls != 0 {
-		t.Fatalf("revoked RetrieveEvidence invoked Generate %d times", backend.generateCalls)
-	}
 }
 
 func TestRetrieveEvidenceCacheTTLExpirationAndDisabledTTL(t *testing.T) {
@@ -1072,8 +1023,8 @@ func TestRetrieveEvidenceCacheTTLExpirationAndDisabledTTL(t *testing.T) {
 		}
 		service, err := New(Options{
 			Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
-			RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
-			RetrieveLimit: 10, EvidenceLimit: 4,
+			RetrieverVersion: "retriever-v1",
+			RetrieveLimit:    10, EvidenceLimit: 4,
 			Now: func() time.Time { return now },
 		})
 		if err != nil {
@@ -1119,8 +1070,8 @@ func TestRetrieveEvidenceCacheTTLExpirationAndDisabledTTL(t *testing.T) {
 		}
 		service, err := New(Options{
 			Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
-			RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
-			RetrieveLimit: 10, EvidenceLimit: 4, EvidenceCacheTTL: -1,
+			RetrieverVersion: "retriever-v1",
+			RetrieveLimit:    10, EvidenceLimit: 4, EvidenceCacheTTL: -1,
 			Now: func() time.Time { return now },
 		})
 		if err != nil {
@@ -1171,7 +1122,7 @@ func TestRetrieveEvidenceCacheFailsClosedOnACLRevocationAndInvalidateResource(t 
 			document.ResourceID: queryTestItem(document),
 		}}
 		cache := mustQueryCache(t, 8)
-		service := cacheTestService(t, backend, local, loader, cache, "retriever-v1", "prompt-v1")
+		service := cacheTestService(t, backend, local, loader, cache, "retriever-v1")
 
 		req := protocol.QueryRequest{
 			Question: "revoked evidence", Authorization: queryTestAuthorization("alice", "req-ev-local-1"),
@@ -1216,7 +1167,7 @@ func TestRetrieveEvidenceCacheFailsClosedOnACLRevocationAndInvalidateResource(t 
 			altDoc.ResourceID:     queryTestItem(altDoc),
 		}}
 		cache := mustQueryCache(t, 8)
-		service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+		service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 
 		req := protocol.QueryRequest{
 			Question: "fallback evidence", Authorization: queryTestAuthorization("alice", "req-ev-fb-1"),
@@ -1261,7 +1212,7 @@ func TestRetrieveEvidenceCacheFailsClosedOnACLRevocationAndInvalidateResource(t 
 		loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 			doc.ResourceID: queryTestItem(doc),
 		}}
-		service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1", "prompt-v1")
+		service := cacheTestService(t, backend, authorizer, loader, cache, "retriever-v1")
 
 		req := protocol.QueryRequest{
 			Question: "inflight tombstone", Authorization: queryTestAuthorization("alice", "req-ev-inv-1"),
@@ -1291,7 +1242,7 @@ func TestServiceRejectsNilContextAndMissingDependencies(t *testing.T) {
 	}
 	document := queryTestDocument(queryTestModelID, "content", "projection-v1")
 	service := queryTestService(t, &queryTestKAG{retrieveResult: queryTestRetrieve(document)}, &queryTestAuthorizer{}, &queryTestLoader{}, 0, 2)
-	if _, err := service.Query(nil, protocol.QueryRequest{Question: "q", Authorization: queryTestAuthorization("alice", "request")}); err == nil {
+	if _, err := service.RetrieveEvidence(nil, protocol.QueryRequest{Question: "q", Authorization: queryTestAuthorization("alice", "request")}); err == nil {
 		t.Fatal("nil query context should fail")
 	}
 }

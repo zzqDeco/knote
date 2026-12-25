@@ -138,7 +138,6 @@ func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 		Loader:           loader,
 		Cache:            cache,
 		RetrieverVersion: "hybrid-v1",
-		PromptVersion:    "evidence-only",
 		RetrieveLimit:    20,
 		EvidenceLimit:    8,
 		Traversal: authorized.TraversalConfig{

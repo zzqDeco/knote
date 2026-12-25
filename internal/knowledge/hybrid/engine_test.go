@@ -52,13 +52,8 @@ func TestHybridEngineEndToEndWithAuthorizedServiceAndTraversalZeroPython(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	synthCalls := 0
 	engine, err := hybrid.New(hybrid.Options{
 		Reader: store,
-		Synthesizer: func(_ context.Context, req primitive.GenerateRequest) (string, error) {
-			synthCalls++
-			return "synthesized: " + req.Evidence[0].Content, nil
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +63,6 @@ func TestHybridEngineEndToEndWithAuthorizedServiceAndTraversalZeroPython(t *test
 		Authorizer:       authorizer,
 		Loader:           loader,
 		RetrieverVersion: "hybrid-v1",
-		PromptVersion:    "prompt-v1",
 		RetrieveLimit:    20,
 		EvidenceLimit:    8,
 		Traversal: authorized.TraversalConfig{
@@ -99,16 +93,13 @@ func TestHybridEngineEndToEndWithAuthorizedServiceAndTraversalZeroPython(t *test
 		Consistency:          protocol.ConsistencyHigherConsistency,
 	}
 
-	// Evidence-First path: Chinese + English hybrid query must traverse part_of and NEVER invoke Synthesizer.
+	// Evidence-First path: Chinese + English hybrid query must traverse part_of cleanly.
 	evidenceRes, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
 		Question:      "零信任隔离 OpenFGA pre-ranking",
 		Authorization: auth,
 	})
 	if err != nil {
 		t.Fatalf("RetrieveEvidence failed: %v", err)
-	}
-	if synthCalls != 0 {
-		t.Fatalf("RetrieveEvidence invoked Synthesizer %d times, want 0", synthCalls)
 	}
 	if len(evidenceRes.Evidence.Items) == 0 {
 		t.Fatal("expected authorized evidence items")
@@ -120,22 +111,6 @@ func TestHybridEngineEndToEndWithAuthorizedServiceAndTraversalZeroPython(t *test
 	}
 	if len(evidenceRes.Paths) == 0 || len(evidenceRes.Paths[0].ClaimBindings) == 0 {
 		t.Fatalf("expected Claim traversal path via pure-Go Expand, got %+v", evidenceRes.Paths)
-	}
-
-	// Full Query path invokes Synthesizer cleanly when requested.
-	auth.RequestID = "req_hybrid_2"
-	queryRes, err := svc.Query(ctx, protocol.QueryRequest{
-		Question:      "OpenFGA pre-ranking policy",
-		Authorization: auth,
-	})
-	if err != nil {
-		t.Fatalf("Query failed: %v", err)
-	}
-	if synthCalls != 1 || !strings.HasPrefix(queryRes.Generation.Answer, "synthesized:") {
-		t.Fatalf("unexpected Query result: synthCalls=%d answer=%q", synthCalls, queryRes.Generation.Answer)
-	}
-	if strings.Contains(queryRes.Generation.Answer, "SECRET CANARY") {
-		t.Fatalf("denied content leaked into generated answer: %q", queryRes.Generation.Answer)
 	}
 }
 
@@ -403,30 +378,11 @@ func TestHybridEngineFailClosedContracts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loader, err := authorized.NewBundleEvidenceLoader(store)
-	if err != nil {
-		t.Fatal(err)
-	}
 	discovered, err := engine.Discover(ctx, primitive.DiscoverRequest{
 		Authorization: auth, ResourceTypes: []protocol.ResourceType{protocol.ResourceChunk}, Limit: 100,
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	items, err := loader.Load(ctx, discovered.Resources)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Nil Synthesizer -> ErrUnsupportedPrimitive.
-	if _, err := engine.Generate(ctx, primitive.GenerateRequest{
-		Authorization: auth,
-		Question:      "q",
-		Evidence: []primitive.AuthorizedEvidence{{
-			Resource: items[0].Resource, Content: items[0].Content, CitationHandle: items[0].Citation.Handle,
-		}},
-	}); !errors.Is(err, primitive.ErrUnsupportedPrimitive) {
-		t.Fatalf("Generate without synthesizer = %v, want ErrUnsupportedPrimitive", err)
 	}
 
 	// Stale handle in Retrieve -> ErrInvalidGraphBinding.
@@ -540,7 +496,7 @@ func setupHybridAuthorizedTestService(
 	files map[string]string,
 	docAccess map[string]bool,
 	withCache bool,
-) (*authorized.Service, *authz.LocalAuthorizer, protocol.AuthorizationContext, protocol.ArtifactManifest, *int) {
+) (*authorized.Service, *authz.LocalAuthorizer, protocol.AuthorizationContext, protocol.ArtifactManifest) {
 	t.Helper()
 	ctx := context.Background()
 	workspace := t.TempDir()
@@ -571,14 +527,7 @@ func setupHybridAuthorizedTestService(
 			t.Fatal(err)
 		}
 	}
-	synthCalls := 0
-	engine, err := hybrid.New(hybrid.Options{
-		Reader: store,
-		Synthesizer: func(_ context.Context, req primitive.GenerateRequest) (string, error) {
-			synthCalls++
-			return "synthesized: " + req.Evidence[0].Content, nil
-		},
-	})
+	engine, err := hybrid.New(hybrid.Options{Reader: store})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,7 +537,6 @@ func setupHybridAuthorizedTestService(
 		Loader:           loader,
 		Cache:            cache,
 		RetrieverVersion: "hybrid-v1",
-		PromptVersion:    "prompt-v1",
 		RetrieveLimit:    20,
 		EvidenceLimit:    8,
 		Traversal: authorized.TraversalConfig{
@@ -617,11 +565,11 @@ func setupHybridAuthorizedTestService(
 		ACLWatermark:         buildRes.BundleManifest.AuthorizationVersion,
 		Consistency:          protocol.ConsistencyHigherConsistency,
 	}
-	return svc, authorizer, auth, buildRes.Manifest, &synthCalls
+	return svc, authorizer, auth, buildRes.Manifest
 }
 
 func TestHybridBodyOnlyQueryReturnsSupportingChunkAndCitationReauthorization(t *testing.T) {
-	svc, authorizer, auth, _, synthCalls := setupHybridAuthorizedTestService(
+	svc, authorizer, auth, _ := setupHybridAuthorizedTestService(
 		t,
 		map[string]string{
 			"doc-077.md": "# Knowledge Document 077\n\nSCALE_NEEDLE_TARGET_9421 defines zero-Python Evidence-First enforcement.\n",
@@ -660,22 +608,16 @@ func TestHybridBodyOnlyQueryReturnsSupportingChunkAndCitationReauthorization(t *
 		t.Fatalf("opened supporting citation content = %q", opened.Content)
 	}
 
-	auth.RequestID = "req_hybrid_supporting_query_1"
-	q1, err := svc.Query(ctx, protocol.QueryRequest{Question: "SCALE_NEEDLE_TARGET_9421", Authorization: auth})
+	auth.RequestID = "req_hybrid_supporting_warm_2"
+	warmRes, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      "SCALE_NEEDLE_TARGET_9421",
+		Authorization: auth,
+	})
 	if err != nil {
-		t.Fatalf("cold Query failed: %v", err)
+		t.Fatalf("warm cached RetrieveEvidence failed: %v", err)
 	}
-	auth.RequestID = "req_hybrid_supporting_query_2"
-	q2, err := svc.Query(ctx, protocol.QueryRequest{Question: "SCALE_NEEDLE_TARGET_9421", Authorization: auth})
-	if err != nil {
-		t.Fatalf("warm cached Query failed: %v", err)
-	}
-	if *synthCalls != 1 || len(q1.Evidence.SupportingEvidence) != 1 || len(q2.Evidence.SupportingEvidence) != 1 {
-		t.Fatalf("unexpected query cache supporting state: synth=%d q1=%d q2=%d",
-			*synthCalls, len(q1.Evidence.SupportingEvidence), len(q2.Evidence.SupportingEvidence))
-	}
-	if !strings.Contains(q2.Evidence.SupportingEvidence[0].Content, "SCALE_NEEDLE_TARGET_9421") {
-		t.Fatalf("cached Query lost supporting chunk text: %+v", q2.Evidence.SupportingEvidence[0])
+	if len(warmRes.Evidence.SupportingEvidence) != 1 || !strings.Contains(warmRes.Evidence.SupportingEvidence[0].Content, "SCALE_NEEDLE_TARGET_9421") {
+		t.Fatalf("cached RetrieveEvidence lost supporting chunk text: %+v", warmRes.Evidence.SupportingEvidence)
 	}
 
 	docObj := evRes.Evidence.Items[0].Supports[0].Resource.AuthorizationID
@@ -694,7 +636,7 @@ func TestHybridMultiChunkDocumentNarrowsSupportingChunkToMatchedSeed(t *testing.
 		"CHUNK_ONE_MARKER_1111 " + strings.Repeat("alpha baseline segment zero ", 38) + "\n" +
 		"CHUNK_TWO_MARKER_2222 " + strings.Repeat("bravo baseline segment one ", 38) + "\n" +
 		"NEEDLE_CHUNK_THREE_8821 tail operational procedure.\n"
-	svc, _, auth, manifest, _ := setupHybridAuthorizedTestService(
+	svc, _, auth, manifest := setupHybridAuthorizedTestService(
 		t,
 		map[string]string{"manual.md": multiChunkDoc},
 		map[string]bool{"sources/manual.md": true},

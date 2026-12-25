@@ -35,18 +35,9 @@ func (b ArtifactPublicationBase) Validate() error {
 
 type Workspace interface {
 	Config(ctx context.Context) (Config, error)
-	SaveConfig(ctx context.Context, cfg Config) error
 
 	ListSources(ctx context.Context) ([]Source, error)
 	ReadSource(ctx context.Context, path string) ([]byte, error)
-
-	WriteArtifacts(ctx context.Context, set ArtifactSet) error
-	ReadManifest(ctx context.Context) (protocol.ArtifactManifest, error)
-	ReadSummaries(ctx context.Context) ([]protocol.Summary, error)
-
-	LoadQuestions(ctx context.Context) ([]EvalQuestion, error)
-	WriteEval(ctx context.Context, report EvalReport) error
-	EvalGate(ctx context.Context) error
 }
 
 // ProjectionWorkspace is a workspace that can stage an immutable artifact
@@ -89,33 +80,15 @@ type SelectedArtifactPointerReader interface {
 
 type Versions interface {
 	Status(ctx context.Context) (Status, error)
-	Diff(ctx context.Context, ref string) (string, error)
-	Versions(ctx context.Context, limit int) ([]Version, error)
-	Commit(ctx context.Context, message string) (CommitResult, error)
-	Tag(ctx context.Context, tag string) error
-	Checkout(ctx context.Context, ref string, opts CheckoutOptions) error
 }
 
 type Config struct {
-	Workspace   string                  `yaml:"workspace"`
-	Permissions PermissionConfig        `yaml:"permissions"`
-	Knowledge   KnowledgeConfig         `yaml:"knowledge,omitempty"`
-	Models      map[string]ModelProfile `yaml:"models"`
-}
-
-type PermissionConfig struct {
-	BuildDefault string `yaml:"build_default"`
-	GitDefault   string `yaml:"git_default"`
+	Workspace string          `yaml:"workspace"`
+	Knowledge KnowledgeConfig `yaml:"knowledge,omitempty"`
 }
 
 type KnowledgeConfig struct {
 	Namespace string `yaml:"namespace,omitempty"`
-}
-
-type ModelProfile struct {
-	Provider string `yaml:"provider"`
-	Model    string `yaml:"model"`
-	BaseURL  string `yaml:"base_url,omitempty"`
 }
 
 type Source struct {
@@ -142,52 +115,8 @@ type ArtifactSet struct {
 	BuildReport             string
 }
 
-type EvalQuestion struct {
-	ID       string `json:"id"`
-	Question string `json:"question"`
-}
-
-type EvalResult struct {
-	ID            string   `json:"id"`
-	Question      string   `json:"question"`
-	KnowledgeHash string   `json:"knowledge_hash,omitempty"`
-	Answer        string   `json:"answer"`
-	Evidence      []string `json:"evidence"`
-	Explanation   string   `json:"explanation,omitempty"`
-	Uncertainty   string   `json:"uncertainty,omitempty"`
-	Mode          string   `json:"mode,omitempty"`
-	AdapterError  string   `json:"adapter_error,omitempty"`
-}
-
-type EvalReport struct {
-	Results        []EvalResult
-	Total          int
-	AdapterErrors  int
-	KnowledgeHash  string
-	ReportMarkdown string
-}
-
 type Status struct {
 	Branch string
 	Dirty  bool
 	Raw    string
-}
-
-type Version struct {
-	Hash         string
-	ShortHash    string
-	Subject      string
-	RelativeTime string
-	Tags         []string
-	Current      bool
-}
-
-type CommitResult struct {
-	Hash    string
-	Summary string
-	Output  string
-}
-
-type CheckoutOptions struct {
-	AllowDirty bool
 }

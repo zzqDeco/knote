@@ -5,8 +5,6 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
-
-	"github.com/zzqDeco/knote/internal/protocol"
 )
 
 func TestInterfaceCompileContracts(t *testing.T) {
@@ -33,25 +31,9 @@ func TestRepositoryPackageImportBoundary(t *testing.T) {
 type noopWorkspace struct{}
 
 func (noopWorkspace) Config(context.Context) (Config, error)             { return Config{}, nil }
-func (noopWorkspace) SaveConfig(context.Context, Config) error           { return nil }
 func (noopWorkspace) ListSources(context.Context) ([]Source, error)      { return nil, nil }
 func (noopWorkspace) ReadSource(context.Context, string) ([]byte, error) { return nil, nil }
-func (noopWorkspace) WriteArtifacts(context.Context, ArtifactSet) error  { return nil }
-func (noopWorkspace) ReadManifest(context.Context) (protocol.ArtifactManifest, error) {
-	return protocol.ArtifactManifest{}, nil
-}
-func (noopWorkspace) ReadSummaries(context.Context) ([]protocol.Summary, error) { return nil, nil }
-func (noopWorkspace) LoadQuestions(context.Context) ([]EvalQuestion, error)     { return nil, nil }
-func (noopWorkspace) WriteEval(context.Context, EvalReport) error               { return nil }
-func (noopWorkspace) EvalGate(context.Context) error                            { return nil }
 
 type noopVersions struct{}
 
-func (noopVersions) Status(context.Context) (Status, error)           { return Status{}, nil }
-func (noopVersions) Diff(context.Context, string) (string, error)     { return "", nil }
-func (noopVersions) Versions(context.Context, int) ([]Version, error) { return nil, nil }
-func (noopVersions) Commit(context.Context, string) (CommitResult, error) {
-	return CommitResult{}, nil
-}
-func (noopVersions) Tag(context.Context, string) error                       { return nil }
-func (noopVersions) Checkout(context.Context, string, CheckoutOptions) error { return nil }
+func (noopVersions) Status(context.Context) (Status, error) { return Status{}, nil }

@@ -51,7 +51,6 @@ func TestVersionedBuildPersistsEmbeddingsAndReusesUnchangedDigests(t *testing.T)
 	svc := New(Options{
 		Workspace: workspace,
 		Repo:      store,
-		Versions:  store,
 		Mode:      ModeNative,
 		Embedder:  embedder,
 	})
@@ -109,7 +108,6 @@ func TestVersionedBuildPersistsEmbeddingsAndReusesUnchangedDigests(t *testing.T)
 	svcV2 := New(Options{
 		Workspace: workspace,
 		Repo:      store,
-		Versions:  store,
 		Mode:      ModeNative,
 		Embedder:  embedderV2,
 	})

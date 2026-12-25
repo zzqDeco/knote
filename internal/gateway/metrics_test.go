@@ -40,7 +40,6 @@ func TestGatewayPrometheusMetricsExpositionAndAntiLeak(t *testing.T) {
 		Loader:           loader,
 		Cache:            cache,
 		RetrieverVersion: "hybrid-v1",
-		PromptVersion:    "evidence-only-v1",
 		RetrieveLimit:    10,
 		EvidenceLimit:    4,
 		Traversal: authorized.TraversalConfig{

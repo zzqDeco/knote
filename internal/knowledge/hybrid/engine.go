@@ -25,17 +25,11 @@ const (
 	bm25B  = 0.75
 )
 
-// Synthesizer optionally synthesizes an answer from already-authorized and
-// digest-verified evidence. When nil, Generate returns primitive.ErrUnsupportedPrimitive
-// so Evidence-First callers (such as MCP clients) never require inner LLM calls.
-type Synthesizer func(ctx context.Context, req primitive.GenerateRequest) (string, error)
-
 // Options configures a pure-Go hybrid primitive engine over a verified
 // SelectedArtifactReader.
 type Options struct {
 	Reader       repository.SelectedArtifactReader
 	VectorScorer VectorScorer
-	Synthesizer  Synthesizer
 }
 
 // Engine implements primitive.Backend directly in Go over the selected,
@@ -44,7 +38,6 @@ type Options struct {
 type Engine struct {
 	reader       repository.SelectedArtifactReader
 	vectorScorer VectorScorer
-	synthesizer  Synthesizer
 
 	mu                 sync.RWMutex
 	cachedKey          [sha256.Size]byte
@@ -83,7 +76,6 @@ func New(opts Options) (*Engine, error) {
 	return &Engine{
 		reader:       opts.Reader,
 		vectorScorer: opts.VectorScorer,
-		synthesizer:  opts.Synthesizer,
 	}, nil
 }
 
@@ -366,45 +358,6 @@ func (e *Engine) Expand(ctx context.Context, req primitive.ExpandRequest) (primi
 	}
 	if err := result.ValidateFor(req); err != nil {
 		return primitive.ExpandResult{}, err
-	}
-	return result, nil
-}
-
-// Generate synthesizes an answer from already-authorized evidence if a
-// Synthesizer was configured, reconstructing Citations, EvidenceResourceIDs,
-// and Trace solely from the validated request evidence.
-func (e *Engine) Generate(ctx context.Context, req primitive.GenerateRequest) (primitive.GenerateResult, error) {
-	if err := req.Validate(); err != nil {
-		return primitive.GenerateResult{}, err
-	}
-	if e.synthesizer == nil {
-		return primitive.GenerateResult{}, primitive.ErrUnsupportedPrimitive
-	}
-	answer, err := e.synthesizer(ctx, req.Clone())
-	if err != nil || strings.TrimSpace(answer) == "" {
-		return primitive.GenerateResult{}, primitive.ErrPrimitiveUnavailable
-	}
-	citations := make([]primitive.CitationHandle, len(req.Evidence))
-	evidenceIDs := make([]protocol.ResourceID, len(req.Evidence))
-	for index, item := range req.Evidence {
-		citations[index] = primitive.CitationHandle{
-			Handle:     item.CitationHandle,
-			ResourceID: item.Resource.ResourceID,
-		}
-		evidenceIDs[index] = item.Resource.ResourceID
-	}
-	result := primitive.GenerateResult{
-		Mode:                Mode,
-		Answer:              answer,
-		Citations:           citations,
-		EvidenceResourceIDs: evidenceIDs,
-		Trace: primitive.GenerationTrace{
-			ResourceIDs: append([]protocol.ResourceID(nil), evidenceIDs...),
-			Count:       len(evidenceIDs),
-		},
-	}
-	if err := result.ValidateFor(req); err != nil {
-		return primitive.GenerateResult{}, err
 	}
 	return result, nil
 }

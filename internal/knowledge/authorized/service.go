@@ -36,16 +36,15 @@ type EvidenceLoader interface {
 }
 
 type Options struct {
-	Backend          primitive.Backend
-	Authorizer       authz.BatchChecker
-	Loader           EvidenceLoader
-	Cache            *QueryCache
-	Traversal        TraversalConfig
-	RetrieverVersion string
-	PromptVersion    string
-	RetrieveLimit         int
-	EvidenceLimit         int
-	ExpandLimit           int
+	Backend                    primitive.Backend
+	Authorizer                 authz.BatchChecker
+	Loader                     EvidenceLoader
+	Cache                      *QueryCache
+	Traversal                  TraversalConfig
+	RetrieverVersion           string
+	RetrieveLimit              int
+	EvidenceLimit              int
+	ExpandLimit                int
 	MaxDiscoveryResources      int
 	EvidenceCacheTTL           time.Duration
 	DisableListObjectsPushdown bool
@@ -60,7 +59,6 @@ type Service struct {
 	loader                     EvidenceLoader
 	cache                      *QueryCache
 	retrieverVersion           string
-	promptVersion              string
 	retrieveLimit              int
 	evidenceLimit              int
 	maxDiscoveryResources      int
@@ -73,15 +71,8 @@ type Service struct {
 	telemetry                  telemetry.Sink
 }
 
-type QueryResult struct {
-	Generation primitive.GenerateResult
-	Evidence   protocol.EvidencePackage
-	Traversal  *TraversalReport
-}
-
 // EvidenceResult is the Evidence-First output returned to external Agents
-// (MCP clients, HTTP gateways, or Eino runners) without invoking inner
-// answer generation.
+// (MCP clients or HTTP gateways) without invoking inner answer generation.
 type EvidenceResult struct {
 	Evidence  protocol.EvidencePackage
 	Paths     []primitive.GeneratePath
@@ -111,9 +102,6 @@ func New(options Options) (*Service, error) {
 			return nil, fmt.Errorf("authorized query cache is not initialized")
 		}
 		if err := validateTextToken("retriever_version", options.RetrieverVersion); err != nil {
-			return nil, fmt.Errorf("authorized query cache: %w", err)
-		}
-		if err := validateTextToken("prompt_version", options.PromptVersion); err != nil {
 			return nil, fmt.Errorf("authorized query cache: %w", err)
 		}
 	}
@@ -162,7 +150,7 @@ func New(options Options) (*Service, error) {
 	}
 	return &Service{
 		backend: options.Backend, authorizer: options.Authorizer, loader: options.Loader, cache: options.Cache,
-		retrieverVersion: options.RetrieverVersion, promptVersion: options.PromptVersion,
+		retrieverVersion: options.RetrieverVersion,
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
 		maxDiscoveryResources:      maxDiscovery,
 		evidenceCacheTTL:           evidenceCacheTTL,
@@ -193,7 +181,7 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 		defer func() {
 			report := budget.report()
 			result.Traversal = &report
-			_ = s.telemetry.Emit(ctx, traversalTelemetryRecord(report, QueryResult{Evidence: result.Evidence}, err))
+			_ = s.telemetry.Emit(ctx, traversalTelemetryRecord(report, result.Evidence, err))
 		}()
 		if err := budget.check(); err != nil {
 			return EvidenceResult{}, err
@@ -204,9 +192,9 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 	var cacheKey queryCacheKey
 	if useEvidenceCache {
 		cacheKey = newQueryCacheKey(
-			request, s.retrieverVersion, "evidence-only",
+			request, s.retrieverVersion,
 			s.retrieveLimit, s.evidenceLimit,
-			s.traversalDigest, traversalPlanDigest{},
+			s.traversalDigest,
 		)
 		if snapshot, ok := s.cache.getEvidence(cacheKey, s.now().UTC()); ok {
 			rebound, bindings, revalErr := s.revalidateCachedEvidence(queryContext, request, snapshot.result, budget)
@@ -267,123 +255,6 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 	result = EvidenceResult{Evidence: evidencePackage, Paths: paths}
 	if useEvidenceCache && !s.cache.putEvidenceAtEpochAt(cacheEpoch, cacheKey, result, checkedAt, s.evidenceCacheTTL) {
 		return EvidenceResult{}, ErrProtectedContentUnavailable
-	}
-	return result, nil
-}
-
-func (s *Service) Query(ctx context.Context, request protocol.QueryRequest) (result QueryResult, err error) {
-	if ctx == nil {
-		return QueryResult{}, fmt.Errorf("authorized query requires a context")
-	}
-	if err := request.Validate(); err != nil {
-		return QueryResult{}, fmt.Errorf("authorized query: %w", err)
-	}
-	queryContext := ctx
-	var budget *traversalBudget
-	if s.traversal.enabled {
-		var cancel context.CancelFunc
-		budget, queryContext, cancel = newTraversalBudget(ctx, s.traversal.limits, s.now)
-		defer cancel()
-		defer func() {
-			report := budget.report()
-			result.Traversal = &report
-			_ = s.telemetry.Emit(ctx, traversalTelemetryRecord(report, result, err))
-		}()
-		if err := budget.check(); err != nil {
-			return QueryResult{}, err
-		}
-	}
-	useCache := s.cache != nil
-	cacheEpoch := s.cache.currentEpoch()
-	var cacheKey queryCacheKey
-	if useCache && !s.traversal.enabled {
-		cacheKey = newQueryCacheKey(
-			request, s.retrieverVersion, s.promptVersion,
-			s.retrieveLimit, s.evidenceLimit,
-			traversalPlanDigest{}, traversalPlanDigest{},
-		)
-		if snapshot, ok := s.cache.get(cacheKey); ok {
-			cached, err := s.revalidateCached(queryContext, request, snapshot.result, nil)
-			if err == nil && s.cache.containsRevision(cacheKey, snapshot.revision) {
-				return cached, nil
-			}
-			s.cache.deleteIfRevision(cacheKey, snapshot.revision)
-		}
-	}
-	resolved, err := s.resolveAuthorizedEvidence(queryContext, request, budget)
-	if err != nil {
-		return QueryResult{}, err
-	}
-	if useCache && s.traversal.enabled {
-		pathDigest, err := digestTraversalPaths(resolved.traversalPaths)
-		if err != nil {
-			return QueryResult{}, errInvalidTraversalResponse
-		}
-		cacheKey = newQueryCacheKey(
-			request, s.retrieverVersion, s.promptVersion,
-			s.retrieveLimit, s.evidenceLimit,
-			resolved.traversalPlan, pathDigest,
-		)
-		if snapshot, ok := s.cache.get(cacheKey); ok {
-			cached, err := s.revalidateCached(queryContext, request, snapshot.result, budget)
-			if err != nil {
-				s.cache.deleteIfRevision(cacheKey, snapshot.revision)
-				return QueryResult{}, err
-			}
-			if !s.cache.containsRevision(cacheKey, snapshot.revision) {
-				return QueryResult{}, ErrProtectedContentUnavailable
-			}
-			budget.setCompletePaths(len(cached.Evidence.Items))
-			return cached, nil
-		}
-	}
-	// This is the final evidence authorization check. No content-bearing or graph
-	// operation is allowed between this check and generation.
-	checkedAt := s.now().UTC()
-	if checkedAt.IsZero() {
-		return QueryResult{}, fmt.Errorf("authorized query final evidence check returned a zero timestamp")
-	}
-	evidencePackage, err := buildEvidencePackageWithSupporting(
-		request.Authorization, resolved.items, resolved.supporting, resolved.checked, checkedAt,
-	)
-	if err != nil {
-		return QueryResult{}, fmt.Errorf("authorized query evidence package: %w", err)
-	}
-	if useCache && s.cache.containsInvalidatedSince(cacheEpoch, evidenceResourceIDs(resolved.checked.handles, resolved.checked.boundaries)) {
-		return QueryResult{}, ErrProtectedContentUnavailable
-	}
-
-	generateRequest := newGenerateRequest(request.Authorization, request.Question, resolved.items)
-	if s.traversal.enabled {
-		paths, err := generateTraversalPaths(resolved.traversalPaths)
-		if err != nil || len(paths) != len(resolved.items) {
-			return QueryResult{}, errInvalidTraversalResponse
-		}
-		generateRequest.Paths = paths
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return QueryResult{}, err
-		}
-	}
-	generation, err := s.backend.Generate(queryContext, generateRequest)
-	if err != nil {
-		if budget != nil {
-			return QueryResult{}, traversalExternalCallError(budget, err)
-		}
-		return QueryResult{}, fmt.Errorf("authorized query generate: %w", err)
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
-			return QueryResult{}, err
-		}
-	}
-	if err := generation.ValidateFor(generateRequest); err != nil {
-		return QueryResult{}, fmt.Errorf("authorized query generate result: %w", err)
-	}
-	result = QueryResult{Generation: generation, Evidence: evidencePackage}
-	if useCache && !s.cache.putAtEpoch(cacheEpoch, cacheKey, result) {
-		return QueryResult{}, ErrProtectedContentUnavailable
 	}
 	return result, nil
 }
@@ -1086,34 +957,6 @@ func isAbortOrBudgetError(err error) bool {
 		errors.Is(err, errTraversalBudgetExceeded)
 }
 
-func (s *Service) revalidateCached(
-	ctx context.Context,
-	request protocol.QueryRequest,
-	cached QueryResult,
-	budget *traversalBudget,
-) (QueryResult, error) {
-	original := authorizationFromPackage(cached.Evidence)
-	if err := cached.Evidence.ValidateFor(original); err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
-	}
-	originalGenerate := newGenerateRequest(original, request.Question, cached.Evidence.Items)
-	if err := cached.Generation.ValidateFor(originalGenerate); err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
-	}
-	revalidated, _, err := s.revalidateCachedPackage(ctx, request, cached.Evidence, budget)
-	if err != nil {
-		return QueryResult{}, err
-	}
-	generateRequest := newGenerateRequest(request.Authorization, request.Question, revalidated.items)
-	if err := cached.Generation.ValidateFor(generateRequest); err != nil {
-		return QueryResult{}, ErrProtectedContentUnavailable
-	}
-	return QueryResult{
-		Generation: cloneGeneration(cached.Generation),
-		Evidence:   revalidated.evidence,
-	}, nil
-}
-
 func (s *Service) revalidateCachedEvidence(
 	ctx context.Context,
 	request protocol.QueryRequest,
@@ -1449,24 +1292,6 @@ func buildEvidencePackageWithSupporting(
 		return protocol.EvidencePackage{}, err
 	}
 	return result, nil
-}
-
-func newGenerateRequest(
-	authorization protocol.AuthorizationContext,
-	question string,
-	items []protocol.EvidenceItem,
-) primitive.GenerateRequest {
-	request := primitive.GenerateRequest{
-		Authorization: authorization,
-		Question:      question,
-		Evidence:      make([]primitive.AuthorizedEvidence, len(items)),
-	}
-	for index, item := range items {
-		request.Evidence[index] = primitive.AuthorizedEvidence{
-			Resource: item.Resource, Content: item.Content, CitationHandle: item.Citation.Handle,
-		}
-	}
-	return request
 }
 
 func (s *Service) OpenCitation(

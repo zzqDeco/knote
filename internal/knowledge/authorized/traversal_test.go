@@ -29,10 +29,8 @@ type traversalTestBackend struct {
 	expandRequests []primitive.ExpandRequest
 	discoverCalls  int
 	retrieveCalls  int
-	generateCalls  int
 	lastDiscover   primitive.DiscoverRequest
 	lastRetrieve   primitive.RetrieveRequest
-	lastGenerate   primitive.GenerateRequest
 	events         *[]string
 }
 
@@ -106,24 +104,6 @@ func (backend *traversalTestBackend) Expand(
 	return backend.expand(ctx, call, request)
 }
 
-func (backend *traversalTestBackend) Generate(
-	_ context.Context,
-	request primitive.GenerateRequest,
-) (primitive.GenerateResult, error) {
-	backend.generateCalls++
-	backend.lastGenerate = request.Clone()
-	result := primitive.GenerateResult{Mode: "fake", Answer: "authorized traversal answer"}
-	for _, evidence := range request.Evidence {
-		result.Citations = append(result.Citations, primitive.CitationHandle{
-			Handle: evidence.CitationHandle, ResourceID: evidence.Resource.ResourceID,
-		})
-		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
-		result.Trace.ResourceIDs = append(result.Trace.ResourceIDs, evidence.Resource.ResourceID)
-	}
-	result.Trace.Count = len(result.Trace.ResourceIDs)
-	return result, nil
-}
-
 type traversalTestAuthorizer struct {
 	mu     sync.Mutex
 	calls  []authz.BatchCheckRequest
@@ -191,7 +171,7 @@ func TestTraversalPaginatesDiscoveryBeyond100Entities(t *testing.T) {
 	config.Limits.MaxBatchChecks = 16
 	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{items: items}, config)
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-traversal-150-entities"),
 	})
 	if err != nil {
@@ -270,13 +250,13 @@ func TestTraversalZeroOneAndMultipleHops(t *testing.T) {
 			}}
 			service := traversalTestService(t, backend, &traversalTestAuthorizer{}, loader, traversalTestConfig(test.depth))
 
-			result, err := service.Query(context.Background(), protocol.QueryRequest{
+			result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-"+test.name),
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{test.wantTerminal.ResourceID}) {
+			if got := traversalEvidenceItemIDs(result.Evidence.Items); !reflect.DeepEqual(got, []protocol.ResourceID{test.wantTerminal.ResourceID}) {
 				t.Fatalf("terminal evidence = %v", got)
 			}
 			if len(backend.expandRequests) != test.wantExpandCalls {
@@ -301,10 +281,10 @@ func TestTraversalZeroOneAndMultipleHops(t *testing.T) {
 			if got := traversalDecisionResourceIDs(result.Evidence); !reflect.DeepEqual(got, wantDecisions) {
 				t.Fatalf("decision resources = %v, want %v", got, wantDecisions)
 			}
-			if len(backend.lastGenerate.Paths) != 1 {
-				t.Fatalf("generator paths = %#v, want exactly one selected path", backend.lastGenerate.Paths)
+			if len(result.Paths) != 1 {
+				t.Fatalf("paths = %#v, want exactly one selected path", result.Paths)
 			}
-			generatedPath := backend.lastGenerate.Paths[0]
+			generatedPath := result.Paths[0]
 			if got := traversalGeneratePathResourceIDs(generatedPath); !reflect.DeepEqual(got, test.wantPath) {
 				t.Fatalf("generator path resources = %v, want %v", got, test.wantPath)
 			}
@@ -366,7 +346,7 @@ func TestTraversalChecksClaimBeforeObjectExpansionAndDropsDeniedCanary(t *testin
 	}}
 	service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(1))
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-denied-claim"),
 	})
 	if err != nil {
@@ -382,9 +362,9 @@ func TestTraversalChecksClaimBeforeObjectExpansionAndDropsDeniedCanary(t *testin
 			t.Fatal("denied Claim entered evidence decisions")
 		}
 	}
-	encoded := fmt.Sprintf("%+v", backend.lastGenerate)
+	encoded := fmt.Sprintf("%+v", result)
 	if strings.Contains(encoded, "DENIED CLAIM BODY CANARY") || strings.Contains(encoded, string(deniedPredicate)) {
-		t.Fatalf("denied Claim canary entered generation: %s", encoded)
+		t.Fatalf("denied Claim canary entered evidence output: %s", encoded)
 	}
 	if len(loader.calls) != 1 || !reflect.DeepEqual(loader.calls[0], []protocol.ResourceHandle{terminal}) {
 		t.Fatalf("loader calls = %#v", loader.calls)
@@ -455,13 +435,13 @@ func TestTraversalAppliesCandidateLimitAfterClaimAuthorization(t *testing.T) {
 	config := traversalTestConfig(1)
 	config.Limits.MaxCandidatesPerHop = 1
 	service := traversalTestService(t, backend, authorizer, loader, config)
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-authorized-candidate-limit"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{terminal.ResourceID}) {
+	if got := traversalEvidenceItemIDs(result.Evidence.Items); !reflect.DeepEqual(got, []protocol.ResourceID{terminal.ResourceID}) {
 		t.Fatalf("terminal evidence = %v", got)
 	}
 }
@@ -484,13 +464,13 @@ func TestTraversalEvidenceLimitBackfillsAfterFinalPathDeny(t *testing.T) {
 	}}
 	service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(0))
 	service.evidenceLimit = 1
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-final-path-backfill"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{second.ResourceID}) {
+	if got := traversalEvidenceItemIDs(result.Evidence.Items); !reflect.DeepEqual(got, []protocol.ResourceID{second.ResourceID}) {
 		t.Fatalf("backfilled terminal evidence = %v, want %s", got, second.ResourceID)
 	}
 	if result.Traversal == nil || result.Traversal.SelectedPathCount != 2 ||
@@ -544,13 +524,13 @@ func TestTraversalDeterministicallyDeduplicatesPathsAndStopsCycles(t *testing.T)
 	}}
 	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, loader, traversalTestConfig(2))
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-cycle"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{terminal.ResourceID}) {
+	if got := traversalEvidenceItemIDs(result.Evidence.Items); !reflect.DeepEqual(got, []protocol.ResourceID{terminal.ResourceID}) {
 		t.Fatalf("terminals = %v", got)
 	}
 	decisions := traversalDecisionResourceIDs(result.Evidence)
@@ -603,7 +583,7 @@ func TestTraversalFinalAuthorizationFallsBackToAlternatePathForSameTerminal(t *t
 	}}
 	service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(1))
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-alternate-path"),
 	})
 	if err != nil {
@@ -613,11 +593,11 @@ func TestTraversalFinalAuthorizationFallsBackToAlternatePathForSameTerminal(t *t
 	if traversalContainsID(decisions, highClaim.ResourceID) || !traversalContainsID(decisions, lowClaim.ResourceID) {
 		t.Fatalf("final path decisions = %v, want only the authorized alternate Claim", decisions)
 	}
-	if len(backend.lastGenerate.Paths) != 1 || !reflect.DeepEqual(
-		traversalGeneratePathResourceIDs(backend.lastGenerate.Paths[0]),
+	if len(result.Paths) != 1 || !reflect.DeepEqual(
+		traversalGeneratePathResourceIDs(result.Paths[0]),
 		[]protocol.ResourceID{start.ResourceID, lowClaim.ResourceID, terminal.ResourceID},
 	) {
-		t.Fatalf("generator did not receive the authorized alternate path: %#v", backend.lastGenerate.Paths)
+		t.Fatalf("returned paths did not select the authorized alternate path: %#v", result.Paths)
 	}
 }
 
@@ -669,13 +649,13 @@ func TestTraversalFinalAuthorizationRanksOnlySurvivingPaths(t *testing.T) {
 	service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(1))
 	service.evidenceLimit = 1
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-surviving-rank"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{otherTerminal.ResourceID}) {
+	if got := traversalEvidenceItemIDs(result.Evidence.Items); !reflect.DeepEqual(got, []protocol.ResourceID{otherTerminal.ResourceID}) {
 		t.Fatalf("evidence ranked by a denied path = %v, want %s", got, otherTerminal.ResourceID)
 	}
 	decisions := traversalDecisionResourceIDs(result.Evidence)
@@ -684,11 +664,11 @@ func TestTraversalFinalAuthorizationRanksOnlySurvivingPaths(t *testing.T) {
 		traversalContainsID(decisions, allowedLowClaim.ResourceID) {
 		t.Fatalf("selected path decisions = %v, want only the surviving ranked path", decisions)
 	}
-	if len(backend.lastGenerate.Paths) != 1 || !reflect.DeepEqual(
-		traversalGeneratePathResourceIDs(backend.lastGenerate.Paths[0]),
+	if len(result.Paths) != 1 || !reflect.DeepEqual(
+		traversalGeneratePathResourceIDs(result.Paths[0]),
 		[]protocol.ResourceID{start.ResourceID, allowedOtherClaim.ResourceID, otherTerminal.ResourceID},
 	) {
-		t.Fatalf("generator path was influenced by a denied path: %#v", backend.lastGenerate.Paths)
+		t.Fatalf("returned path was influenced by a denied path: %#v", result.Paths)
 	}
 }
 
@@ -726,15 +706,15 @@ func TestTraversalMixedFanoutOrdersTerminalEvidenceByInheritedScore(t *testing.T
 	}}
 	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, loader, traversalTestConfig(1))
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-fanout"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []protocol.ResourceID{entityHigh.ResourceID, entityLow.ResourceID}
-	if !reflect.DeepEqual(result.Generation.EvidenceResourceIDs, want) {
-		t.Fatalf("terminal ranking = %v, want %v", result.Generation.EvidenceResourceIDs, want)
+	if got := traversalEvidenceItemIDs(result.Evidence.Items); !reflect.DeepEqual(got, want) {
+		t.Fatalf("terminal ranking = %v, want %v", got, want)
 	}
 }
 
@@ -766,7 +746,7 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 				terminal.ResourceID: traversalTestEvidence(terminal, traversalTestResource(95, protocol.ResourceDocument, "parent")),
 			},
 		}, traversalTestConfig(1))
-		if _, err := service.Query(context.Background(), protocol.QueryRequest{
+		if _, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-depth-budget"),
 		}); err != nil {
 			t.Fatal(err)
@@ -811,7 +791,7 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			backend := &traversalTestBackend{retrieve: test.retrieve, expand: test.expand}
 			service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{}, test.config)
-			_, err := service.Query(context.Background(), protocol.QueryRequest{
+			_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-budget-"+test.name),
 			})
 			if !errors.Is(err, errTraversalBudgetExceeded) {
@@ -834,7 +814,7 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 			}), nil
 		}
 		service := traversalTestService(t, backend, authorizer, &queryTestLoader{}, config)
-		_, err := service.Query(context.Background(), protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-budget-denied-start"),
 		})
 		if !errors.Is(err, errTraversalBudgetExceeded) {
@@ -867,7 +847,7 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 			}), nil
 		}
 		service := traversalTestService(t, backend, authorizer, &queryTestLoader{}, config)
-		_, err := service.Query(context.Background(), protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-budget-denied-claim"),
 		})
 		if !errors.Is(err, errTraversalBudgetExceeded) {
@@ -887,7 +867,7 @@ func TestTraversalRejectsBudgetsWithoutClamping(t *testing.T) {
 			return primitive.ExpandResult{}, ctx.Err()
 		}
 		service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{}, config)
-		_, err := service.Query(context.Background(), protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "request-wall-clock"),
 		})
 		if !errors.Is(err, errTraversalBudgetExceeded) {
@@ -901,7 +881,7 @@ func TestTraversalCancellationTerminatesQuery(t *testing.T) {
 	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{}, traversalTestConfig(1))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := service.Query(ctx, protocol.QueryRequest{
+	_, err := service.RetrieveEvidence(ctx, protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-cancel"),
 	})
 	if !errors.Is(err, context.Canceled) || backend.retrieveCalls != 0 {
@@ -921,16 +901,16 @@ func TestTraversalRechecksAuthorizedStartBeforeExpansion(t *testing.T) {
 	loader := &queryTestLoader{}
 	service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(1))
 
-	_, err := service.Query(context.Background(), protocol.QueryRequest{
+	_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-start-revocation"),
 	})
 	if !errors.Is(err, errNoEvidence) {
 		t.Fatalf("start revocation error = %v", err)
 	}
-	if backend.retrieveCalls != 1 || len(backend.expandRequests) != 0 || len(loader.calls) != 0 || backend.generateCalls != 0 {
+	if backend.retrieveCalls != 1 || len(backend.expandRequests) != 0 || len(loader.calls) != 0 {
 		t.Fatalf(
-			"start revocation crossed expansion/content boundary: retrieve=%d expand=%d load=%d generate=%d",
-			backend.retrieveCalls, len(backend.expandRequests), len(loader.calls), backend.generateCalls,
+			"start revocation crossed expansion/content boundary: retrieve=%d expand=%d load=%d",
+			backend.retrieveCalls, len(backend.expandRequests), len(loader.calls),
 		)
 	}
 	if len(authorizer.calls) != 2 {
@@ -1013,7 +993,7 @@ func TestTraversalRejectsProjectionDriftStaleHandlesAndParentClaimMismatch(t *te
 		t.Run(test.name, func(t *testing.T) {
 			backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start), expand: test.expand}
 			service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{}, traversalTestConfig(test.depth))
-			_, err := service.Query(context.Background(), protocol.QueryRequest{
+			_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-invalid-"+test.name),
 			})
 			if !errors.Is(err, errInvalidTraversalResponse) {
@@ -1096,7 +1076,7 @@ func TestTraversalBatchCheckMalformedOrTimeoutDropsOnlyFailedChunk(t *testing.T)
 			config.Limits.MaxBatchChecks = 10
 			service := traversalTestService(t, backend, authorizer, &queryTestLoader{items: items}, config)
 
-			result, err := service.Query(context.Background(), protocol.QueryRequest{
+			result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-partial-"+test.name),
 			})
 			if err != nil {
@@ -1109,8 +1089,8 @@ func TestTraversalBatchCheckMalformedOrTimeoutDropsOnlyFailedChunk(t *testing.T)
 			for _, terminal := range terminals[13:] {
 				want = append(want, terminal.ResourceID)
 			}
-			if !reflect.DeepEqual(result.Generation.EvidenceResourceIDs, want) {
-				t.Fatalf("surviving terminal evidence = %v, want %v", result.Generation.EvidenceResourceIDs, want)
+			if got := traversalEvidenceItemIDs(result.Evidence.Items); !reflect.DeepEqual(got, want) {
+				t.Fatalf("surviving terminal evidence = %v, want %v", got, want)
 			}
 			if result.Traversal == nil || result.Traversal.BatchCheckRPCCount != 7 {
 				t.Fatalf("traversal authorization RPC report = %#v, want 7", result.Traversal)
@@ -1119,7 +1099,7 @@ func TestTraversalBatchCheckMalformedOrTimeoutDropsOnlyFailedChunk(t *testing.T)
 	}
 }
 
-func TestTraversalCacheRevalidationFailureDoesNotFallThroughToGeneration(t *testing.T) {
+func TestTraversalCacheRevalidationFailureEvictsStaleEntryAndFailsClosed(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		fail func(authz.BatchCheckRequest) ([]authz.Decision, error)
@@ -1138,10 +1118,10 @@ func TestTraversalCacheRevalidationFailureDoesNotFallThroughToGeneration(t *test
 			start := traversalTestResource(0x200+len(test.name), protocol.ResourceEntity, "a")
 			support := traversalTestResource(0x300+len(test.name), protocol.ResourceDocument, "parent")
 			backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-			failCache := false
+			failAuth := false
 			authorizer := &traversalTestAuthorizer{}
 			authorizer.decide = func(_ context.Context, _ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
-				if failCache && len(request.Checks) > 0 && strings.HasPrefix(request.Checks[0].CorrelationID, "cache-") {
+				if failAuth {
 					return test.fail(request)
 				}
 				return queryTestDecisions(request, func(authz.BatchCheckItem) bool { return true }), nil
@@ -1149,25 +1129,31 @@ func TestTraversalCacheRevalidationFailureDoesNotFallThroughToGeneration(t *test
 			loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
 				start.ResourceID: traversalTestEvidence(start, support),
 			}}
-			service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(0))
-			service.cache = mustQueryCache(t, 4)
-			service.retrieverVersion = "retriever-v1"
-			service.promptVersion = "prompt-v1"
+			cache := mustQueryCache(t, 4)
+			service, err := New(Options{
+				Backend: backend, Authorizer: authorizer, Loader: loader,
+				Cache: cache, RetrieverVersion: "retriever-v1",
+				RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(0),
+				Now: func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			request := protocol.QueryRequest{
 				Question: "cached traversal", Authorization: queryTestAuthorization("alice", "request-cache-prime-"+test.name),
 			}
-			if _, err := service.Query(context.Background(), request); err != nil {
+			if _, err := service.RetrieveEvidence(context.Background(), request); err != nil {
 				t.Fatal(err)
 			}
 
-			failCache = true
+			failAuth = true
 			request.Authorization.RequestID = "request-cache-recheck-" + test.name
-			_, err := service.Query(context.Background(), request)
-			if !errors.Is(err, ErrProtectedContentUnavailable) {
-				t.Fatalf("cache revalidation error = %v, want protected content unavailable", err)
+			res, err := service.RetrieveEvidence(context.Background(), request)
+			if err == nil || len(res.Evidence.Items) != 0 {
+				t.Fatalf("cache revalidation failure unexpectedly returned evidence: res=%+v err=%v", res, err)
 			}
-			if backend.generateCalls != 1 {
-				t.Fatalf("generate calls = %d, want no generation after failed cache revalidation", backend.generateCalls)
+			if len(cache.evidenceEntries) != 0 {
+				t.Fatalf("stale cache entry survived revalidation failure: entries=%d", len(cache.evidenceEntries))
 			}
 		})
 	}
@@ -1222,138 +1208,7 @@ func TestTraversalConfigRejectsUnsupportedCapabilitiesAndHasStableDigest(t *test
 	}
 }
 
-func TestTraversalCacheUsesFreshPlanAndRevalidatesEveryPathDecision(t *testing.T) {
-	start := traversalTestResource(71, protocol.ResourceEntity, "a")
-	support := traversalTestResource(72, protocol.ResourceDocument, "parent")
-	backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-	authorizer := &traversalTestAuthorizer{}
-	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
-		start.ResourceID: traversalTestEvidence(start, support),
-	}}
-	cache := mustQueryCache(t, 2)
-	service, err := New(Options{
-		Backend: backend, Authorizer: authorizer, Loader: loader,
-		Cache: cache, RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
-		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(0),
-		Now: func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := protocol.QueryRequest{
-		Question: "q", Authorization: queryTestAuthorization("alice", "request-cache-bypass"),
-	}
-	first, err := service.Query(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Authorization.RequestID = "request-cache-hit"
-	second, err := service.Query(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if backend.retrieveCalls != 2 || backend.generateCalls != 1 || len(cache.entries) != 1 {
-		t.Fatalf("traversal cache calls: retrieve=%d generate=%d entries=%d",
-			backend.retrieveCalls, backend.generateCalls, len(cache.entries))
-	}
-	if len(authorizer.calls) != 8 {
-		t.Fatalf("authorization calls = %d, want first discovery/start/final plus fresh-hit discovery/start/final and cache pre/final", len(authorizer.calls))
-	}
-	if len(loader.calls) != 3 {
-		t.Fatalf("loader calls = %d, want current exact load plus cached exact reload on hit", len(loader.calls))
-	}
-	if err := first.Evidence.ValidateFor(queryTestAuthorization("alice", "request-cache-bypass")); err != nil {
-		t.Fatalf("first evidence: %v", err)
-	}
-	if err := second.Evidence.ValidateFor(request.Authorization); err != nil {
-		t.Fatalf("rebound cached evidence: %v", err)
-	}
-	if first.Traversal == nil || second.Traversal == nil ||
-		first.Traversal.AuthorizedPathCompleteness != 1 || second.Traversal.AuthorizedPathCompleteness != 1 ||
-		first.Traversal.BatchCheckRPCCount != 3 || second.Traversal.BatchCheckRPCCount != 5 {
-		t.Fatalf("fresh/cache traversal reports = %#v / %#v", first.Traversal, second.Traversal)
-	}
-	for _, entry := range cache.entries {
-		if entry.result.Traversal != nil {
-			t.Fatal("query cache persisted a traversal report")
-		}
-	}
-}
-
-func TestTraversalCacheKeyIncludesEverySelectedPathResource(t *testing.T) {
-	start := traversalTestResource(73, protocol.ResourceEntity, "a")
-	predicate := traversalTestPredicate(t, protocol.ClaimPredicateLocatedIn)
-	cache := mustQueryCache(t, 4)
-	newService := func(
-		claim protocol.ResourceHandle,
-		terminal protocol.ResourceHandle,
-		support protocol.ResourceHandle,
-	) (*Service, *traversalTestBackend) {
-		backend := &traversalTestBackend{retrieve: traversalTestRetrieve(start)}
-		backend.expand = func(_ context.Context, _ int, request primitive.ExpandRequest) (primitive.ExpandResult, error) {
-			if request.Phase == primitive.ExpandPhaseEntityToClaim {
-				return traversalTestExpansion(
-					[]primitive.CandidateHandle{{Resource: claim, Score: 0.9}},
-					[]primitive.ExpansionHandle{traversalTestEdge(start, claim, claim, predicate)},
-				), nil
-			}
-			return traversalTestExpansion(
-				[]primitive.CandidateHandle{{Resource: terminal, Score: 0.8}},
-				[]primitive.ExpansionHandle{traversalTestEdge(claim, terminal, claim, predicate)},
-			), nil
-		}
-		service, err := New(Options{
-			Backend: backend, Authorizer: &traversalTestAuthorizer{},
-			Loader: &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{
-				terminal.ResourceID: traversalTestEvidence(terminal, support),
-			}},
-			Cache: cache, RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
-			RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(1),
-			Now: func() time.Time { return time.Date(2026, 7, 14, 1, 0, 0, 0, time.UTC) },
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return service, backend
-	}
-	first, firstBackend := newService(
-		traversalTestResource(74, protocol.ResourceClaim, "content"),
-		traversalTestResource(75, protocol.ResourceEntity, "b"),
-		traversalTestResource(76, protocol.ResourceDocument, "parent"),
-	)
-	second, secondBackend := newService(
-		traversalTestResource(77, protocol.ResourceClaim, "content"),
-		traversalTestResource(78, protocol.ResourceEntity, "c"),
-		traversalTestResource(79, protocol.ResourceDocument, "parent"),
-	)
-	request := protocol.QueryRequest{
-		Question:      "same path-sensitive question",
-		Authorization: queryTestAuthorization("alice", "request-path-a"),
-	}
-	if _, err := first.Query(context.Background(), request); err != nil {
-		t.Fatal(err)
-	}
-	request.Authorization.RequestID = "request-path-b"
-	if _, err := second.Query(context.Background(), request); err != nil {
-		t.Fatal(err)
-	}
-	if firstBackend.generateCalls != 1 || secondBackend.generateCalls != 1 || len(cache.entries) != 2 {
-		t.Fatalf("different authorized paths shared a cache entry: first=%d second=%d entries=%d",
-			firstBackend.generateCalls, secondBackend.generateCalls, len(cache.entries))
-	}
-	keys := make([]queryCacheKey, 0, len(cache.entries))
-	for key := range cache.entries {
-		keys = append(keys, key)
-	}
-	if keys[0].traversalPlanDigest != keys[1].traversalPlanDigest {
-		t.Fatal("identical dynamic traversal descriptors produced different plan digests")
-	}
-	if keys[0].traversalPathDigest == keys[1].traversalPathDigest {
-		t.Fatal("different intermediate Claim paths produced the same path digest")
-	}
-}
-
-func TestTraversalRevocationDuringObjectExpansionFailsBeforeGeneration(t *testing.T) {
+func TestTraversalRevocationDuringObjectExpansionFailsClosed(t *testing.T) {
 	start := traversalTestResource(80, protocol.ResourceEntity, "a")
 	claim := traversalTestResource(81, protocol.ResourceClaim, "content")
 	terminal := traversalTestResource(82, protocol.ResourceEntity, "b")
@@ -1390,39 +1245,27 @@ func TestTraversalRevocationDuringObjectExpansionFailsBeforeGeneration(t *testin
 	}}
 	service, err := New(Options{
 		Backend: backend, Authorizer: &traversalTestAuthorizer{}, Loader: loader,
-		Cache: cache, RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
+		Cache: cache, RetrieverVersion: "retriever-v1",
 		RetrieveLimit: 64, EvidenceLimit: 64, Traversal: traversalTestConfig(1),
 		Now: func() time.Time { return cacheNow },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	coordinator, err := NewRevocationCoordinator(service)
-	if err != nil {
-		t.Fatal(err)
-	}
 	authorization := queryTestAuthorization("alice", "request-revoked-during-traversal")
-	binding, _ := revocationTestBindingWithIntermediateClaim(
-		t, authorization, traversalTestEvidence(terminal, support), claim,
-	)
 	type queryOutcome struct {
-		result QueryResult
+		result EvidenceResult
 		err    error
 	}
 	done := make(chan queryOutcome, 1)
 	go func() {
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: authorization,
 		})
 		done <- queryOutcome{result: result, err: err}
 	}()
 	<-objectExpansionStarted
-	if _, err := coordinator.Apply(context.Background(), RevocationRequest{
-		Authorization: authorization,
-		Binding:       binding,
-		ResourceIDs:   []protocol.ResourceID{claim.ResourceID},
-		RevokedAt:     cacheNow.Add(-time.Second),
-	}); err != nil {
+	if _, err := cache.InvalidateResource(claim.ResourceID, cacheNow.Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	close(releaseObjectExpansion)
@@ -1430,9 +1273,9 @@ func TestTraversalRevocationDuringObjectExpansionFailsBeforeGeneration(t *testin
 	if !errors.Is(outcome.err, ErrProtectedContentUnavailable) {
 		t.Fatalf("in-flight traversal error = %v", outcome.err)
 	}
-	if outcome.result.Generation.Answer != "" || backend.generateCalls != 0 || len(cache.entries) != 0 {
-		t.Fatalf("revoked traversal escaped before generation: result=%#v generate=%d cache=%d",
-			outcome.result, backend.generateCalls, len(cache.entries))
+	if len(outcome.result.Evidence.Items) != 0 || len(cache.evidenceEntries) != 0 {
+		t.Fatalf("revoked traversal escaped: result=%#v cache=%d",
+			outcome.result, len(cache.evidenceEntries))
 	}
 }
 
@@ -1467,7 +1310,7 @@ func TestTraversalOpenCitationReauthorizesIntermediateClaim(t *testing.T) {
 	}}
 	service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(1))
 	authorization := queryTestAuthorization("alice", "request-open-citation-claim")
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: authorization,
 	})
 	if err != nil {
@@ -1506,20 +1349,7 @@ func TestTraversalOpenCitationReauthorizesIntermediateClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.cache = cache
-	coordinator, err := NewRevocationCoordinator(service)
-	if err != nil {
-		t.Fatal(err)
-	}
-	binding, err := protocol.NewProtectedContentBinding(authorization, result.Evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := coordinator.Apply(context.Background(), RevocationRequest{
-		Authorization: authorization,
-		Binding:       binding,
-		ResourceIDs:   []protocol.ResourceID{claim.ResourceID},
-		RevokedAt:     cacheNow.Add(-time.Second),
-	}); err != nil {
+	if _, err := cache.InvalidateResource(claim.ResourceID, cacheNow.Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	loaderCalls = len(loader.calls)
@@ -1541,7 +1371,7 @@ func TestTraversalUnsupportedProviderFailureIsSanitized(t *testing.T) {
 		return primitive.ExpandResult{}, fmt.Errorf("%w: MATCH (n:ProtectedLabel)", primitive.ErrUnsupportedPrimitive)
 	}
 	service := traversalTestService(t, backend, &traversalTestAuthorizer{}, &queryTestLoader{}, traversalTestConfig(1))
-	_, err := service.Query(context.Background(), protocol.QueryRequest{
+	_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-unsupported"),
 	})
 	if !errors.Is(err, errTraversalUnsupported) || strings.Contains(err.Error(), "ProtectedLabel") || strings.Contains(err.Error(), "MATCH") {
@@ -1598,9 +1428,6 @@ func TestTraversalRetrieveEvidenceReturnsAuthorizedPathsWithoutGenerate(t *testi
 	})
 	if err != nil {
 		t.Fatalf("traversal RetrieveEvidence: %v", err)
-	}
-	if backend.generateCalls != 0 {
-		t.Fatalf("traversal RetrieveEvidence called Generate %d times, want 0", backend.generateCalls)
 	}
 	if err := res.Evidence.ValidateFor(auth); err != nil {
 		t.Fatalf("evidence validation failed: %v", err)
@@ -1703,7 +1530,7 @@ func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforce
 		},
 	}
 	seqService := traversalTestService(t, seqBackend, seqAuthorizer, &queryTestLoader{items: items}, seqConfig)
-	seqResult, err := seqService.Query(context.Background(), protocol.QueryRequest{
+	seqResult, err := seqService.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "req-seq-concurrent"),
 	})
 	if err != nil {
@@ -1754,7 +1581,7 @@ func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforce
 		},
 	}
 	concService := traversalTestService(t, concBackend, concAuthorizer, &queryTestLoader{items: items}, concConfig)
-	concResult, err := concService.Query(context.Background(), protocol.QueryRequest{
+	concResult, err := concService.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "req-conc-4"),
 	})
 	if err != nil {
@@ -1766,8 +1593,8 @@ func TestTraversalConcurrentBatchCheckExecutesBoundedDeterministicallyAndEnforce
 	if !reflect.DeepEqual(concBackend.lastRetrieve.AllowedResources, seqBackend.lastRetrieve.AllowedResources) {
 		t.Fatalf("concurrent discovery merging differed from sequential baseline")
 	}
-	if !reflect.DeepEqual(concResult.Generation.EvidenceResourceIDs, seqResult.Generation.EvidenceResourceIDs) {
-		t.Fatalf("concurrent evidence = %v, want %v", concResult.Generation.EvidenceResourceIDs, seqResult.Generation.EvidenceResourceIDs)
+	if !reflect.DeepEqual(traversalEvidenceItemIDs(concResult.Evidence.Items), traversalEvidenceItemIDs(seqResult.Evidence.Items)) {
+		t.Fatalf("concurrent evidence = %v, want %v", traversalEvidenceItemIDs(concResult.Evidence.Items), traversalEvidenceItemIDs(seqResult.Evidence.Items))
 	}
 	if !reflect.DeepEqual(concResult.Traversal.HopDrops, seqResult.Traversal.HopDrops) ||
 		concResult.Traversal.BatchCheckRPCCount != seqResult.Traversal.BatchCheckRPCCount {
@@ -1826,7 +1653,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 			},
 		}
 		service := traversalTestService(t, backend, authorizer, &queryTestLoader{items: items}, config)
-		res, err := service.Query(context.Background(), protocol.QueryRequest{
+		res, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "req-conc-partial"),
 		})
 		if err != nil {
@@ -1858,7 +1685,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 			},
 		}
 		service := traversalTestService(t, backend, authorizer, &queryTestLoader{items: items}, config)
-		_, err := service.Query(context.Background(), protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "req-conc-hard-err"),
 		})
 		if !errors.Is(err, errInvalidTraversalResponse) {
@@ -1877,7 +1704,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 		}
 		authorizer := &traversalTestAuthorizer{}
 		service := traversalTestService(t, backend, authorizer, &queryTestLoader{items: items}, config)
-		_, err := service.Query(context.Background(), protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "req-conc-budget"),
 		})
 		if !errors.Is(err, errTraversalBudgetExceeded) {
@@ -1909,7 +1736,7 @@ func TestTraversalConcurrentBatchCheckPartialFailureTimeoutAndHardError(t *testi
 			},
 		}
 		service := traversalTestService(t, backend, authorizer, &queryTestLoader{items: items}, config)
-		_, err := service.Query(ctx, protocol.QueryRequest{
+		_, err := service.RetrieveEvidence(ctx, protocol.QueryRequest{
 			Question: "q", Authorization: queryTestAuthorization("alice", "req-conc-cancel"),
 		})
 		if !errors.Is(err, context.Canceled) {
@@ -1992,8 +1819,8 @@ func TestTraversalDiscoveryExceeds1024ResourcesWithinRaisedScaleCeiling(t *testi
 	}
 	service, err := New(Options{
 		Backend: backend, Authorizer: authorizer, Loader: loader, Cache: cache,
-		RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
-		RetrieveLimit: 20, EvidenceLimit: 8, Traversal: config,
+		RetrieverVersion: "retriever-v1",
+		RetrieveLimit:    20, EvidenceLimit: 8, Traversal: config,
 		Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -2028,9 +1855,9 @@ func TestTraversalDiscoveryExceeds1024ResourcesWithinRaisedScaleCeiling(t *testi
 	if err != nil {
 		t.Fatalf("cached RetrieveEvidence failed: %v", err)
 	}
-	if backend.discoverCalls != 15 || backend.retrieveCalls != 1 || len(backend.expandRequests) != expandCallsAfterFirst || backend.generateCalls != 0 {
-		t.Fatalf("cache hit re-executed discovery/traversal/generate: discover=%d retrieve=%d expand=%d generate=%d",
-			backend.discoverCalls, backend.retrieveCalls, len(backend.expandRequests), backend.generateCalls)
+	if backend.discoverCalls != 15 || backend.retrieveCalls != 1 || len(backend.expandRequests) != expandCallsAfterFirst {
+		t.Fatalf("cache hit re-executed discovery/traversal: discover=%d retrieve=%d expand=%d",
+			backend.discoverCalls, backend.retrieveCalls, len(backend.expandRequests))
 	}
 	if len(authorizer.calls) != 36 {
 		t.Fatalf("authorizer calls = %d, want 34 + 2 live cache checks", len(authorizer.calls))
@@ -2107,7 +1934,7 @@ func TestTraversalRetrieveEvidenceCacheRevalidatesIntermediateClaimRevocationAnd
 				start.ResourceID:    traversalTestEvidence(start, support),
 				terminal.ResourceID: traversalTestEvidence(terminal, support),
 			}},
-			Cache: cache, RetrieverVersion: "retriever-v1", PromptVersion: "prompt-v1",
+			Cache: cache, RetrieverVersion: "retriever-v1",
 			RetrieveLimit: 64, EvidenceLimit: 64, EvidenceCacheTTL: 10 * time.Second,
 			Traversal: config, Now: func() time.Time { return *clock },
 		})
@@ -2338,6 +2165,14 @@ func traversalDecisionResourceIDs(evidence protocol.EvidencePackage) []protocol.
 	result := make([]protocol.ResourceID, len(evidence.Decisions))
 	for index, decision := range evidence.Decisions {
 		result[index] = decision.Resource.ResourceID
+	}
+	return result
+}
+
+func traversalEvidenceItemIDs(items []protocol.EvidenceItem) []protocol.ResourceID {
+	result := make([]protocol.ResourceID, len(items))
+	for index, item := range items {
+		result[index] = item.Resource.ResourceID
 	}
 	return result
 }

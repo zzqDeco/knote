@@ -1,8 +1,8 @@
 ---
-name: MVP task
-about: Track an implementation slice for knote v0.1.0
+name: Implementation task
+about: Track a focused implementation slice targeting main
 title: ""
-labels: ["mvp"]
+labels: ["task"]
 assignees: ""
 ---
 

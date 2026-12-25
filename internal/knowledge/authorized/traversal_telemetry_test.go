@@ -3,6 +3,7 @@ package authorized
 import (
 	"testing"
 
+	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/telemetry"
 )
 
@@ -48,7 +49,7 @@ func TestTraversalTelemetryDistinguishesNotFoundFromAuthorizationDenial(t *testi
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			record := traversalTelemetryRecord(test.report, QueryResult{}, errNoEvidence)
+			record := traversalTelemetryRecord(test.report, protocol.EvidencePackage{}, errNoEvidence)
 			if record.Outcome != test.want {
 				t.Fatalf("outcome = %q, want %q", record.Outcome, test.want)
 			}
