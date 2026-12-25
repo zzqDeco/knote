@@ -587,9 +587,9 @@ func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.
 		t.Fatalf("negative --retain-bundles exit code=%d, want 2", code)
 	}
 
-	// Build 3 distinct snapshots with --retain-bundles 2 --json.
+	// Build 4 distinct snapshots with --retain-bundles 2 --json.
 	var lastBuild versioned.BuildResult
-	for i, content := range []string{"version one", "version two", "version three"} {
+	for i, content := range []string{"version one", "version two", "version three", "version four"} {
 		mustWriteCLIFile(t, filepath.Join(workspace, "sources", "doc.md"), "# Doc\n\n"+content+"\n")
 		var out, errBuf bytes.Buffer
 		if code := runCLI([]string{"build", "--workspace", workspace, "--retain-bundles", "2", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
@@ -615,6 +615,13 @@ func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.
 	if _, err := os.Stat(filepath.Join(bundlesDir, lastBuild.BundleManifest.ProjectionID)); err != nil {
 		t.Fatalf("active bundle %s missing after GC: %v", lastBuild.BundleManifest.ProjectionID, err)
 	}
+	journalSuccessors, err := filepath.Glob(filepath.Join(workspace, ".knote", "projections", "by-base", "*", "successors", "*"))
+	if err != nil {
+		t.Fatalf("glob projection journals: %v", err)
+	}
+	if len(journalSuccessors) != 2 {
+		t.Fatalf("retained projection journal count = %d (%v), want 2", len(journalSuccessors), journalSuccessors)
+	}
 
 	// Status confirms active bundle serves cleanly.
 	var statusOut, statusErr bytes.Buffer
@@ -633,7 +640,7 @@ func TestCLIBuildRetainBundlesPrunesOldBundlesAndPreservesJSONSchema(t *testing.
 	}
 
 	// --retain-bundles 0 disables GC and allows bundle count to grow past 2.
-	for _, content := range []string{"version four", "version five"} {
+	for _, content := range []string{"version five", "version six"} {
 		mustWriteCLIFile(t, filepath.Join(workspace, "sources", "doc.md"), "# Doc\n\n"+content+"\n")
 		var out, errBuf bytes.Buffer
 		if code := runCLI([]string{"build", "--workspace", workspace, "--retain-bundles", "0", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {

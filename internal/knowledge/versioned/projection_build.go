@@ -169,6 +169,7 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 	}
 
 	var set repository.ArtifactSet
+	reusableChunks := s.loadReusableDocumentChunks(ctx, scope)
 	resources := make([]catalog.ResourceMetadata, 0)
 	artifactDependencyIDs := make([]protocol.ResourceID, 0, len(loaded))
 	artifactSupportResources := make([]protocol.DerivedArtifactResourceIdentity, 0, len(loaded))
@@ -203,7 +204,12 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 		if err != nil {
 			return repository.ArtifactSet{}, projectionBuild{}, err
 		}
-		chunks := splitChunks(string(source.data), 1000)
+		var chunks []chunk
+		if reused, ok := reusableChunks[source.source.Path]; ok && reused.digest == source.digest && len(reused.chunks) > 0 {
+			chunks = reused.chunks
+		} else {
+			chunks = splitChunks(string(source.data), 1000)
+		}
 		evidenceChunkIDs := make([]string, 0, len(chunks))
 		entityDependencies := make([]protocol.ResourceID, 0, len(chunks))
 		for ordinal, chunk := range chunks {
@@ -794,6 +800,100 @@ func decodeEmbeddingJSONL(raw []byte) ([]protocol.EmbeddingRecord, error) {
 	}
 }
 
+type reusableDocChunks struct {
+	digest protocol.ContentDigest
+	chunks []chunk
+}
+
+func (s service) loadReusableDocumentChunks(ctx context.Context, scope catalog.Scope) map[string]reusableDocChunks {
+	reader, ok := s.repo.(repository.SelectedArtifactReader)
+	if !ok {
+		return nil
+	}
+	bundle, err := reader.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		return nil
+	}
+	projRaw, ok := bundle.Files["projection.json"]
+	if !ok || len(projRaw) == 0 {
+		return nil
+	}
+	chunksRaw, ok := bundle.Files["chunks.jsonl"]
+	if !ok || len(chunksRaw) == 0 {
+		return nil
+	}
+	var prevProj catalog.Projection
+	if err := json.Unmarshal(projRaw, &prevProj); err != nil {
+		return nil
+	}
+	if prevProj.Scope != scope || prevProj.Validate() != nil {
+		return nil
+	}
+	type docInfo struct {
+		sourceKey string
+		digest    protocol.ContentDigest
+	}
+	docByID := make(map[string]docInfo)
+	for _, r := range prevProj.Resources {
+		if r.Type == protocol.ResourceDocument && r.IsServing() && r.SourceKey != "" && r.ContentDigest != "" {
+			docByID[string(r.ResourceID)] = docInfo{
+				sourceKey: r.SourceKey,
+				digest:    r.ContentDigest,
+			}
+		}
+	}
+	if len(docByID) == 0 {
+		return nil
+	}
+	byDocID := make(map[string][]chunk, len(docByID))
+	dec := json.NewDecoder(bytes.NewReader(chunksRaw))
+	for {
+		var item protocol.Chunk
+		err := dec.Decode(&item)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil
+		}
+		if _, known := docByID[item.DocumentID]; !known {
+			continue
+		}
+		if item.Span[0] < 0 || item.Span[1] <= item.Span[0] || item.Span[1]-item.Span[0] != len(item.Text) {
+			return nil
+		}
+		byDocID[item.DocumentID] = append(byDocID[item.DocumentID], chunk{
+			span: item.Span,
+			text: item.Text,
+		})
+	}
+	out := make(map[string]reusableDocChunks, len(byDocID))
+	for docID, items := range byDocID {
+		if len(items) == 0 {
+			continue
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].span[0] < items[j].span[0] })
+		valid := true
+		expectedStart := 0
+		for _, item := range items {
+			if item.span[0] != expectedStart {
+				valid = false
+				break
+			}
+			expectedStart = item.span[1]
+		}
+		if !valid {
+			continue
+		}
+		info := docByID[docID]
+		out[info.sourceKey] = reusableDocChunks{
+			digest: info.digest,
+			chunks: items,
+		}
+	}
+	return out
+}
+
 func nextProjectionRunIdentity(store *catalog.ProjectionStore, projectionVersion string) (string, string, error) {
 	for attempt := 0; attempt < 10_000; attempt++ {
 		suffix := ""
@@ -895,7 +995,7 @@ func (s service) executeProjectionBuild(ctx context.Context, artifacts repositor
 		}
 		return succeed()
 	})
-	execution, err := build.store.Execute(ctx, build.plan, build.current, executor)
+	execution, err := build.store.ExecuteBatch(ctx, build.plan, build.current, executor)
 	if err != nil {
 		return nil, err
 	}
