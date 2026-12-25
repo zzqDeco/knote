@@ -456,12 +456,59 @@ type Citation struct {
 	Resource ResourceHandle `json:"resource"`
 }
 
+// EvidenceMetadata exposes human-readable location context strictly on
+// already-authorized evidence items without revealing unauthorized resources.
+type EvidenceMetadata struct {
+	SourcePath  string `json:"source_path,omitempty"`
+	Title       string `json:"title,omitempty"`
+	HeadingPath string `json:"heading_path,omitempty"`
+	Span        [2]int `json:"span,omitzero"`
+	LineSpan    [2]int `json:"line_span,omitzero"`
+}
+
+func (m EvidenceMetadata) Validate() error {
+	if m == (EvidenceMetadata{}) {
+		return nil
+	}
+	if m.SourcePath != "" {
+		if err := validateToken("source_path", m.SourcePath); err != nil {
+			return err
+		}
+		if strings.Contains(m.SourcePath, "\\") || strings.HasPrefix(m.SourcePath, "/") {
+			return fmt.Errorf("source_path must be a clean relative forward-slash path")
+		}
+		for _, segment := range strings.Split(m.SourcePath, "/") {
+			if segment == "" || segment == "." || segment == ".." {
+				return fmt.Errorf("source_path contains invalid path segment")
+			}
+		}
+	}
+	if strings.IndexFunc(m.Title, unicode.IsControl) >= 0 {
+		return fmt.Errorf("metadata title contains control characters")
+	}
+	if strings.IndexFunc(m.HeadingPath, unicode.IsControl) >= 0 {
+		return fmt.Errorf("metadata heading_path contains control characters")
+	}
+	if m.Span != ([2]int{}) {
+		if m.Span[0] < 0 || m.Span[1] <= m.Span[0] {
+			return fmt.Errorf("metadata span must be a valid non-empty byte range")
+		}
+	}
+	if m.LineSpan != ([2]int{}) {
+		if m.LineSpan[0] < 1 || m.LineSpan[1] < m.LineSpan[0] {
+			return fmt.Errorf("metadata line_span must be a valid 1-indexed line range")
+		}
+	}
+	return nil
+}
+
 type EvidenceItem struct {
 	Resource   ResourceHandle      `json:"resource"`
 	Content    string              `json:"content"`
 	Derivation DerivationMode      `json:"derivation"`
 	Supports   []ProvenanceSupport `json:"supports"`
 	Citation   Citation            `json:"citation"`
+	Metadata   EvidenceMetadata    `json:"metadata,omitzero"`
 }
 
 type EvidencePackage struct {
@@ -674,6 +721,9 @@ func validateEvidenceItemForPackage(
 	if item.Citation.Resource != item.Resource {
 		return fmt.Errorf("citation resource does not match evidence item")
 	}
+	if err := item.Metadata.Validate(); err != nil {
+		return fmt.Errorf("evidence metadata: %w", err)
+	}
 	return nil
 }
 
@@ -692,16 +742,82 @@ func isSourceSupport(support ResourceHandle) bool {
 	return support.Type == ResourceDocument || support.Type == ResourceChunk
 }
 
+const MaxQueryTopK = 100
+
 type QueryRequest struct {
 	Question      string               `json:"question"`
 	Authorization AuthorizationContext `json:"authorization"`
+	TopK          int                  `json:"top_k,omitempty"`
+	PathPrefix    string               `json:"path_prefix,omitempty"`
 }
 
 func (r QueryRequest) Validate() error {
 	if strings.TrimSpace(r.Question) == "" {
 		return fmt.Errorf("question is required")
 	}
+	if r.TopK < 0 || r.TopK > MaxQueryTopK {
+		return fmt.Errorf("top_k must be between 0 and %d", MaxQueryTopK)
+	}
+	if r.PathPrefix != "" {
+		if _, err := NormalizeQueryPathPrefix(r.PathPrefix); err != nil {
+			return fmt.Errorf("path_prefix: %w", err)
+		}
+	}
 	return r.Authorization.Validate()
+}
+
+// NormalizeQueryPathPrefix validates and canonicalizes a workspace-relative
+// source file or directory prefix inside sources/.
+func NormalizeQueryPathPrefix(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.TrimSpace(raw) != raw {
+		return "", fmt.Errorf("path_prefix contains leading or trailing whitespace")
+	}
+	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("path_prefix contains control characters")
+	}
+	if strings.Contains(raw, "\\") || strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("path_prefix must be a relative forward-slash path")
+	}
+	hasTrailingSlash := strings.HasSuffix(raw, "/")
+	trimmed := strings.TrimSuffix(raw, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("path_prefix is invalid")
+	}
+	parts := strings.Split(trimmed, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("path_prefix contains invalid path segment")
+		}
+	}
+	if parts[0] != "sources" {
+		parts = append([]string{"sources"}, parts...)
+	}
+	joined := strings.Join(parts, "/")
+	if joined == "sources" {
+		return "sources/", nil
+	}
+	if hasTrailingSlash {
+		return joined + "/", nil
+	}
+	return joined, nil
+}
+
+// MatchesQueryPathPrefix reports whether sourcePath lies within the canonical
+// normalizedPrefix produced by NormalizeQueryPathPrefix on clean segment boundaries.
+func MatchesQueryPathPrefix(sourcePath, normalizedPrefix string) bool {
+	if normalizedPrefix == "" {
+		return true
+	}
+	if sourcePath == "" {
+		return false
+	}
+	if strings.HasSuffix(normalizedPrefix, "/") {
+		return strings.HasPrefix(sourcePath, normalizedPrefix)
+	}
+	return sourcePath == normalizedPrefix || strings.HasPrefix(sourcePath, normalizedPrefix+"/")
 }
 
 func validateToken(name, value string) error {

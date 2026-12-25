@@ -110,6 +110,8 @@ type RetrieveEvidenceOutput struct {
 type retrieveEvidenceArgs struct {
 	Query        string `json:"query"`
 	IncludePaths bool   `json:"include_paths,omitempty"`
+	TopK         int    `json:"top_k,omitempty"`
+	PathPrefix   string `json:"path_prefix,omitempty"`
 }
 
 type openCitationArgs struct {
@@ -301,9 +303,17 @@ func (h *MCPHandler) handleToolCall(
 	switch params.Name {
 	case "knote_retrieve_evidence":
 		var args retrieveEvidenceArgs
-		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Query) == "" {
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil ||
+			strings.TrimSpace(args.Query) == "" ||
+			args.TopK < 0 || args.TopK > protocol.MaxQueryTopK {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_retrieve_evidence arguments"}
+		}
+		if args.PathPrefix != "" {
+			if _, err := protocol.NormalizeQueryPathPrefix(args.PathPrefix); err != nil {
+				h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_retrieve_evidence arguments"}
+			}
 		}
 		return recordResult(params.Name, h.callRetrieveEvidence(ctx, claims, args)), nil
 
@@ -361,6 +371,8 @@ func (h *MCPHandler) callRetrieveEvidence(
 	res, err := h.service.RetrieveEvidence(ctx, protocol.QueryRequest{
 		Question:      args.Query,
 		Authorization: authCtx,
+		TopK:          args.TopK,
+		PathPrefix:    args.PathPrefix,
 	})
 	if err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
@@ -445,6 +457,15 @@ func mcpToolDefinitions() []mcpToolDefinition {
 					},
 					"include_paths": map[string]any{
 						"type": "boolean",
+					},
+					"top_k": map[string]any{
+						"type":    "integer",
+						"minimum": 1,
+						"maximum": protocol.MaxQueryTopK,
+					},
+					"path_prefix": map[string]any{
+						"type":      "string",
+						"minLength": 1,
 					},
 				},
 				"required": []string{"query"},

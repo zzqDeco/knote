@@ -1174,3 +1174,211 @@ func (r *hybridPointerSpyReader) ReadCurrentArtifactBundle(context.Context) (rep
 	}
 	return r.snapshot.Clone(), nil
 }
+
+func TestHybridCrossDocGraphMetadataAndQueryScoping(t *testing.T) {
+	ctx := context.Background()
+	longTailToken := "DEEP_RUNE_TOKEN_PAST_180_X9Z2"
+	secretCanary := "SECRET_GAMMA_CANARY_DO_NOT_LEAK"
+
+	workspace := buildWorkspaceFromSources(t, ctx, map[string]string{
+		"sources/eng/alpha.md": strings.Join([]string{
+			"---",
+			"title: Alpha Architecture",
+			"depends_on:",
+			"  - ./beta.md",
+			"related_to:",
+			"  - ../secret/gamma.md",
+			"---",
+			"# Alpha Overview",
+			"",
+			"## Execution Path",
+			"",
+			strings.Repeat("alpha pipeline coordination details ", 7) + longTailToken + " referencing [Beta](./beta.md) and [[gamma]].",
+		}, "\n") + "\n",
+		"sources/eng/beta.md": strings.Join([]string{
+			"---",
+			"title: Beta Storage Spec",
+			"---",
+			"# Beta Spec",
+			"",
+			"Beta storage guarantees immutable bundle commits.",
+		}, "\n") + "\n",
+		"sources/secret/gamma.md": "# Gamma Secret\n\n" + secretCanary + " restricted playbook.\n",
+		"sources/eng2/other.md":   "# Eng2 Notes\n\nalpha pipeline coordination details in sibling folder.\n",
+	})
+
+	store := local.New(workspace)
+	bundle, err := store.ReadCurrentArtifactBundle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorizer, authModelID := newLocalAuthorizerFromBuild(t, ctx, store, map[string]bool{
+		"sources/eng/alpha.md":    true,
+		"sources/eng/beta.md":     true,
+		"sources/eng2/other.md":   true,
+		"sources/secret/gamma.md": false,
+	})
+	loader, err := authorized.NewBundleEvidenceLoader(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := authorized.NewQueryCache(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := hybrid.New(hybrid.Options{Reader: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := authorized.New(authorized.Options{
+		Backend:          engine,
+		Authorizer:       authorizer,
+		Loader:           loader,
+		Cache:            cache,
+		RetrieverVersion: "hybrid-v1",
+		RetrieveLimit:    20,
+		EvidenceLimit:    8,
+		Traversal: authorized.TraversalConfig{
+			Enabled: true,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{
+				protocol.ClaimPredicateDependsOn,
+				protocol.ClaimPredicateDerivedFrom,
+				protocol.ClaimPredicatePartOf,
+				protocol.ClaimPredicateRelatedTo,
+				protocol.ClaimPredicateSupports,
+			},
+			ResourceKinds: []protocol.GraphResourceKind{protocol.GraphResourceClaim, protocol.GraphResourceEntity},
+			Direction:     protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 2, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
+				MaxTotalResources: 256, MaxBatchChecks: 50, MaxWallClockMillis: 5_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeAuth := func(reqID string) protocol.AuthorizationContext {
+		return protocol.AuthorizationContext{
+			Version:              protocol.SecurityContractVersion,
+			TenantID:             scope.TenantID,
+			KnowledgeBaseID:      scope.KnowledgeBaseID,
+			PrincipalID:          "alice",
+			SessionID:            "sess_cross_doc",
+			RequestID:            reqID,
+			AuthorizationModelID: authModelID,
+			IdentityWatermark:    "id_v1",
+			ACLWatermark:         bundle.Manifest.AuthorizationVersion,
+			Consistency:          protocol.ConsistencyHigherConsistency,
+		}
+	}
+
+	// 1. Keyword past rune 180 in alpha.md traverses depends_on/related_to to return
+	//    BOTH Alpha and authorized Beta with full EvidenceMetadata, while pruning unauthorized Gamma.
+	res, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      longTailToken,
+		Authorization: makeAuth("req_cross_1"),
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence cross-doc query failed: %v", err)
+	}
+	var sawAlpha, sawBeta, sawSupportChunkMeta bool
+	for _, item := range res.Evidence.Items {
+		if strings.Contains(item.Content, secretCanary) || item.Metadata.SourcePath == "sources/secret/gamma.md" {
+			t.Fatalf("unauthorized gamma leaked into evidence items: %+v", item)
+		}
+		if item.Metadata.SourcePath == "sources/eng/alpha.md" {
+			sawAlpha = true
+			if item.Metadata.Title != "Alpha Architecture" {
+				t.Fatalf("alpha metadata title = %q, want %q", item.Metadata.Title, "Alpha Architecture")
+			}
+		}
+		if item.Metadata.SourcePath == "sources/eng/beta.md" {
+			sawBeta = true
+			if item.Metadata.Title != "Beta Storage Spec" {
+				t.Fatalf("beta metadata title = %q, want %q", item.Metadata.Title, "Beta Storage Spec")
+			}
+		}
+	}
+	for _, sup := range res.Evidence.SupportingEvidence {
+		if sup.Metadata.SourcePath == "sources/eng/alpha.md" &&
+			sup.Metadata.HeadingPath == "Alpha Overview > Execution Path" &&
+			sup.Metadata.LineSpan[0] >= 8 && sup.Metadata.LineSpan[1] >= sup.Metadata.LineSpan[0] {
+			sawSupportChunkMeta = true
+		}
+	}
+	if !sawAlpha || !sawBeta {
+		t.Fatalf("expected cross-doc traversal to return both Alpha and Beta; sawAlpha=%v sawBeta=%v items=%+v",
+			sawAlpha, sawBeta, res.Evidence.Items)
+	}
+	if !sawSupportChunkMeta {
+		t.Fatalf("expected supporting chunk metadata with heading_path and line_span; supporting=%+v", res.Evidence.SupportingEvidence)
+	}
+	wantDependsOnKey, err := protocol.NewClaimPredicateKey(string(protocol.ClaimPredicateDependsOn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawDependsOnPath bool
+	for _, p := range res.Paths {
+		for _, cb := range p.ClaimBindings {
+			if cb.PredicateKey == wantDependsOnKey {
+				sawDependsOnPath = true
+			}
+		}
+	}
+	if !sawDependsOnPath {
+		t.Fatalf("expected depends_on claim binding in traversal paths, got %+v", res.Paths)
+	}
+
+	// 2. TopK narrows result size and separates cache keys.
+	resTop1, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      longTailToken,
+		Authorization: makeAuth("req_cross_top1"),
+		TopK:          1,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence top_k=1 failed: %v", err)
+	}
+	if len(resTop1.Evidence.Items) != 1 {
+		t.Fatalf("top_k=1 returned %d items, want 1", len(resTop1.Evidence.Items))
+	}
+
+	// 3. PathPrefix "eng" matches sources/eng/* and excludes sibling sources/eng2/other.md.
+	resEng, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      "alpha pipeline coordination details",
+		Authorization: makeAuth("req_prefix_eng"),
+		PathPrefix:    "eng",
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence path_prefix=eng failed: %v", err)
+	}
+	if len(resEng.Evidence.Items) == 0 {
+		t.Fatal("expected evidence under path_prefix=eng")
+	}
+	for _, item := range resEng.Evidence.Items {
+		if !protocol.MatchesQueryPathPrefix(item.Metadata.SourcePath, "sources/eng") {
+			t.Fatalf("item outside path_prefix=eng leaked: %+v", item.Metadata)
+		}
+	}
+
+	// 4. PathPrefix matching only unauthorized documents fails closed identically
+	//    to a non-existent prefix (anti-oracle indistinguishability).
+	_, errSecret := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      "restricted playbook",
+		Authorization: makeAuth("req_prefix_secret"),
+		PathPrefix:    "secret",
+	})
+	_, errMissing := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Question:      "restricted playbook",
+		Authorization: makeAuth("req_prefix_missing"),
+		PathPrefix:    "nonexistent-dir",
+	})
+	if errSecret == nil || errMissing == nil || errSecret.Error() != errMissing.Error() {
+		t.Fatalf("anti-oracle mismatch: secret=%v missing=%v", errSecret, errMissing)
+	}
+}

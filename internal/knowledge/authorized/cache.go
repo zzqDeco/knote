@@ -47,6 +47,7 @@ type queryCacheKey struct {
 	retrieverVersion    string
 	retrieveLimit       int
 	evidenceLimit       int
+	pathPrefix          string
 	traversalPlanDigest traversalPlanDigest
 }
 
@@ -110,6 +111,7 @@ func newQueryCacheKey(
 	traversalPlanDigest traversalPlanDigest,
 ) queryCacheKey {
 	authorization := request.Authorization
+	normalizedPrefix, _ := protocol.NormalizeQueryPathPrefix(request.PathPrefix)
 	return queryCacheKey{
 		questionDigest:      sha256.Sum256([]byte(request.Question)),
 		contractVersion:     authorization.Version,
@@ -125,6 +127,7 @@ func newQueryCacheKey(
 		retrieverVersion:    retrieverVersion,
 		retrieveLimit:       retrieveLimit,
 		evidenceLimit:       evidenceLimit,
+		pathPrefix:          normalizedPrefix,
 		traversalPlanDigest: traversalPlanDigest,
 	}
 }
