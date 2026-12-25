@@ -780,6 +780,133 @@ func TestBuiltBinaryOfflineEmbeddingsAndHybridServeEndToEnd(t *testing.T) {
 	}
 }
 
+func TestBuiltBinaryMultiReplicaClusterRevokeAndRetireEndToEnd(t *testing.T) {
+	binPath := resolveAcceptanceBinary(t)
+	fga := newMockOpenFGAServer(t)
+	defer fga.Close()
+
+	workspace := t.TempDir()
+	mustWriteFile(t, filepath.Join(workspace, "sources", "alice-secret.md"),
+		"# Alice Private Note\n\n"+aliceCanary+" confidential cluster roadmap detail.\n")
+	mustWriteFile(t, filepath.Join(workspace, "sources", "shared-guide.md"),
+		"# Shared Engineering Guide\n\n"+sharedCanary+" cluster architecture handbook.\n")
+
+	if _, buildErr, code := runBinary(t, binPath, []string{"build", "--workspace", workspace, "--json"}, nil, ""); code != 0 {
+		t.Fatalf("knote build failed code=%d stderr=%s", code, buildErr)
+	}
+	fgaEnv := map[string]string{
+		"KNOTE_OPENFGA_ENDPOINT":  fga.URL(),
+		"KNOTE_OPENFGA_STORE_ID":  acceptanceStoreID,
+		"KNOTE_OPENFGA_MODEL_ID":  acceptanceModelID,
+		"KNOTE_OPENFGA_API_TOKEN": acceptanceOpenFGAToken,
+	}
+	if _, recErr, code := runBinary(t, binPath, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"}, fgaEnv, ""); code != 0 {
+		t.Fatalf("knote reconcile failed code=%d stderr=%s", code, recErr)
+	}
+
+	aliceDoc, sharedDoc := findPublishedDocs(t, workspace)
+	aliceViewerTuple := authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: aliceDoc.AuthorizationObject}
+	for _, tuple := range []authz.Tuple{
+		{User: "user:alice", Relation: authz.RelationMember, Object: "organization:acme"},
+		aliceViewerTuple,
+		{User: "user:alice", Relation: authz.RelationViewer, Object: sharedDoc.AuthorizationObject},
+	} {
+		if err := fga.authorizer.AddTuple(tuple); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	clusterStatePath := filepath.Join(t.TempDir(), "cluster-state.json")
+	serveEnv := mergeEnv(fgaEnv, map[string]string{
+		"KNOTE_MCP_JWT_SECRET":         acceptanceJWTSecret,
+		"KNOTE_ADMIN_TOKEN":            acceptanceAdminToken,
+		"KNOTE_CLUSTER_STATE_PATH":     clusterStatePath,
+		"KNOTE_CLUSTER_SYNC_INTERVAL":  "0s",
+	})
+
+	startReplica := func() string {
+		t.Helper()
+		addr := freeLocalAddr(t)
+		cmd := exec.Command(binPath, "serve", "--workspace", workspace, "--listen", addr)
+		cmd.Env = buildEnvList(serveEnv)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start replica knote serve: %v", err)
+		}
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+		})
+		baseURL := "http://" + addr
+		waitForHealthz(t, baseURL, &stderr)
+		return baseURL
+	}
+
+	baseURL1 := startReplica()
+	baseURL2 := startReplica()
+
+	aliceJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "alice", "identity_watermark": "wm_alice_ha_bin", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+
+	// 1. Warm query cache on Replica 2 -> Alice sees aliceCanary.
+	warmResp := postMCP(t, baseURL2+"/mcp", aliceJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": aliceCanary},
+		},
+	})
+	if !strings.Contains(warmResp, aliceCanary) {
+		t.Fatalf("replica2 initial query omitted aliceCanary: %s", warmResp)
+	}
+
+	// 2. Remove Alice's OpenFGA tuple for aliceDoc and invoke `knote revoke` ONLY against Replica 1.
+	if err := fga.authorizer.RemoveTuple(aliceViewerTuple); err != nil {
+		t.Fatalf("RemoveTuple: %v", err)
+	}
+	adminEnv := map[string]string{"KNOTE_ADMIN_TOKEN": acceptanceAdminToken}
+	if _, revErr, code := runBinary(t, binPath, []string{
+		"revoke", "--endpoint", baseURL1, "--resource", string(aliceDoc.ResourceID), "--json",
+	}, adminEnv, ""); code != 0 {
+		t.Fatalf("replica1 knote revoke failed code=%d stderr=%s", code, revErr)
+	}
+
+	// Replica 2 must immediately observe the cluster epoch bump and hide aliceCanary.
+	afterRevokeResp := postMCP(t, baseURL2+"/mcp", aliceJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": aliceCanary},
+		},
+	})
+	if strings.Contains(afterRevokeResp, aliceCanary) {
+		t.Fatalf("replica2 leaked revoked aliceCanary after replica1 revoke: %s", afterRevokeResp)
+	}
+
+	// 3. Globally retire sharedDoc via Replica 1 (--retire) while Alice's OpenFGA tuple remains active.
+	if _, retErr, code := runBinary(t, binPath, []string{
+		"revoke", "--endpoint", baseURL1, "--resource", string(sharedDoc.ResourceID), "--retire", "--json",
+	}, adminEnv, ""); code != 0 {
+		t.Fatalf("replica1 knote revoke --retire failed code=%d stderr=%s", code, retErr)
+	}
+
+	// Replica 2 must globally block sharedDoc across the cluster.
+	afterRetireResp := postMCP(t, baseURL2+"/mcp", aliceJWT, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "knote_retrieve_evidence",
+			"arguments": map[string]any{"query": sharedCanary},
+		},
+	})
+	if strings.Contains(afterRetireResp, sharedCanary) {
+		t.Fatalf("replica2 leaked globally retired sharedCanary after replica1 --retire: %s", afterRetireResp)
+	}
+}
+
 func findPublishedDocs(t *testing.T, workspace string) (catalog.ResourceMetadata, catalog.ResourceMetadata) {
 	t.Helper()
 	store := local.New(workspace)

@@ -372,6 +372,9 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | `KNOTE_ADMIN_TOKEN` | `serve`, `revoke` | `/v1/admin/{refresh,revoke}` 管理员 Bearer Token |
 | `KNOTE_ADMIN_AUDIT_PATH` | `serve`（HTTP） | 可选管理员操作无内容审计 JSONL **绝对路径** |
 | `KNOTE_METRICS_TOKEN` | `serve`（HTTP） | 可选 `GET /metrics` 抓取鉴权 Bearer Token（不含首尾空白） |
+| `KNOTE_CLUSTER_STATE_PATH` | `serve`（HTTP） | 可选共享卷**绝对路径**，启用多副本 HA Epoch/撤销/刷新协同（`FileStateCoordinator`，与 `KNOTE_CLUSTER_REDIS_URL` 互斥） |
+| `KNOTE_CLUSTER_REDIS_URL` | `serve`（HTTP） | 可选 `redis://` 或 `rediss://` 地址，启用纯 Go RESP2 多副本 HA 协同与基于 SHA-256 主体键的分布式限流（与 `KNOTE_CLUSTER_STATE_PATH` 互斥） |
+| `KNOTE_CLUSTER_KEY_PREFIX` / `KNOTE_CLUSTER_SYNC_INTERVAL` | `serve`（HTTP） | 可选 Redis 键前缀（默认 `knote:ha`）与集群状态同步间隔（默认 `50ms`） |
 | `KNOTE_PERMISSIONED_PRINCIPAL` | `serve --mcp-stdio`, `retrieve` | Stdio / CLI 模式下受信任的主体 ID（不含 `user:`） |
 | `KNOTE_PERMISSIONED_IDENTITY_WATERMARK` | `serve --mcp-stdio`, `retrieve` | Stdio / CLI 模式下的身份水印 |
 
@@ -420,8 +423,8 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 
 > [!NOTE]
 > **当前能力边界**
-> - **单进程状态存储**：`ScopeManager` Epoch、缓存失效记录及限流令牌桶目前位于 `knote serve` 单进程内存内；多副本高可用部署需要接入 Redis / PostgreSQL 协调状态以同步 `/v1/admin/revoke`。
-> - **发现上限（单库 10,000 资源）**：单类型对象数 > 50 时已下推至 OpenFGA `StreamedListObjects` 单次流式查询（仅在 `Truncated` 或 `404`/`501` 时安全回退并发 `BatchCheck`）；单库候选资源上限仍为 10,000，构建层未变更文本的向量已支持按摘要增量复用，文档解析仍为全量快照构建。
+> - **多副本高可用协同**：单实例部署保持零配置开箱即用；多副本集群可通过共享卷（`KNOTE_CLUSTER_STATE_PATH`）或零外部依赖纯 Go RESP2 Redis（`KNOTE_CLUSTER_REDIS_URL`，同时启用分布式每主体限流）Fail-Closed 同步 `/v1/admin/revoke`、全局 `--retire` 与 `/v1/admin/refresh`。各副本需共享或同步最新不可变知识包，落后副本在追平前自动 Fail-Closed。
+> - **发现上限（单库 10,000 资源）**：单类型对象数 > 50 时已下推至 OpenFGA `StreamedListObjects` 单次流式查询（仅在 `Truncated` 或 `404`/`501` 时安全回退并发 `BatchCheck`）；本地构建已采用单文件批量回执（`batch_receipts.json`）、按内容摘要增量复用未变更文档切分与向量，并在 `--retain-bundles` GC 时联动清理过期 projection journal。
 > - **暂未开放的能力**：远程 GitOps 持久化与受权模式 `/eval` 仍处于待实现状态。
 
 ---

@@ -36,6 +36,7 @@ type ServerConfig struct {
 	ServerVersion         string
 	MaxBodyBytes          int64
 	RateLimitPerMinute    int
+	DistributedLimiter    DistributedRateLimiter
 	MaxConcurrentRequests int
 	AdminAuditWriter      io.Writer
 	AdminAuditNow         func() time.Time
@@ -74,7 +75,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 		}
 	}
 	var limiter *PrincipalRateLimiter
-	if cfg.RateLimitPerMinute > 0 {
+	if cfg.DistributedLimiter == nil && cfg.RateLimitPerMinute > 0 {
 		limiter, err = NewPrincipalRateLimiter(cfg.RateLimitPerMinute)
 		if err != nil {
 			return nil, err
@@ -176,7 +177,23 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		if limiter != nil {
+		if cfg.DistributedLimiter != nil && cfg.RateLimitPerMinute > 0 {
+			allowed, retryAfter, limErr := cfg.DistributedLimiter.Allow(r.Context(), claims.PrincipalID, time.Now())
+			if limErr != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "rate_limiter_unavailable")
+				return
+			}
+			if !allowed {
+				metrics.RecordRateLimited()
+				retrySecs := int(math.Ceil(retryAfter.Seconds()))
+				if retrySecs < 1 {
+					retrySecs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
+				writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
+				return
+			}
+		} else if limiter != nil {
 			if allowed, retryAfter := limiter.Allow(claims.PrincipalID, time.Now()); !allowed {
 				metrics.RecordRateLimited()
 				retrySecs := int(math.Ceil(retryAfter.Seconds()))

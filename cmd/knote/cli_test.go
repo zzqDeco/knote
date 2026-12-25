@@ -355,6 +355,34 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 		t.Fatalf("/metrics with DisableMetrics status = %d, want 404", rec.Code)
 	}
 
+	// Multi-replica cluster coordinator env validation and file coordinator wiring.
+	clusterStateFile := filepath.Join(t.TempDir(), "cluster-state.json")
+	t.Setenv(clusterStatePathEnv, "relative/state.json")
+	if _, err := buildServeRuntime(ctx, httpOpts); err == nil {
+		t.Fatal("expected relative KNOTE_CLUSTER_STATE_PATH to fail closed")
+	}
+	t.Setenv(clusterStatePathEnv, clusterStateFile)
+	t.Setenv(clusterRedisURLEnv, "redis://127.0.0.1:6379/0")
+	if _, err := buildServeRuntime(ctx, httpOpts); err == nil {
+		t.Fatal("expected mutually exclusive KNOTE_CLUSTER_STATE_PATH + KNOTE_CLUSTER_REDIS_URL to fail closed")
+	}
+	t.Setenv(clusterRedisURLEnv, "")
+	t.Setenv(clusterSyncIntervalEnv, "-5ms")
+	if _, err := buildServeRuntime(ctx, httpOpts); err == nil {
+		t.Fatal("expected negative KNOTE_CLUSTER_SYNC_INTERVAL to fail closed")
+	}
+	t.Setenv(clusterSyncIntervalEnv, "10ms")
+	haRT, err := buildServeRuntime(ctx, httpOpts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime with file cluster coordinator failed: %v", err)
+	}
+	defer func() { _ = haRT.Close() }()
+	if haRT.ClusterMode != "file" {
+		t.Fatalf("ClusterMode = %q, want file", haRT.ClusterMode)
+	}
+	t.Setenv(clusterStatePathEnv, "")
+	t.Setenv(clusterSyncIntervalEnv, "")
+
 	// Stdio mode requires principal + identity watermark and builds cleanly when present.
 	stdioOpts := serveOptions{Workspace: workspace, MCPStdio: true}
 	if _, err := buildServeRuntime(ctx, stdioOpts); err == nil || !strings.Contains(err.Error(), permissionedPrincipalEnv) {
@@ -757,6 +785,10 @@ func clearKnoteEnv(t *testing.T) {
 		adminTokenEnv,
 		adminAuditPathEnv,
 		metricsTokenEnv,
+		clusterStatePathEnv,
+		clusterRedisURLEnv,
+		clusterKeyPrefixEnv,
+		clusterSyncIntervalEnv,
 		embeddingEndpointEnv,
 		embeddingModelEnv,
 		embeddingAPIKeyEnv,

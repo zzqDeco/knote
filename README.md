@@ -372,6 +372,9 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 | `KNOTE_ADMIN_TOKEN` | `serve`, `revoke` | Operator Bearer token enabling `/v1/admin/{refresh,revoke}` |
 | `KNOTE_ADMIN_AUDIT_PATH` | `serve` (HTTP) | Optional **absolute** path for content-free admin action audit JSONL |
 | `KNOTE_METRICS_TOKEN` | `serve` (HTTP) | Optional Bearer token guarding `GET /metrics` scrapes (no surrounding whitespace) |
+| `KNOTE_CLUSTER_STATE_PATH` | `serve` (HTTP) | Optional **absolute** shared file path enabling multi-replica HA epoch/revocation/refresh coordination (`FileStateCoordinator`, mutually exclusive with `KNOTE_CLUSTER_REDIS_URL`) |
+| `KNOTE_CLUSTER_REDIS_URL` | `serve` (HTTP) | Optional `redis://` or `rediss://` URL enabling pure-Go RESP2 multi-replica HA coordination & SHA-256-keyed distributed rate limiting (mutually exclusive with `KNOTE_CLUSTER_STATE_PATH`) |
+| `KNOTE_CLUSTER_KEY_PREFIX` / `KNOTE_CLUSTER_SYNC_INTERVAL` | `serve` (HTTP) | Optional Redis key prefix (default `knote:ha`) and coordinator sync interval (default `50ms`) |
 | `KNOTE_PERMISSIONED_PRINCIPAL` | `serve --mcp-stdio`, `retrieve` | Trusted caller principal ID (without `user:`) for stdio/CLI runs |
 | `KNOTE_PERMISSIONED_IDENTITY_WATERMARK` | `serve --mcp-stdio`, `retrieve` | Trusted identity watermark for stdio/CLI runs |
 
@@ -420,8 +423,8 @@ Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-loca
 
 > [!NOTE]
 > **Current Production Boundaries**
-> - **Single-process gateway state**: `ScopeManager` epochs, cache invalidations, and `PrincipalRateLimiter` buckets reside in memory per `knote serve` instance; multi-replica clusters require an external coordinator (Redis / PostgreSQL) for synchronized `/v1/admin/revoke` propagation.
-> - **Discovery scale (~10,000 resources per KB)**: Discovery now pushes `> 50`-object OpenFGA types down to a single `StreamedListObjects` RPC (falling back safely to parallel `BatchCheck` only on `Truncated` or `404`/`501`), while the per-KB candidate ceiling remains 10,000 resources and full rebuilds remain full-snapshot materializations (unchanged embedding digests are already reused incrementally).
+> - **Multi-replica HA coordination**: Single-node deployments remain zero-config; multi-replica clusters can synchronize `/v1/admin/revoke`, global `--retire`, and `/v1/admin/refresh` fail-closed via either a shared volume (`KNOTE_CLUSTER_STATE_PATH`) or pure-Go stdlib RESP2 Redis (`KNOTE_CLUSTER_REDIS_URL`, which also enforces distributed per-principal RPM limits). Replicas must share or sync published immutable bundles before refreshing; lagging replicas fail closed until caught up.
+> - **Discovery scale (~10,000 resources per KB)**: Discovery pushes `> 50`-object OpenFGA types down to a single `StreamedListObjects` RPC (falling back safely to parallel `BatchCheck` only on `Truncated` or `404`/`501`), while local builds batch catalog receipts atomically (`batch_receipts.json`), reuse unchanged document chunks & embedding digests incrementally, and prune obsolete projection journals alongside `--retain-bundles`.
 > - **Deferred surfaces**: Remote GitOps repository sync and permissioned `/eval` remain unimplemented.
 
 ---
