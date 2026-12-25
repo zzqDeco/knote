@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/primitive"
@@ -33,6 +34,15 @@ type MCPHandler struct {
 	service       *authorized.Service
 	scope         *ScopeManager
 	serverVersion string
+	metrics       *Metrics
+}
+
+// SetMetrics attaches an optional content-free Prometheus metrics collector.
+func (h *MCPHandler) SetMetrics(m *Metrics) {
+	if h == nil {
+		return
+	}
+	h.metrics = m
 }
 
 // NewMCPHandler constructs an MCP protocol handler backed by the Evidence-First
@@ -174,6 +184,7 @@ func (h *MCPHandler) HandleRPC(
 ) (resp jsonRPCResponse, isNotification bool, malformedHTTP bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
+		h.metrics.RecordMCPRPC("invalid", "error")
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
@@ -183,6 +194,7 @@ func (h *MCPHandler) HandleRPC(
 
 	var req jsonRPCRequest
 	if err := decodeStrictJSON(trimmed, &req); err != nil {
+		h.metrics.RecordMCPRPC("invalid", "error")
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
@@ -191,6 +203,7 @@ func (h *MCPHandler) HandleRPC(
 	}
 	id := normalizeRPCID(req.ID)
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		h.metrics.RecordMCPRPC("invalid", "error")
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      id,
@@ -198,28 +211,43 @@ func (h *MCPHandler) HandleRPC(
 		}, false, true
 	}
 	if len(bytes.TrimSpace(req.ID)) == 0 && strings.HasPrefix(req.Method, "notifications/") {
+		h.metrics.RecordMCPRPC(req.Method, "ok")
 		return jsonRPCResponse{}, true, false
 	}
 
 	switch req.Method {
 	case "initialize":
 		result, rpcErr := h.handleInitialize(req.Params)
+		h.recordRPCOutcome("initialize", rpcErr)
 		return buildRPCResponse(id, result, rpcErr), false, false
 	case "notifications/initialized":
+		h.metrics.RecordMCPRPC("notifications/initialized", "ok")
 		return jsonRPCResponse{}, true, false
 	case "ping":
+		h.metrics.RecordMCPRPC("ping", "ok")
 		return buildRPCResponse(id, struct{}{}, nil), false, false
 	case "tools/list":
+		h.metrics.RecordMCPRPC("tools/list", "ok")
 		return buildRPCResponse(id, map[string]any{"tools": mcpToolDefinitions()}, nil), false, false
 	case "tools/call":
 		result, rpcErr := h.handleToolCall(ctx, req.Params, claims)
+		h.recordRPCOutcome("tools/call", rpcErr)
 		return buildRPCResponse(id, result, rpcErr), false, false
 	default:
+		h.metrics.RecordMCPRPC(req.Method, "error")
 		return buildRPCResponse(id, nil, &jsonRPCError{
 			Code:    jsonRPCMethodNotFound,
 			Message: "method not found",
 		}), false, false
 	}
+}
+
+func (h *MCPHandler) recordRPCOutcome(method string, rpcErr *jsonRPCError) {
+	if rpcErr != nil {
+		h.metrics.RecordMCPRPC(method, "error")
+		return
+	}
+	h.metrics.RecordMCPRPC(method, "ok")
 }
 
 func (h *MCPHandler) handleInitialize(rawParams json.RawMessage) (any, *jsonRPCError) {
@@ -256,49 +284,67 @@ func (h *MCPHandler) handleToolCall(
 		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid tools/call params"}
 	}
 	if strings.TrimSpace(params.Name) == "" {
+		h.metrics.RecordMCPToolCall("unknown", "invalid_params", 0)
 		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "tool name is required"}
+	}
+
+	start := time.Now()
+	recordResult := func(tool string, res mcpCallToolResult) mcpCallToolResult {
+		outcome := "ok"
+		if res.IsError {
+			outcome = "tool_error"
+		}
+		h.metrics.RecordMCPToolCall(tool, outcome, time.Since(start))
+		return res
 	}
 
 	switch params.Name {
 	case "knote_retrieve_evidence":
 		var args retrieveEvidenceArgs
 		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Query) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_retrieve_evidence arguments"}
 		}
-		return h.callRetrieveEvidence(ctx, claims, args), nil
+		return recordResult(params.Name, h.callRetrieveEvidence(ctx, claims, args)), nil
 
 	case "knote_open_citation":
 		var args openCitationArgs
 		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.CitationHandle) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_open_citation arguments"}
 		}
 		var pkg protocol.EvidencePackage
 		if err := decodeStrictJSON(args.EvidencePackage, &pkg); err != nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid evidence_package argument"}
 		}
-		return h.callOpenCitation(ctx, claims, pkg, args.CitationHandle), nil
+		return recordResult(params.Name, h.callOpenCitation(ctx, claims, pkg, args.CitationHandle)), nil
 
 	case "knote_read_derived_artifact":
 		var args readDerivedArtifactArgs
 		if err := decodeStrictJSON(params.Arguments, &args); err != nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_read_derived_artifact arguments"}
 		}
 		var resource protocol.ResourceHandle
 		if err := decodeStrictJSON(args.Resource, &resource); err != nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid resource argument"}
 		}
-		return h.callReadDerivedArtifact(ctx, claims, resource), nil
+		return recordResult(params.Name, h.callReadDerivedArtifact(ctx, claims, resource)), nil
 
 	case "knote_scope_status":
 		var args struct{}
 		if trimmed := bytes.TrimSpace(params.Arguments); len(trimmed) > 0 && string(trimmed) != "null" {
 			if err := decodeStrictJSON(trimmed, &args); err != nil {
+				h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_scope_status arguments"}
 			}
 		}
-		return h.callScopeStatus(ctx, claims), nil
+		return recordResult(params.Name, h.callScopeStatus(ctx, claims)), nil
 
 	default:
+		h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 	}
 }

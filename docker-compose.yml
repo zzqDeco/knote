@@ -1,0 +1,44 @@
+services:
+  openfga:
+    image: openfga/openfga:v1.15.1
+    command:
+      - run
+      - --datastore-engine=memory
+      - --authn-method=preshared
+      - --authn-preshared-keys=${KNOTE_OPENFGA_API_TOKEN:-dev-openfga-token}
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/grpc_health_probe", "-addr=:8081"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Co-located in the openfga network namespace (pod/sidecar pattern) so local
+  # development reaches OpenFGA over loopback while preserving knote's
+  # non-loopback HTTPS enforcement. For remote OpenFGA clusters, remove
+  # network_mode, publish port 8090 here, and pass an https:// endpoint.
+  knote:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: "service:openfga"
+    depends_on:
+      openfga:
+        condition: service_healthy
+    volumes:
+      - ${KNOTE_WORKSPACE_DIR:-./workspace}:/workspace:ro
+    environment:
+      KNOTE_OPENFGA_ENDPOINT: ${KNOTE_OPENFGA_ENDPOINT:-http://127.0.0.1:8080}
+      KNOTE_OPENFGA_API_TOKEN: ${KNOTE_OPENFGA_API_TOKEN:-dev-openfga-token}
+      KNOTE_OPENFGA_STORE_ID: ${KNOTE_OPENFGA_STORE_ID:?set KNOTE_OPENFGA_STORE_ID after importing /etc/knote/authorization.fga}
+      KNOTE_OPENFGA_MODEL_ID: ${KNOTE_OPENFGA_MODEL_ID:?set KNOTE_OPENFGA_MODEL_ID after importing /etc/knote/authorization.fga}
+      KNOTE_MCP_JWT_SECRET: ${KNOTE_MCP_JWT_SECRET:?set KNOTE_MCP_JWT_SECRET (>=16 bytes) or override with KNOTE_MCP_JWKS_URL}
+      KNOTE_ADMIN_TOKEN: ${KNOTE_ADMIN_TOKEN:-}
+      KNOTE_METRICS_TOKEN: ${KNOTE_METRICS_TOKEN:-}
+    command:
+      - serve
+      - --workspace=/workspace
+      - --listen=0.0.0.0:8090
+      - --enable-metrics=true

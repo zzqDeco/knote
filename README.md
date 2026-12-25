@@ -32,7 +32,7 @@ Most AI knowledge tools check permissions *after* vector/BM25 retrieval or trust
 
 | Pillar | Capabilities (`v0.6.0`) |
 | :--- | :--- |
-| **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), and audited `/v1/admin/{refresh,revoke}` |
+| **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), content-free Prometheus `GET /metrics` (`KNOTE_METRICS_TOKEN`), audited `/v1/admin/{refresh,revoke}`, and minimal distroless `Dockerfile` / `docker-compose.yml` |
 | **Pure-Go Hybrid Engine** | Pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), OpenFGA `StreamedListObjects` pre-ranking discovery pushdown (`> 50` objects/type), pre-built ASCII/CJK scoped BM25 inverted-index postings, optional offline `embeddings.jsonl` persistence (incremental digest reuse) + `knote serve` pre-filtered Vector RRF fusion, `15s` TTL `RetrieveEvidence` live-revalidation cache, and native Go `claim_bindings.jsonl` traversal |
 | **Structural ReBAC Sync** | Two-plane [OpenFGA 1.1 schema](internal/authz/model/authorization.fga) (`organization`, `knowledge_base`, `document`, `entity`, `claim`); `knote reconcile` persists atomic delta state (`.knote/openfga_structural_state.json`) to apply real structural writes & deletions without ever touching human/IdP ACLs (`member`, `viewer`, `editor`, `restricted`) |
 | **Lifecycle & CLI Control** | Immutable content-addressed bundles under `artifacts/current.json` with lock-serialized bundle GC (`--retain-bundles`), hot bundle reload via `/v1/admin/refresh`, headless `knote retrieve`, closed-schema content-free JSONL telemetry & admin audit logs, and an ultra-lean binary with only three direct Go dependencies (`openfga/go-sdk`, `yaml.v3`, `golang.org/x/sys`) |
@@ -103,6 +103,14 @@ mv "knote_${VERSION}_${OS}_${ARCH}/knote" ./knote
 
 ```bash
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
+```
+
+**Option C — Docker / Docker Compose** (`gcr.io/distroless/static-debian12:nonroot`)
+
+```bash
+docker build -t knote:local .
+# After building ./workspace and setting KNOTE_OPENFGA_STORE_ID / KNOTE_OPENFGA_MODEL_ID / KNOTE_MCP_JWT_SECRET:
+docker compose up -d
 ```
 
 ### 2. Build an Offline Knowledge Bundle
@@ -288,6 +296,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | Method & Path | Authentication | Purpose & Status Semantics |
 | :--- | :--- | :--- |
 | `GET /healthz` | None (content-free) | Returns `200` (`status`, `backend`, `projection_ready`) or `503` if selected bundle scope is out of sync |
+| `GET /metrics` | Optional `KNOTE_METRICS_TOKEN` Bearer | Content-free, bounded-cardinality Prometheus `0.0.4` metrics (HTTP/MCP/tool/admin latency & counters, scope epochs, OpenFGA BatchCheck counts); disable with `--enable-metrics=false` |
 | `POST /mcp` | Bearer JWT (`HS256` or `JWKS`) | Streamable HTTP MCP endpoint; enforces `--allowed-origins` (`403`), concurrency cap (`503`), per-principal rate limit (`429` + `Retry-After`), auth (`401`), method check (`405`), and strict JSON decoding (`-32602` on unknown/smuggled fields) |
 | `POST /v1/admin/revoke` | `KNOTE_ADMIN_TOKEN` Bearer | Rotates cache epoch / invalidates `{resource_ids, retire}` and optionally emits content-free audit JSONL |
 | `POST /v1/admin/refresh` | `KNOTE_ADMIN_TOKEN` Bearer | Atomically reloads selected bundle projection & rotates epoch without restarting the server |
@@ -362,6 +371,7 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 | `KNOTE_MCP_JWT_ISSUER` / `KNOTE_MCP_JWT_AUDIENCE` | `serve` (HTTP) | Expected `iss` / `aud` JWT claims |
 | `KNOTE_ADMIN_TOKEN` | `serve`, `revoke` | Operator Bearer token enabling `/v1/admin/{refresh,revoke}` |
 | `KNOTE_ADMIN_AUDIT_PATH` | `serve` (HTTP) | Optional **absolute** path for content-free admin action audit JSONL |
+| `KNOTE_METRICS_TOKEN` | `serve` (HTTP) | Optional Bearer token guarding `GET /metrics` scrapes (no surrounding whitespace) |
 | `KNOTE_PERMISSIONED_PRINCIPAL` | `serve --mcp-stdio`, `retrieve` | Trusted caller principal ID (without `user:`) for stdio/CLI runs |
 | `KNOTE_PERMISSIONED_IDENTITY_WATERMARK` | `serve --mcp-stdio`, `retrieve` | Trusted identity watermark for stdio/CLI runs |
 
@@ -385,7 +395,7 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 
 | Command | Key Flags | Purpose |
 | :--- | :--- | :--- |
-| `knote serve` | `--workspace`, `--listen` (`127.0.0.1:8090`), `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm` (`300`), `--max-concurrent` (`64`) | Start Streamable HTTP or stdio MCP gateway |
+| `knote serve` | `--workspace`, `--listen` (`127.0.0.1:8090`), `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm` (`300`), `--max-concurrent` (`64`), `--enable-metrics` (`true`) | Start Streamable HTTP or stdio MCP gateway |
 | `knote build` | `--workspace`, `--retain-bundles` (`5`), `--no-embed`, `--json` | Build immutable bundle natively from `sources/` (plus optional `embeddings.jsonl` with digest reuse) and prune old bundles |
 | `knote reconcile` | `--workspace`, `--org` (req), `--dry-run`, `--full`, `--state-file`, `--json` | Project & incrementally sync structural tuples (writes + deletes) to OpenFGA |
 | `knote retrieve` | `--workspace`, `--query` (req), `--fake`, `--include-paths`, `--json` | Run headless Evidence-First retrieval from CLI |

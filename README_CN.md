@@ -32,7 +32,7 @@
 
 | 维度 | 能力说明（`v0.6.0`） |
 | :--- | :--- |
-| **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；带审计日志的 `/v1/admin/{refresh,revoke}` |
+| **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；零外部依赖无内容 Prometheus `GET /metrics`（支持 `KNOTE_METRICS_TOKEN`）；带审计日志的 `/v1/admin/{refresh,revoke}` 及精简 distroless `Dockerfile` / `docker-compose.yml` |
 | **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；OpenFGA `StreamedListObjects` 排序前发现下推（单类型 > 50 对象走单次流式下推）；预构建中英文分词作用域倒排 BM25；可选离线 `embeddings.jsonl` 持久化（按内容摘要增量复用）+ `knote serve` 真实预过滤 Vector RRF 融合；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
 | **结构化 ReBAC 对账** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、`document`、`entity`、`claim`）；`knote reconcile` 原子持久化本地状态（`.knote/openfga_structural_state.json`），文档删除时向 OpenFGA 真实删边，同时绝不改动人工/IdP 授予的 ACL（`member`、`viewer`、`editor`、`restricted`） |
 | **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；仅保留三个直接 Go 依赖（`openfga/go-sdk`、`yaml.v3`、`golang.org/x/sys`）的超精简单二进制 |
@@ -103,6 +103,14 @@ mv "knote_${VERSION}_${OS}_${ARCH}/knote" ./knote
 
 ```bash
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
+```
+
+**方式三：Docker / Docker Compose 部署**（`gcr.io/distroless/static-debian12:nonroot`）
+
+```bash
+docker build -t knote:local .
+# 构建 ./workspace 并设置 KNOTE_OPENFGA_STORE_ID / KNOTE_OPENFGA_MODEL_ID / KNOTE_MCP_JWT_SECRET 后启动：
+docker compose up -d
 ```
 
 ### 2. 离线构建知识包
@@ -288,6 +296,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | 方法与路径 | 认证方式 | 职责与状态码语义 |
 | :--- | :--- | :--- |
 | `GET /healthz` | 无（无内容响应） | 返回 `200`（`status`、`backend`、`projection_ready`）；若当前知识包与工作区指针不一致则返回 `503` |
+| `GET /metrics` | 可选 `KNOTE_METRICS_TOKEN` Bearer | 闭式无内容 Prometheus `0.0.4` 指标（HTTP/MCP/工具/管理耗时与计数、Scope Epoch 与 OpenFGA BatchCheck 统计）；可通过 `--enable-metrics=false` 关闭 |
 | `POST /mcp` | Bearer JWT（`HS256` 或 `JWKS`） | Streamable HTTP MCP 端点；校验 `--allowed-origins`（`403`）、并发上限（`503`）、每主体限流（`429` + `Retry-After`）、鉴权（`401`）、方法限制（`405`）与严格 JSON 参数校验（未知/走私字段直接 `-32602`） |
 | `POST /v1/admin/revoke` | `KNOTE_ADMIN_TOKEN` Bearer | 轮转缓存 Epoch 并使 `{resource_ids, retire}` 失效，可选写入无内容审计 JSONL |
 | `POST /v1/admin/refresh` | `KNOTE_ADMIN_TOKEN` Bearer | 原子切换最新发布的知识包作用域并轮转 Epoch，无需重启进程 |
@@ -362,6 +371,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | `KNOTE_MCP_JWT_ISSUER` / `KNOTE_MCP_JWT_AUDIENCE` | `serve`（HTTP） | 期望匹配的 `iss` / `aud` 声明 |
 | `KNOTE_ADMIN_TOKEN` | `serve`, `revoke` | `/v1/admin/{refresh,revoke}` 管理员 Bearer Token |
 | `KNOTE_ADMIN_AUDIT_PATH` | `serve`（HTTP） | 可选管理员操作无内容审计 JSONL **绝对路径** |
+| `KNOTE_METRICS_TOKEN` | `serve`（HTTP） | 可选 `GET /metrics` 抓取鉴权 Bearer Token（不含首尾空白） |
 | `KNOTE_PERMISSIONED_PRINCIPAL` | `serve --mcp-stdio`, `retrieve` | Stdio / CLI 模式下受信任的主体 ID（不含 `user:`） |
 | `KNOTE_PERMISSIONED_IDENTITY_WATERMARK` | `serve --mcp-stdio`, `retrieve` | Stdio / CLI 模式下的身份水印 |
 
@@ -385,7 +395,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 
 | 子命令 | 核心参数 | 用途 |
 | :--- | :--- | :--- |
-| `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
+| `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`）, `--enable-metrics`（`true`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
 | `knote build` | `--workspace`, `--retain-bundles`（`5`）, `--no-embed`, `--json` | 原生纯 Go 从 `sources/` 构建不可变知识包（可选增量生成 `embeddings.jsonl`）并执行旧版本 GC |
 | `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组并增量写入/删除至 OpenFGA |
 | `knote retrieve` | `--workspace`, `--query`（必填）, `--fake`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |

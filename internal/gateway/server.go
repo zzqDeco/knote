@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,9 @@ type ServerConfig struct {
 	MaxConcurrentRequests int
 	AdminAuditWriter      io.Writer
 	AdminAuditNow         func() time.Time
+	Metrics               *Metrics
+	DisableMetrics        bool
+	MetricsToken          string
 }
 
 // NewHTTPHandler builds the authenticated Streamable HTTP MCP mux.
@@ -48,6 +52,26 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	mcpHandler, err := NewMCPHandler(cfg.Service, cfg.Scope, cfg.ServerVersion)
 	if err != nil {
 		return nil, err
+	}
+	metrics := cfg.Metrics
+	if metrics == nil && !cfg.DisableMetrics {
+		metrics = NewMetrics()
+	}
+	if metrics != nil {
+		mcpHandler.SetMetrics(metrics)
+	}
+	observeRoute := func(route string, next http.HandlerFunc) http.HandlerFunc {
+		if metrics == nil {
+			return next
+		}
+		return func(w http.ResponseWriter, r *http.Request) {
+			metrics.IncInflight()
+			defer metrics.DecInflight()
+			start := time.Now()
+			rec := &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+			next(rec, r)
+			metrics.RecordHTTPRequest(route, r.Method, rec.statusCode, time.Since(start))
+		}
 	}
 	var limiter *PrincipalRateLimiter
 	if cfg.RateLimitPerMinute > 0 {
@@ -75,7 +99,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/healthz", observeRoute("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -94,9 +118,38 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			"backend":          status.Backend,
 			"projection_ready": status.ScopeInSync,
 		})
-	})
+	}))
 
-	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+	if !cfg.DisableMetrics && metrics != nil {
+		mux.HandleFunc("/metrics", observeRoute("/metrics", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			if cfg.MetricsToken != "" && !authorizeAdminBearer(r.Header.Get("Authorization"), cfg.MetricsToken) {
+				metrics.RecordAuthFailure("/metrics")
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			var scopePtr *ScopeStatus
+			if status, err := cfg.Scope.Status(r.Context()); err == nil {
+				scopePtr = &status
+			}
+			var payload bytes.Buffer
+			if err := metrics.WritePrometheus(&payload, scopePtr); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "metrics_unavailable")
+				return
+			}
+			w.Header().Set("Content-Type", prometheusContentType)
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload.Bytes())
+		}))
+	}
+
+	mux.HandleFunc("/mcp", observeRoute("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -111,18 +164,21 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			default:
+				metrics.RecordConcurrencyRejected()
 				writeJSONError(w, http.StatusServiceUnavailable, "server_busy")
 				return
 			}
 		}
 		claims, err := cfg.Authenticator.Authenticate(r.Context(), r)
 		if err != nil {
+			metrics.RecordAuthFailure("/mcp")
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		if limiter != nil {
 			if allowed, retryAfter := limiter.Allow(claims.PrincipalID, time.Now()); !allowed {
+				metrics.RecordRateLimited()
 				retrySecs := int(math.Ceil(retryAfter.Seconds()))
 				if retrySecs < 1 {
 					retrySecs = 1
@@ -151,10 +207,10 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			return
 		}
 		writeJSONResponse(w, http.StatusOK, resp)
-	})
+	}))
 
 	if cfg.AdminToken != "" {
-		mux.HandleFunc("/v1/admin/refresh", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("/v1/admin/refresh", observeRoute("/v1/admin/refresh", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
 				writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -165,12 +221,14 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				return
 			}
 			if !authorizeAdminBearer(r.Header.Get("Authorization"), cfg.AdminToken) {
+				metrics.RecordAuthFailure("/v1/admin/refresh")
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
 			status, err := cfg.Scope.RefreshScope(r.Context())
 			if err != nil {
+				metrics.RecordAdminAction("refresh", "error")
 				audit.emit(AdminAuditEvent{
 					Action: "refresh",
 					Status: "error",
@@ -178,6 +236,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				writeJSONError(w, http.StatusInternalServerError, "refresh_failed")
 				return
 			}
+			metrics.RecordAdminAction("refresh", "ok")
 			audit.emit(AdminAuditEvent{
 				Action:        "refresh",
 				Status:        "ok",
@@ -185,9 +244,9 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				CacheEpoch:    status.CacheEpoch,
 			})
 			writeJSONResponse(w, http.StatusOK, status)
-		})
+		}))
 
-		mux.HandleFunc("/v1/admin/revoke", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("/v1/admin/revoke", observeRoute("/v1/admin/revoke", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
 				writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -198,11 +257,13 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				return
 			}
 			if !authorizeAdminBearer(r.Header.Get("Authorization"), cfg.AdminToken) {
+				metrics.RecordAuthFailure("/v1/admin/revoke")
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
 			if !isJSONContentType(r.Header.Get("Content-Type")) {
+				metrics.RecordAdminAction("revoke", "error")
 				audit.emit(AdminAuditEvent{
 					Action: "revoke",
 					Status: "error",
@@ -212,6 +273,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			}
 			body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
 			if status != 0 {
+				metrics.RecordAdminAction("revoke", "error")
 				audit.emit(AdminAuditEvent{
 					Action: "revoke",
 					Status: "error",
@@ -224,6 +286,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				Retire      bool                  `json:"retire,omitempty"`
 			}
 			if err := decodeStrictJSON(body, &req); err != nil {
+				metrics.RecordAdminAction("revoke", "error")
 				audit.emit(AdminAuditEvent{
 					Action: "revoke",
 					Status: "error",
@@ -233,6 +296,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			}
 			result, err := cfg.Scope.Revoke(r.Context(), req.ResourceIDs, req.Retire)
 			if err != nil {
+				metrics.RecordAdminAction("revoke", "error")
 				audit.emit(AdminAuditEvent{
 					Action: "revoke",
 					Status: "error",
@@ -240,6 +304,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				writeJSONError(w, http.StatusBadRequest, "invalid_revocation")
 				return
 			}
+			metrics.RecordAdminAction("revoke", "ok")
 			audit.emit(AdminAuditEvent{
 				Action:        "revoke",
 				Status:        "ok",
@@ -249,7 +314,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				Retired:       result.Retired,
 			})
 			writeJSONResponse(w, http.StatusOK, result)
-		})
+		}))
 	}
 
 	return mux, nil
@@ -322,4 +387,18 @@ func writeJSONResponse(w http.ResponseWriter, statusCode int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, statusCode int, code string) {
 	writeJSONResponse(w, statusCode, map[string]string{"error": code})
+}
+
+type statusResponseWriter struct {
+	http.ResponseWriter
+	statusCode  int
+	wroteHeader bool
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.statusCode = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
 }

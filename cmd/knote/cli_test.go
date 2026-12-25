@@ -320,6 +320,41 @@ func TestServeRuntimeValidationAndHybridWiring(t *testing.T) {
 		t.Fatalf("incomplete serve HTTP runtime: %+v", rt)
 	}
 
+	// Metrics token whitespace fails closed; valid token guards /metrics, and DisableMetrics turns /metrics off.
+	t.Setenv(metricsTokenEnv, " bad-token ")
+	if _, err := buildServeRuntime(ctx, httpOpts); err == nil || !strings.Contains(err.Error(), metricsTokenEnv) {
+		t.Fatalf("expected whitespace metrics token error, got %v", err)
+	}
+	t.Setenv(metricsTokenEnv, "valid-metrics-token")
+	metricsRT, err := buildServeRuntime(ctx, httpOpts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime with metrics token failed: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	metricsRT.HTTPHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /metrics status = %d, want 401", rec.Code)
+	}
+	authedReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	authedReq.Header.Set("Authorization", "Bearer valid-metrics-token")
+	rec = httptest.NewRecorder()
+	metricsRT.HTTPHandler.ServeHTTP(rec, authedReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "knote_gateway_scope_in_sync 1") {
+		t.Fatalf("authenticated /metrics = (%d, %s)", rec.Code, rec.Body.String())
+	}
+	t.Setenv(metricsTokenEnv, "")
+	noMetricsOpts := httpOpts
+	noMetricsOpts.DisableMetrics = true
+	noMetricsRT, err := buildServeRuntime(ctx, noMetricsOpts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime with DisableMetrics failed: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	noMetricsRT.HTTPHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("/metrics with DisableMetrics status = %d, want 404", rec.Code)
+	}
+
 	// Stdio mode requires principal + identity watermark and builds cleanly when present.
 	stdioOpts := serveOptions{Workspace: workspace, MCPStdio: true}
 	if _, err := buildServeRuntime(ctx, stdioOpts); err == nil || !strings.Contains(err.Error(), permissionedPrincipalEnv) {
@@ -721,6 +756,7 @@ func clearKnoteEnv(t *testing.T) {
 		mcpJWTAudienceEnv,
 		adminTokenEnv,
 		adminAuditPathEnv,
+		metricsTokenEnv,
 		embeddingEndpointEnv,
 		embeddingModelEnv,
 		embeddingAPIKeyEnv,
