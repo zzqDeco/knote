@@ -97,7 +97,7 @@ func TestProtectedContentBindingPersistsOnlyTopLevelEvidenceRoots(t *testing.T) 
 	}
 }
 
-func TestProtectedContentBindingSurvivesEventRoundTrip(t *testing.T) {
+func TestProtectedContentBindingSurvivesJSONRoundTrip(t *testing.T) {
 	auth := testAuthorizationContext()
 	resourceID, err := NewStableResourceID(auth.TenantID, auth.KnowledgeBaseID, ResourceDocument, "sources/intro.md")
 	if err != nil {
@@ -107,18 +107,16 @@ func TestProtectedContentBindingSurvivesEventRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	event := NewEvent(EventAssistantDone, auth.SessionID, "authorized answer", nil)
-	event.ProtectedContent = &binding
-	encoded, err := json.Marshal(event)
+	encoded, err := json.Marshal(binding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decoded Event
+	var decoded ProtectedContentBinding
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.ProtectedContent == nil || !reflect.DeepEqual(*decoded.ProtectedContent, binding) {
-		t.Fatalf("protected event round trip = %#v", decoded.ProtectedContent)
+	if !reflect.DeepEqual(decoded, binding) {
+		t.Fatalf("protected content binding round trip = %#v", decoded)
 	}
 }
 

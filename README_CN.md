@@ -30,7 +30,7 @@
 
 ## 核心能力
 
-| 维度 | 能力说明（`v0.5.0`） |
+| 维度 | 能力说明（`v0.6.0`） |
 | :--- | :--- |
 | **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；带审计日志的 `/v1/admin/{refresh,revoke}` |
 | **纯 Go 混合检索** | `O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；OpenFGA `StreamedListObjects` 排序前发现下推（单类型 > 50 对象走单次流式下推）；预构建中英文分词作用域倒排 BM25；可选离线 `embeddings.jsonl` 持久化（按内容摘要增量复用）+ `knote serve` 真实预过滤 Vector RRF 融合；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；原生 Go `claim_bindings.jsonl` 多跳遍历 |
@@ -53,8 +53,8 @@ flowchart TB
 
   subgraph Pipeline["受权检索管线 (internal/knowledge/authorized)"]
     Discover["分页资源发现 (上限 10,000 资源)"]
-    PreAuth["并发 OpenFGA BatchCheck (单批 512 · 并发度 4)"]
-    Engine["纯 Go 作用域引擎 (指针缓存 · 倒排 BM25 · Claim 遍历 · 15s 实查缓存)"]
+    PreAuth["StreamedListObjects 下推 (>50/类型) + 并发 BatchCheck"]
+    Engine["纯 Go 作用域引擎 (指针缓存 · 倒排 BM25 · 离线 Embeddings RRF · Claim 遍历 · 15s 缓存)"]
     Evidence["Seed 精确收窄片段 · Citation 实时复核 · 反探测错误收敛"]
   end
 
@@ -87,7 +87,7 @@ flowchart TB
 从 [GitHub Releases](https://github.com/zzqDeco/knote/releases) 下载对应平台压缩包（`linux`/`darwin`/`windows`，`amd64`/`arm64`）和 `checksums.txt`：
 
 ```bash
-VERSION=v0.5.0
+VERSION=v0.6.0
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 TAR="knote_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -397,15 +397,16 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 
 ## 性能基准与当前边界
 
-在**阿里云 ECS（2 vCPU / 2 GiB RAM，Debian 13.6）** 同机部署真实 **OpenFGA `v1.15.1`**（`HIGHER_CONSISTENCY`，memory 存储）环境下，使用官方 Release 二进制包实测数据：
+在**阿里云 ECS（2 vCPU / 2 GiB RAM，Debian 13.6）** 同机部署真实 **OpenFGA `v1.15.1`**（`HIGHER_CONSISTENCY`，memory 存储）环境下，`v0.5.0` 与 `v0.6.0` 静态 `linux/amd64` 二进制同机 A/B 实测（单二进制体积由 `36.76 MiB` 降至 **`13.13 MiB`**，`-64.3%`）：
 
-| 语料规模 | 版本 | 构建耗时 | Reconcile 耗时 | 冷查询 | 无缓存热查询 P50 / P95 | 15s 缓存热查询 P50 / P95 | 内存 RSS（`knote` / OpenFGA） |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **120 篇文档**（606 资源 · 1,213 元组） | `v0.4.1` | 2056.4 ms | 274.4 ms | 1512.5 ms | 1025.3 / 1164.7 ms | — | 39.5 / 67.8 MB |
-| **120 篇文档**（606 资源 · 1,213 元组） | **`v0.5.0`** | **1801.6 ms** | **222.7 ms** | **714.6 ms** | **616.0 / 713.6 ms** | **24.1 / 28.1 ms** | 44.8 / 76.5 MB |
-| **600 篇文档**（3,006 资源 · 6,013 元组） | **`v0.5.0`** | 16986.6 ms | 2049.0 ms | 4919.1 ms | 4078.8 / 5532.6 ms | **39.5 / 73.4 ms** | 76.7 / 58.4 MB |
+| 语料规模 | 版本 | 冷查询 | 全量授权无缓存 P50 / P95（RPC 数） | 稀疏权限无缓存 P50 / P95（RPC 数） | 15s 缓存 P50 / P95 | 内存 RSS（`knote` / OpenFGA） |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **120 篇文档**（606 资源 · 1,213 元组 · 稀疏 5/120） | `v0.5.0` | 1335.1 ms | 720.6 / 825.0 ms (10) | 623.2 / 793.1 ms (9) | — | 41.1 / 74.5 MB |
+| **120 篇文档**（606 资源 · 1,213 元组 · 稀疏 5/120） | **`v0.6.0`** | **963.0 ms** | **331.5 / 514.0 ms (6)** | **87.0 / 99.2 ms (5 · 7.2x)** | — | **28.9 / 74.8 MB** |
+| **600 篇文档**（3,006 资源 · 6,013 元组 · 稀疏 10/600） | `v0.5.0` | 7158.2 ms | 3897.8 / 4611.7 ms (30) | 3821.7 / 4346.3 ms (29) | 39.4 / 52.6 ms | 72.8 / 56.6 MB |
+| **600 篇文档**（3,006 资源 · 6,013 元组 · 稀疏 10/600） | **`v0.6.0`** | **2626.1 ms** | **741.9 / 860.9 ms (6 · 5.3x)** | **263.1 / 363.7 ms (5 · 14.5x)** | **44.4 / 64.0 ms** | **63.7 / 55.5 MB** |
 
-*120 篇文档同语料下 30 次多用户并发查询（`alice`/`bob`/`charlie`，6 并发）实测 P50 = `68.6 ms`、P95 = `168.6 ms`。*
+*120 篇文档同语料下 30 次多用户并发查询（`alice`/`bob`/`charlie`，6 并发）从 `1074.9 / 4214.7 ms`（`v0.5.0`）提升至 **`646.5 / 1534.7 ms`**（`v0.6.0`）；端到端向量混检在真实 OpenFGA 上验证了改 1 篇文档增量复用（`reused=5, computed=2`）、零词汇重叠语义命中（`query_embed_calls=1`，`77.0 ms`）与跨主体严格隔离。*
 
 > [!NOTE]
 > **当前能力边界**
@@ -437,7 +438,7 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 - [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — 详细检索流水线、模块拓扑、架构决策记录与安全不变量
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC 权限模型定义
-- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.5.0`）
+- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.6.0`）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 主干分支开发、PR 门禁与发版流程
 - [`AGENTS.md`](AGENTS.md) — 工程约束与包依赖边界（由 `tests/boundary/boundary_test.go` 强制校验）
 

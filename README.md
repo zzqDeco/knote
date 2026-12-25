@@ -30,7 +30,7 @@ Most AI knowledge tools check permissions *after* vector/BM25 retrieval or trust
 
 ## Highlights
 
-| Pillar | Capabilities (`v0.5.0`) |
+| Pillar | Capabilities (`v0.6.0`) |
 | :--- | :--- |
 | **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), and audited `/v1/admin/{refresh,revoke}` |
 | **Pure-Go Hybrid Engine** | Pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), OpenFGA `StreamedListObjects` pre-ranking discovery pushdown (`> 50` objects/type), pre-built ASCII/CJK scoped BM25 inverted-index postings, optional offline `embeddings.jsonl` persistence (incremental digest reuse) + `knote serve` pre-filtered Vector RRF fusion, `15s` TTL `RetrieveEvidence` live-revalidation cache, and native Go `claim_bindings.jsonl` traversal |
@@ -53,8 +53,8 @@ flowchart TB
 
   subgraph Pipeline["Authorized Retrieval Pipeline (internal/knowledge/authorized)"]
     Discover["Paginated Discovery (<= 10,000 resources)"]
-    PreAuth["Parallel OpenFGA BatchCheck (size 512 · concurrency 4)"]
-    Engine["Pure-Go Scoped Engine (Pointer Cache · Inverted BM25 · Claim Traversal · 15s Live-Revalidated Cache)"]
+    PreAuth["StreamedListObjects Pushdown (>50/type) + Parallel BatchCheck"]
+    Engine["Pure-Go Scoped Engine (Pointer Cache · Inverted BM25 · Offline Embeddings RRF · Claim Traversal · 15s Cache)"]
     Evidence["Seed-Narrowed Supporting Chunks · Citation Verification · Anti-Oracle Errors"]
   end
 
@@ -87,7 +87,7 @@ Run an end-to-end permissioned MCP gateway locally in five minutes with zero Pyt
 Download your platform archive (`linux`/`darwin`/`windows`, `amd64`/`arm64`) and `checksums.txt` from [GitHub Releases](https://github.com/zzqDeco/knote/releases):
 
 ```bash
-VERSION=v0.5.0
+VERSION=v0.6.0
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 TAR="knote_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -397,15 +397,16 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 
 ## Benchmarks & Current Boundaries
 
-Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-located with live **OpenFGA `v1.15.1`** (`HIGHER_CONSISTENCY`, memory datastore) using published release binaries:
+Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-located with live **OpenFGA `v1.15.1`** (`HIGHER_CONSISTENCY`, memory datastore) comparing `v0.5.0` vs `v0.6.0` static `linux/amd64` binaries (`36.76 MiB` → **`13.13 MiB`**, `-64.3%`):
 
-| Corpus Scale | Release | Build | Reconcile | Cold Query | Warm Uncached P50 / P95 | 15s Cached P50 / P95 | RSS (`knote` / OpenFGA) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **120 docs** (606 resources · 1,213 tuples) | `v0.4.1` | 2056.4 ms | 274.4 ms | 1512.5 ms | 1025.3 / 1164.7 ms | — | 39.5 / 67.8 MB |
-| **120 docs** (606 resources · 1,213 tuples) | **`v0.5.0`** | **1801.6 ms** | **222.7 ms** | **714.6 ms** | **616.0 / 713.6 ms** | **24.1 / 28.1 ms** | 44.8 / 76.5 MB |
-| **600 docs** (3,006 resources · 6,013 tuples) | **`v0.5.0`** | 16986.6 ms | 2049.0 ms | 4919.1 ms | 4078.8 / 5532.6 ms | **39.5 / 73.4 ms** | 76.7 / 58.4 MB |
+| Corpus Scale | Release | Cold Query | Full Uncached P50 / P95 (RPCs) | Sparse ACL Uncached P50 / P95 (RPCs) | 15s Cached P50 / P95 | RSS (`knote` / OpenFGA) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **120 docs** (606 resources · 1,213 tuples · sparse 5/120) | `v0.5.0` | 1335.1 ms | 720.6 / 825.0 ms (10) | 623.2 / 793.1 ms (9) | — | 41.1 / 74.5 MB |
+| **120 docs** (606 resources · 1,213 tuples · sparse 5/120) | **`v0.6.0`** | **963.0 ms** | **331.5 / 514.0 ms (6)** | **87.0 / 99.2 ms (5 · 7.2x)** | — | **28.9 / 74.8 MB** |
+| **600 docs** (3,006 resources · 6,013 tuples · sparse 10/600) | `v0.5.0` | 7158.2 ms | 3897.8 / 4611.7 ms (30) | 3821.7 / 4346.3 ms (29) | 39.4 / 52.6 ms | 72.8 / 56.6 MB |
+| **600 docs** (3,006 resources · 6,013 tuples · sparse 10/600) | **`v0.6.0`** | **2626.1 ms** | **741.9 / 860.9 ms (6 · 5.3x)** | **263.1 / 363.7 ms (5 · 14.5x)** | **44.4 / 64.0 ms** | **63.7 / 55.5 MB** |
 
-*Same 120-doc A/B corpus also measured 30 concurrent multi-user requests (`alice`/`bob`/`charlie`, 6 workers) at `68.6 ms` P50 / `168.6 ms` P95.*
+*On the same 120-doc A/B corpus, 30 concurrent multi-user requests (`alice`/`bob`/`charlie`, 6 workers) improved from `1074.9 / 4214.7 ms` (`v0.5.0`) to **`646.5 / 1534.7 ms`** (`v0.6.0`). End-to-end semantic hybrid retrieval on live OpenFGA verified incremental digest reuse (`reused=5, computed=2` on a 1-doc edit), zero-lexical-overlap vector hits (`query_embed_calls=1`, `77.0 ms`), and strict cross-principal isolation.*
 
 > [!NOTE]
 > **Current Production Boundaries**
@@ -437,7 +438,7 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 - [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — Detailed pipeline internals, package topology, architecture decision records, and security invariants
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC model definition
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.5.0`)
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.6.0`)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Trunk-Based workflow, release cutting, and CI rules
 - [`AGENTS.md`](AGENTS.md) — Engineering invariants and package import boundaries (`tests/boundary/boundary_test.go`)
 

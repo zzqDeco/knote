@@ -11,7 +11,6 @@ import (
 
 func TestInterfaceCompileContracts(t *testing.T) {
 	var _ Workspace = noopWorkspace{}
-	var _ Sessions = noopSessions{}
 	var _ Versions = noopVersions{}
 }
 
@@ -45,12 +44,6 @@ func (noopWorkspace) ReadSummaries(context.Context) ([]protocol.Summary, error) 
 func (noopWorkspace) LoadQuestions(context.Context) ([]EvalQuestion, error)     { return nil, nil }
 func (noopWorkspace) WriteEval(context.Context, EvalReport) error               { return nil }
 func (noopWorkspace) EvalGate(context.Context) error                            { return nil }
-
-type noopSessions struct{}
-
-func (noopSessions) Append(context.Context, protocol.Event) error           { return nil }
-func (noopSessions) Load(context.Context, string) ([]protocol.Event, error) { return nil, nil }
-func (noopSessions) List(context.Context, int) ([]SessionSummary, error)    { return nil, nil }
 
 type noopVersions struct{}
 
