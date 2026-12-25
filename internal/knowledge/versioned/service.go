@@ -100,8 +100,10 @@ func renderBuildReport(m protocol.ArtifactManifest) string {
 }
 
 type chunk struct {
-	span [2]int
-	text string
+	span        [2]int
+	lineSpan    [2]int
+	headingPath string
+	text        string
 }
 
 func splitChunks(text string, limit int) []chunk {

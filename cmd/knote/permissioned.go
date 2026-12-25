@@ -52,7 +52,13 @@ func productionTraversalConfig() authorized.TraversalConfig {
 	return authorized.TraversalConfig{
 		Enabled:               true,
 		BatchCheckConcurrency: 4,
-		PredicateSources:      []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicatePartOf},
+		PredicateSources: []protocol.ClaimPredicateSourceKey{
+			protocol.ClaimPredicateDependsOn,
+			protocol.ClaimPredicateDerivedFrom,
+			protocol.ClaimPredicatePartOf,
+			protocol.ClaimPredicateRelatedTo,
+			protocol.ClaimPredicateSupports,
+		},
 		ResourceKinds: []protocol.GraphResourceKind{
 			protocol.GraphResourceClaim,
 			protocol.GraphResourceEntity,

@@ -24,11 +24,13 @@ type Document struct {
 }
 
 type Chunk struct {
-	ChunkID    string `json:"chunk_id"`
-	DocumentID string `json:"document_id"`
-	Span       [2]int `json:"span"`
-	Text       string `json:"text"`
-	Hash       string `json:"hash"`
+	ChunkID     string `json:"chunk_id"`
+	DocumentID  string `json:"document_id"`
+	Span        [2]int `json:"span"`
+	LineSpan    [2]int `json:"line_span,omitzero"`
+	HeadingPath string `json:"heading_path,omitempty"`
+	Text        string `json:"text"`
+	Hash        string `json:"hash"`
 }
 
 type Entity struct {

@@ -109,7 +109,8 @@ func reloadSelectedEvidenceItem(
 	selected protocol.EvidenceItem,
 ) (protocol.EvidenceItem, bool) {
 	if loaded.Resource != selected.Resource || loaded.Content != selected.Content ||
-		loaded.Derivation != selected.Derivation || loaded.Citation != selected.Citation {
+		loaded.Derivation != selected.Derivation || loaded.Citation != selected.Citation ||
+		loaded.Metadata != selected.Metadata {
 		return protocol.EvidenceItem{}, false
 	}
 	mode := selected.Derivation

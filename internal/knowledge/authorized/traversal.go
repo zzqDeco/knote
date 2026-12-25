@@ -1298,6 +1298,7 @@ func (s *Service) finalizeTraversalEvidence(
 	items []protocol.EvidenceItem,
 	groups []traversalTerminalGroup,
 	limit int,
+	pathPrefix string,
 	budget *traversalBudget,
 ) ([]protocol.EvidenceItem, []traversalPath, checkedEvidence, error) {
 	if len(items) == 0 || len(items) != len(groups) || limit < 1 || len(groups[0].paths) == 0 {
@@ -1372,7 +1373,9 @@ func (s *Service) finalizeTraversalEvidence(
 		}
 		for _, path := range group.paths {
 			consideredPaths++
-			if !itemAllowed || !traversalHandlesAllowed(path.resources, checks) {
+			if !itemAllowed ||
+				(pathPrefix != "" && !protocol.MatchesQueryPathPrefix(selectedItem.Metadata.SourcePath, pathPrefix)) ||
+				!traversalHandlesAllowed(path.resources, checks) {
 				continue
 			}
 			survivors = append(survivors, survivingTraversalItem{

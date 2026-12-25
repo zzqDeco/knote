@@ -902,3 +902,97 @@ func TestEvidencePackageSupportingEvidenceValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestEvidenceMetadataAndQueryScopingValidation(t *testing.T) {
+	validMeta := EvidenceMetadata{
+		SourcePath:  "sources/eng/architecture.md",
+		Title:       "Architecture",
+		HeadingPath: "Overview > Storage",
+		Span:        [2]int{12, 88},
+		LineSpan:    [2]int{3, 9},
+	}
+	if err := validMeta.Validate(); err != nil {
+		t.Fatalf("valid EvidenceMetadata failed: %v", err)
+	}
+	if err := (EvidenceMetadata{}).Validate(); err != nil {
+		t.Fatalf("zero EvidenceMetadata failed: %v", err)
+	}
+	badMetas := []EvidenceMetadata{
+		{Span: [2]int{-1, 10}},
+		{Span: [2]int{10, 5}},
+		{LineSpan: [2]int{0, 2}},
+		{LineSpan: [2]int{5, 3}},
+		{SourcePath: "sources/eng/doc.md\n"},
+	}
+	for i, meta := range badMetas {
+		if err := meta.Validate(); err == nil {
+			t.Fatalf("case %d: expected invalid EvidenceMetadata %+v to fail", i, meta)
+		}
+	}
+
+	auth := testAuthorizationContext()
+	validReq := QueryRequest{
+		Question:      "architecture",
+		Authorization: auth,
+		TopK:          5,
+		PathPrefix:    "eng/sub/",
+	}
+	if err := validReq.Validate(); err != nil {
+		t.Fatalf("valid scoped QueryRequest failed: %v", err)
+	}
+	for _, badTopK := range []int{-1, MaxQueryTopK + 1} {
+		req := validReq
+		req.TopK = badTopK
+		if err := req.Validate(); err == nil {
+			t.Fatalf("top_k=%d should fail validation", badTopK)
+		}
+	}
+	for _, badPrefix := range []string{"  ", " eng", "../secret", "/abs/path", "eng/../secret", "eng\\sub", "eng/\x00a"} {
+		req := validReq
+		req.PathPrefix = badPrefix
+		if err := req.Validate(); err == nil {
+			t.Fatalf("path_prefix=%q should fail validation", badPrefix)
+		}
+	}
+
+	normCases := []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"eng", "sources/eng"},
+		{"eng/", "sources/eng/"},
+		{"sources/eng/", "sources/eng/"},
+		{"sources/eng/architecture.md", "sources/eng/architecture.md"},
+		{"sources", "sources/"},
+		{"sources/", "sources/"},
+	}
+	for _, tc := range normCases {
+		got, err := NormalizeQueryPathPrefix(tc.raw)
+		if err != nil {
+			t.Fatalf("NormalizeQueryPathPrefix(%q) error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeQueryPathPrefix(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if !MatchesQueryPathPrefix("sources/eng/a.md", "sources/eng") {
+		t.Fatal("expected segment-prefix match for sources/eng/a.md")
+	}
+	if !MatchesQueryPathPrefix("sources/eng/a.md", "sources/eng/") {
+		t.Fatal("expected directory-prefix match for sources/eng/a.md")
+	}
+	if MatchesQueryPathPrefix("sources/eng", "sources/eng/") {
+		t.Fatal("directory-only prefix sources/eng/ must NOT match exact path sources/eng")
+	}
+	if !MatchesQueryPathPrefix("sources/eng/a.md", "sources/eng/a.md") {
+		t.Fatal("expected exact match for sources/eng/a.md")
+	}
+	if MatchesQueryPathPrefix("sources/eng2/a.md", "sources/eng") {
+		t.Fatal("sources/eng must NOT match sibling directory sources/eng2/a.md")
+	}
+	if MatchesQueryPathPrefix("sources/other.md", "sources/eng") {
+		t.Fatal("sources/eng must NOT match sources/other.md")
+	}
+}

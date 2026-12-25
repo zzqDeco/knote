@@ -97,6 +97,8 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	query := fs.String("query", "", "retrieval query")
 	fakeFlag := fs.Bool("fake", false, "run against built-in deterministic fake fixture")
 	includePaths := fs.Bool("include-paths", false, "include graph traversal paths")
+	topK := fs.Int("top-k", 0, "optional max number of primary evidence items (clamped to server limit)")
+	pathPrefix := fs.String("path-prefix", "", "optional workspace source path/folder prefix filter")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -107,6 +109,16 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(*query) == "" {
 		fmt.Fprintln(stderr, "--query is required")
 		return 2
+	}
+	if *topK < 0 || *topK > protocol.MaxQueryTopK {
+		fmt.Fprintf(stderr, "--top-k must be between 0 and %d\n", protocol.MaxQueryTopK)
+		return 2
+	}
+	if *pathPrefix != "" {
+		if _, err := protocol.NormalizeQueryPathPrefix(*pathPrefix); err != nil {
+			fmt.Fprintf(stderr, "invalid --path-prefix: %v\n", err)
+			return 2
+		}
 	}
 	workspace, err := filepath.Abs(*workspaceFlag)
 	if err != nil {
@@ -228,6 +240,8 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	res, err := authSvc.RetrieveEvidence(ctx, protocol.QueryRequest{
 		Question:      *query,
 		Authorization: authCtx,
+		TopK:          *topK,
+		PathPrefix:    *pathPrefix,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -253,12 +267,26 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "projection=%s items=%d\n", payload.ProjectionVersion, len(res.Evidence.Items))
 	for _, item := range res.Evidence.Items {
-		fmt.Fprintf(stdout, "[%s] (%s) %s\n", item.Citation.Handle, item.Resource.ResourceID, item.Content)
+		fmt.Fprintf(stdout, "[%s]%s (%s) %s\n", item.Citation.Handle, formatEvidenceSourceTag(item.Metadata), item.Resource.ResourceID, item.Content)
 	}
 	for _, item := range res.Evidence.SupportingEvidence {
-		fmt.Fprintf(stdout, "supporting [%s] (%s) %s\n", item.Citation.Handle, item.Resource.ResourceID, item.Content)
+		fmt.Fprintf(stdout, "supporting [%s]%s (%s) %s\n", item.Citation.Handle, formatEvidenceSourceTag(item.Metadata), item.Resource.ResourceID, item.Content)
 	}
 	return 0
+}
+
+func formatEvidenceSourceTag(meta protocol.EvidenceMetadata) string {
+	if meta.SourcePath == "" {
+		return ""
+	}
+	loc := meta.SourcePath
+	if meta.HeadingPath != "" {
+		loc += " § " + meta.HeadingPath
+	}
+	if meta.LineSpan[0] > 0 {
+		loc += fmt.Sprintf(" (L%d-L%d)", meta.LineSpan[0], meta.LineSpan[1])
+	}
+	return " [" + loc + "]"
 }
 
 const dryRunPlaceholderULID = "00000000000000000000000000"

@@ -173,14 +173,43 @@ func (l *BundleEvidenceLoader) Load(ctx context.Context, handles []protocol.Reso
 	return items, nil
 }
 
+// FilterHandlesByPathPrefix filters an already-authorized slice of resource
+// handles to those belonging to documents matching normalizedPrefix.
+func (l *BundleEvidenceLoader) FilterHandlesByPathPrefix(
+	ctx context.Context,
+	handles []protocol.ResourceHandle,
+	normalizedPrefix string,
+) ([]protocol.ResourceHandle, error) {
+	if normalizedPrefix == "" {
+		return handles, nil
+	}
+	index, err := l.loadIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]protocol.ResourceHandle, 0, len(handles))
+	for _, handle := range handles {
+		selected, ok := index.handles[handle.ResourceID]
+		if !ok || selected != handle {
+			return nil, fmt.Errorf("resource %s does not match the selected artifact handle", handle.ResourceID)
+		}
+		if protocol.MatchesQueryPathPrefix(index.sourcePathByResource[handle.ResourceID], normalizedPrefix) {
+			filtered = append(filtered, handle)
+		}
+	}
+	return filtered, nil
+}
+
 type selectedBundleIndex struct {
-	snapshot   repository.SelectedArtifactBundle
-	projection catalog.Projection
-	metadata   map[protocol.ResourceID]catalog.ResourceMetadata
-	handles    map[protocol.ResourceID]protocol.ResourceHandle
-	chunks     map[protocol.ResourceID]protocol.Chunk
-	entities   map[protocol.ResourceID]protocol.Entity
-	claims     map[protocol.ResourceID]protocol.Claim
+	snapshot             repository.SelectedArtifactBundle
+	projection           catalog.Projection
+	metadata             map[protocol.ResourceID]catalog.ResourceMetadata
+	handles              map[protocol.ResourceID]protocol.ResourceHandle
+	documents            map[protocol.ResourceID]protocol.Document
+	chunks               map[protocol.ResourceID]protocol.Chunk
+	entities             map[protocol.ResourceID]protocol.Entity
+	claims               map[protocol.ResourceID]protocol.Claim
+	sourcePathByResource map[protocol.ResourceID]string
 }
 
 func manifestFingerprint(manifest protocol.ArtifactBundleManifest) ([sha256.Size]byte, error) {
@@ -345,6 +374,9 @@ func buildSelectedBundleIndex(
 		index.handles[metadata.ResourceID] = handle
 	}
 	var err error
+	if index.documents, err = decodeResourceJSONL[protocol.Document](snapshot.Files["documents.jsonl"], func(item protocol.Document) string { return item.DocumentID }); err != nil {
+		return selectedBundleIndex{}, fmt.Errorf("decode selected artifact documents: %w", err)
+	}
 	if index.chunks, err = decodeResourceJSONL[protocol.Chunk](snapshot.Files["chunks.jsonl"], func(item protocol.Chunk) string { return item.ChunkID }); err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("decode selected artifact chunks: %w", err)
 	}
@@ -354,7 +386,50 @@ func buildSelectedBundleIndex(
 	if index.claims, err = decodeResourceJSONL[protocol.Claim](snapshot.Files["claims.jsonl"], func(item protocol.Claim) string { return item.ClaimID }); err != nil {
 		return selectedBundleIndex{}, fmt.Errorf("decode selected artifact claims: %w", err)
 	}
+	index.sourcePathByResource = make(map[protocol.ResourceID]string, len(index.handles))
+	for resourceID, handle := range index.handles {
+		if doc, ok := index.sourceDocumentFor(resourceID, handle); ok {
+			index.sourcePathByResource[resourceID] = doc.Path
+		}
+	}
 	return index, nil
+}
+
+func (i selectedBundleIndex) sourceDocumentFor(
+	resourceID protocol.ResourceID,
+	handle protocol.ResourceHandle,
+) (protocol.Document, bool) {
+	switch handle.Type {
+	case protocol.ResourceDocument:
+		doc, ok := i.documents[resourceID]
+		return doc, ok
+	case protocol.ResourceChunk:
+		doc, ok := i.documents[handle.AuthorizationResourceID]
+		return doc, ok
+	case protocol.ResourceEntity:
+		meta, ok := i.metadata[resourceID]
+		if !ok {
+			return protocol.Document{}, false
+		}
+		for _, depID := range meta.Dependencies {
+			if doc, ok := i.documents[depID]; ok {
+				return doc, true
+			}
+			if depMeta, ok := i.metadata[depID]; ok && depMeta.Type == protocol.ResourceChunk {
+				if doc, ok := i.documents[depMeta.AuthorizationResourceID]; ok {
+					return doc, true
+				}
+			}
+		}
+	case protocol.ResourceClaim:
+		meta, ok := i.metadata[resourceID]
+		if !ok || meta.ClaimRecord == nil {
+			return protocol.Document{}, false
+		}
+		doc, ok := i.documents[meta.ClaimRecord.SourceDocument.ResourceID]
+		return doc, ok
+	}
+	return protocol.Document{}, false
 }
 
 func selectedProjection(
@@ -389,10 +464,11 @@ func (i selectedBundleIndex) evidenceItem(resource protocol.ResourceHandle) (pro
 		return protocol.EvidenceItem{}, fmt.Errorf("resource %s is absent from the selected artifact projection", resource.ResourceID)
 	}
 	var (
-		content    string
-		derivation = protocol.DerivationAnySupport
-		supports   []protocol.ProvenanceSupport
-		err        error
+		content     string
+		derivation  = protocol.DerivationAnySupport
+		supports    []protocol.ProvenanceSupport
+		itemMeta    protocol.EvidenceMetadata
+		err         error
 	)
 	switch resource.Type {
 	case protocol.ResourceChunk:
@@ -406,6 +482,15 @@ func (i selectedBundleIndex) evidenceItem(resource protocol.ResourceHandle) (pro
 		}
 		content = chunk.Text
 		supports, err = i.supportsFromIDs("chunk", []string{chunk.DocumentID})
+		if doc, ok := i.documents[metadata.AuthorizationResourceID]; ok {
+			itemMeta = protocol.EvidenceMetadata{
+				SourcePath:  doc.Path,
+				Title:       doc.Title,
+				HeadingPath: chunk.HeadingPath,
+				Span:        chunk.Span,
+				LineSpan:    chunk.LineSpan,
+			}
+		}
 	case protocol.ResourceEntity:
 		entity, ok := i.entities[resource.ResourceID]
 		if !ok {
@@ -416,6 +501,17 @@ func (i selectedBundleIndex) evidenceItem(resource protocol.ResourceHandle) (pro
 		}
 		content = entity.Name
 		supports, err = i.supportsFromIDs("entity", entity.EvidenceChunkIDs)
+		if doc, ok := i.sourceDocumentFor(resource.ResourceID, resource); ok {
+			itemMeta.SourcePath = doc.Path
+			itemMeta.Title = doc.Title
+		}
+		if entity.Type == "Statement" && len(entity.EvidenceChunkIDs) == 1 {
+			if chunk, ok := i.chunks[protocol.ResourceID(entity.EvidenceChunkIDs[0])]; ok {
+				itemMeta.HeadingPath = chunk.HeadingPath
+				itemMeta.Span = chunk.Span
+				itemMeta.LineSpan = chunk.LineSpan
+			}
+		}
 	case protocol.ResourceClaim:
 		claim, ok := i.claims[resource.ResourceID]
 		if !ok {
@@ -430,6 +526,17 @@ func (i selectedBundleIndex) evidenceItem(resource protocol.ResourceHandle) (pro
 		content = claim.Text
 		derivation = metadata.ClaimRecord.Provenance.DerivationMode
 		supports, err = i.claimSupports(*metadata.ClaimRecord)
+		if doc, ok := i.documents[metadata.ClaimRecord.SourceDocument.ResourceID]; ok {
+			itemMeta.SourcePath = doc.Path
+			itemMeta.Title = doc.Title
+		}
+		if len(claim.EvidenceChunkIDs) == 1 {
+			if chunk, ok := i.chunks[protocol.ResourceID(claim.EvidenceChunkIDs[0])]; ok {
+				itemMeta.HeadingPath = chunk.HeadingPath
+				itemMeta.Span = chunk.Span
+				itemMeta.LineSpan = chunk.LineSpan
+			}
+		}
 	default:
 		return protocol.EvidenceItem{}, fmt.Errorf("resource %s has no loadable content in the selected artifact bundle", resource.ResourceID)
 	}
@@ -439,6 +546,7 @@ func (i selectedBundleIndex) evidenceItem(resource protocol.ResourceHandle) (pro
 	item := protocol.EvidenceItem{
 		Resource: resource, Content: content, Derivation: derivation, Supports: supports,
 		Citation: protocol.Citation{Handle: "artifact-" + string(resource.ResourceID), Resource: resource},
+		Metadata: itemMeta,
 	}
 	if err := protocol.ValidateProvenance(item.Derivation, item.Supports); err != nil {
 		return protocol.EvidenceItem{}, fmt.Errorf("resource %s provenance: %w", resource.ResourceID, err)

@@ -858,3 +858,66 @@ func TestGatewayJWKSAuthEndToEndIsolation(t *testing.T) {
 		t.Fatalf("bob via JWKS ES256 leaked alice canary: %s", bobRaw)
 	}
 }
+
+func TestGatewayRetrieveScopingAndMetadata(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	aliceToken := h.signToken("alice", "wm_alice")
+	bobToken := h.signToken("bob", "wm_bob")
+
+	// Valid scoped query with top_k & path_prefix returns populated citation metadata.
+	res, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{
+		"query":       "OpenFGA strict enforcement",
+		"top_k":       1,
+		"path_prefix": "sources/alice-only.md",
+	})
+	if rpcErr != nil || res["isError"] == true {
+		t.Fatalf("scoped retrieve failed: res=%+v err=%+v", res, rpcErr)
+	}
+	sc := res["structuredContent"].(map[string]any)
+	pkg := sc["evidence_package"].(map[string]any)
+	items := pkg["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("top_k=1 returned %d items, want 1", len(items))
+	}
+	meta := items[0].(map[string]any)["metadata"].(map[string]any)
+	if meta["source_path"] != "sources/alice-only.md" {
+		t.Fatalf("metadata.source_path = %v, want sources/alice-only.md", meta["source_path"])
+	}
+	if meta["title"] != "Alice Secret Plan" {
+		t.Fatalf("metadata.title = %v, want Alice Secret Plan", meta["title"])
+	}
+	if supports, ok := pkg["supporting_evidence"].([]any); ok && len(supports) > 0 {
+		supMeta := supports[0].(map[string]any)["metadata"].(map[string]any)
+		if supMeta["source_path"] != "sources/alice-only.md" {
+			t.Fatalf("supporting metadata.source_path = %v", supMeta["source_path"])
+		}
+		if supMeta["heading_path"] != "Alice Secret Plan" {
+			t.Fatalf("supporting metadata.heading_path = %v", supMeta["heading_path"])
+		}
+	}
+
+	// Bob scoping to Alice's unauthorized file fails closed with anti-oracle error.
+	bobRes, rpcErr := h.callTool(bobToken, "knote_retrieve_evidence", map[string]any{
+		"query":       "OpenFGA",
+		"path_prefix": "sources/alice-only.md",
+	})
+	if rpcErr != nil || bobRes["isError"] != true {
+		t.Fatalf("bob scoped retrieve on unauthorized path should fail closed: res=%+v err=%+v", bobRes, rpcErr)
+	}
+	bobErrText := bobRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if bobErrText != authorized.ErrProtectedContentUnavailable.Error() {
+		t.Fatalf("bob scoped error = %q, want %q", bobErrText, authorized.ErrProtectedContentUnavailable.Error())
+	}
+
+	// Invalid top_k and path traversal path_prefix return JSON-RPC -32602.
+	for _, badArgs := range []map[string]any{
+		{"query": "test", "top_k": -1},
+		{"query": "test", "top_k": protocol.MaxQueryTopK + 1},
+		{"query": "test", "path_prefix": "../secret"},
+	} {
+		_, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", badArgs)
+		if rpcErr == nil || rpcErr.Code != -32602 {
+			t.Fatalf("bad args %+v: rpcErr = %+v, want -32602", badArgs, rpcErr)
+		}
+	}
+}

@@ -121,18 +121,27 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 	}
 	snapshotDocuments := make([]catalog.SourceDocumentSnapshot, 0, len(loaded))
 	documentIDs := make(map[string]protocol.ResourceID, len(loaded))
+	documentEntityIDs := make(map[string]protocol.ResourceID, len(loaded))
 	for _, item := range loaded {
 		documentID, err := protocol.NewStableResourceID(scope.TenantID, scope.KnowledgeBaseID, protocol.ResourceDocument, item.source.Path)
 		if err != nil {
 			return repository.ArtifactSet{}, projectionBuild{}, err
 		}
+		documentEntityID, err := protocol.NewStableResourceID(
+			scope.TenantID, scope.KnowledgeBaseID, protocol.ResourceEntity, item.source.Path+"#entity:document",
+		)
+		if err != nil {
+			return repository.ArtifactSet{}, projectionBuild{}, err
+		}
 		documentIDs[item.source.Path] = documentID
+		documentEntityIDs[item.source.Path] = documentEntityID
 		snapshotDocuments = append(snapshotDocuments, catalog.SourceDocumentSnapshot{
 			SourceKey: item.source.Path, SourceVersion: snapshotVersion, ContentDigest: item.digest,
 			ACLVersion: aclVersion, AuthorizationObject: "document:" + string(documentID),
 			Sensitivity: catalog.SensitivityInternal, SecurityDomain: localSecurityDomain,
 		})
 	}
+	knownSourcePaths, uniqueBasenames := buildUniqueBasenameIndex(loaded)
 	snapshot, err := catalog.NewSourceSnapshot(scope, "workspace", snapshotVersion, localSecurityDomain, snapshotDocuments)
 	if err != nil {
 		return repository.ArtifactSet{}, projectionBuild{}, err
@@ -166,6 +175,7 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 	artifactSupportResources := make([]protocol.DerivedArtifactResourceIdentity, 0, len(loaded))
 	for _, source := range loaded {
 		documentID := documentIDs[source.source.Path]
+		parsedDoc := parseMarkdownDocument(string(source.data), source.source.Path, defaultMarkdownChunkLimit)
 		documentMetadata, err := catalog.NewResourceMetadata(
 			scope, protocol.ResourceDocument, source.source.Path, "document:"+string(documentID), documentID,
 			source.digest, versions("content_"+strings.TrimPrefix(string(source.digest), "sha256:")[:24]),
@@ -180,7 +190,7 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 		doc := protocol.Document{
 			DocumentID: string(documentID), Path: source.source.Path,
 			ContentHash: strings.TrimPrefix(string(source.digest), "sha256:")[:16],
-			Title:       titleFromContent(string(source.data)), Mtime: time.Unix(0, 0).UTC(),
+			Title:       parsedDoc.title, Mtime: time.Unix(0, 0).UTC(),
 		}
 		set.Documents = append(set.Documents, doc)
 		documentRef := catalog.DocumentVersionRef{
@@ -189,17 +199,12 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 			ProjectionVersion: documentMetadata.Versions.Projection,
 		}
 		documentEntityKey := source.source.Path + "#entity:document"
-		documentEntityID, err := protocol.NewStableResourceID(
-			scope.TenantID, scope.KnowledgeBaseID, protocol.ResourceEntity, documentEntityKey,
-		)
-		if err != nil {
-			return repository.ArtifactSet{}, projectionBuild{}, err
-		}
+		documentEntityID := documentEntityIDs[source.source.Path]
 		var chunks []chunk
 		if reused, ok := reusableChunks[source.source.Path]; ok && reused.digest == source.digest && len(reused.chunks) > 0 {
 			chunks = reused.chunks
 		} else {
-			chunks = splitChunks(string(source.data), 1000)
+			chunks = parsedDoc.chunks
 		}
 		evidenceChunkIDs := make([]string, 0, len(chunks))
 		entityDependencies := make([]protocol.ResourceID, 0, len(chunks))
@@ -225,6 +230,7 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 			entityDependencies = append(entityDependencies, chunkID)
 			item := protocol.Chunk{
 				ChunkID: string(chunkID), DocumentID: string(documentID), Span: chunk.span,
+				LineSpan: chunk.lineSpan, HeadingPath: chunk.headingPath,
 				Text: chunk.text, Hash: strings.TrimPrefix(string(chunkDigest), "sha256:")[:16],
 			}
 			set.Chunks = append(set.Chunks, item)
@@ -240,7 +246,7 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 			}
 			chunkEntityMetadata, err := catalog.NewResourceMetadata(
 				scope, protocol.ResourceEntity, chunkEntityKey, "entity:"+string(chunkEntityID), chunkEntityID,
-				protocol.NewContentDigest(claimText), versions("content_"+fullHash([]byte(claimText))[:24]),
+				chunkDigest, versions("content_"+strings.TrimPrefix(string(chunkDigest), "sha256:")[:24]),
 				catalog.SensitivityInternal, localSecurityDomain,
 			)
 			if err != nil {
@@ -249,7 +255,7 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 			chunkEntityMetadata.Dependencies = []protocol.ResourceID{chunkID}
 			resources = append(resources, chunkEntityMetadata)
 			set.Entities = append(set.Entities, protocol.Entity{
-				EntityID: string(chunkEntityID), Name: claimText, Type: "Statement",
+				EntityID: string(chunkEntityID), Name: item.Text, Type: "Statement",
 				Aliases: []string{chunkKey}, EvidenceChunkIDs: []string{item.ChunkID},
 			})
 
@@ -294,6 +300,74 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 				ClaimID: string(claimID), Text: claimText, Confidence: "medium",
 				EvidenceChunkIDs: []string{item.ChunkID},
 			})
+
+			// Emit deterministic cross-document Claim and Relation edges from
+			// Markdown links, WikiLinks, and frontmatter typed relations.
+			crossLinks := collectChunkCrossDocLinks(
+				source.source.Path, parsedDoc.frontmatter, item.Text,
+				knownSourcePaths, uniqueBasenames,
+			)
+			for _, link := range crossLinks {
+				targetEntityID, ok := documentEntityIDs[link.targetPath]
+				if !ok || targetEntityID == documentEntityID {
+					continue
+				}
+				predKey, err := protocol.NewClaimPredicateKey(string(link.predicate))
+				if err != nil {
+					return repository.ArtifactSet{}, projectionBuild{}, err
+				}
+				linkClaimKey := fmt.Sprintf("%s#claim:%s:%s", chunkKey, link.predicate, link.targetPath)
+				linkClaimID, err := protocol.NewStableResourceID(
+					scope.TenantID, scope.KnowledgeBaseID, protocol.ResourceClaim, linkClaimKey,
+				)
+				if err != nil {
+					return repository.ArtifactSet{}, projectionBuild{}, err
+				}
+				linkClaimText := fmt.Sprintf("%s %s %s", doc.Path, link.predicate, link.targetPath)
+				linkClaimMetadata, err := catalog.NewResourceMetadata(
+					scope, protocol.ResourceClaim, linkClaimKey, "claim:"+string(linkClaimID), linkClaimID,
+					protocol.NewContentDigest(linkClaimText), versions("content_"+fullHash([]byte(linkClaimText))[:24]),
+					catalog.SensitivityInternal, localSecurityDomain,
+				)
+				if err != nil {
+					return repository.ArtifactSet{}, projectionBuild{}, err
+				}
+				linkClaimMetadata.Dependencies = []protocol.ResourceID{
+					documentID, chunkID, chunkEntityID, targetEntityID,
+				}
+				sort.Slice(linkClaimMetadata.Dependencies, func(i, j int) bool {
+					return linkClaimMetadata.Dependencies[i] < linkClaimMetadata.Dependencies[j]
+				})
+				linkClaimMetadata.ClaimRecord = &catalog.ClaimProjectionRecord{
+					BindingState:      catalog.ClaimBindingSourceBacked,
+					SubjectResourceID: chunkEntityID,
+					PredicateKey:      predKey,
+					ObjectResourceID:  targetEntityID,
+					SourceDocument:    documentRef,
+					Provenance: catalog.Provenance{
+						DerivationMode: protocol.DerivationAnySupport,
+						Supports: []catalog.Support{{
+							SupportID: "support-" + string(chunkID), Complete: true,
+							Evidence: []catalog.EvidenceRef{{
+								ResourceID: chunkID, Type: protocol.ResourceChunk,
+								Versions: chunkMetadata.Versions, Document: documentRef,
+							}},
+						}},
+					},
+				}
+				resources = append(resources, linkClaimMetadata)
+				set.Claims = append(set.Claims, protocol.Claim{
+					ClaimID: string(linkClaimID), Text: linkClaimText, Confidence: "high",
+					EvidenceChunkIDs: []string{item.ChunkID},
+				})
+				set.Relations = append(set.Relations, protocol.Relation{
+					RelationID:       string(linkClaimID),
+					SubjectID:        string(chunkEntityID),
+					Predicate:        string(link.predicate),
+					ObjectID:         string(targetEntityID),
+					EvidenceChunkIDs: []string{item.ChunkID},
+				})
+			}
 		}
 		sort.Strings(evidenceChunkIDs)
 		sort.Slice(entityDependencies, func(i, j int) bool { return entityDependencies[i] < entityDependencies[j] })
@@ -344,6 +418,7 @@ func (s service) prepareArtifactProjection(ctx context.Context) (repository.Arti
 	}
 	artifactMetadata.DerivedArtifactSecurity = &artifactSecurity
 	resources = append(resources, artifactMetadata)
+	sort.Slice(set.Relations, func(i, j int) bool { return set.Relations[i].RelationID < set.Relations[j].RelationID })
 	sort.Slice(resources, func(i, j int) bool { return resources[i].ResourceID < resources[j].ResourceID })
 
 	set.Summaries = []protocol.Summary{{
@@ -589,7 +664,7 @@ func nativeBuildConfigVersion(namespace string, embeddingModel string) (string, 
 		Namespace      string `json:"namespace"`
 		EmbeddingModel string `json:"embedding_model,omitempty"`
 	}{
-		Schema:         "native-build-config-v1",
+		Schema:         "native-build-config-v2",
 		Namespace:      namespace,
 		EmbeddingModel: embeddingModel,
 	}
@@ -809,9 +884,14 @@ func (s service) loadReusableDocumentChunks(ctx context.Context, scope catalog.S
 		if item.Span[0] < 0 || item.Span[1] <= item.Span[0] || item.Span[1]-item.Span[0] != len(item.Text) {
 			return nil
 		}
+		if item.LineSpan[0] < 1 || item.LineSpan[1] < item.LineSpan[0] {
+			return nil
+		}
 		byDocID[item.DocumentID] = append(byDocID[item.DocumentID], chunk{
-			span: item.Span,
-			text: item.Text,
+			span:        item.Span,
+			lineSpan:    item.LineSpan,
+			headingPath: item.HeadingPath,
+			text:        item.Text,
 		})
 	}
 	out := make(map[string]reusableDocChunks, len(byDocID))
@@ -821,13 +901,13 @@ func (s service) loadReusableDocumentChunks(ctx context.Context, scope catalog.S
 		}
 		sort.Slice(items, func(i, j int) bool { return items[i].span[0] < items[j].span[0] })
 		valid := true
-		expectedStart := 0
+		prevEnd := 0
 		for _, item := range items {
-			if item.span[0] != expectedStart {
+			if item.span[0] < prevEnd {
 				valid = false
 				break
 			}
-			expectedStart = item.span[1]
+			prevEnd = item.span[1]
 		}
 		if !valid {
 			continue

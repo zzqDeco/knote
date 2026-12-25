@@ -188,12 +188,13 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 		}
 	}
 	cacheEpoch := s.cache.currentEpoch()
+	effectiveLimit := s.effectiveEvidenceLimit(request.TopK)
 	useEvidenceCache := s.cache != nil && s.evidenceCacheTTL > 0
 	var cacheKey queryCacheKey
 	if useEvidenceCache {
 		cacheKey = newQueryCacheKey(
 			request, s.retrieverVersion,
-			s.retrieveLimit, s.evidenceLimit,
+			s.retrieveLimit, effectiveLimit,
 			s.traversalDigest,
 		)
 		if snapshot, ok := s.cache.getEvidence(cacheKey, s.now().UTC()); ok {
@@ -259,15 +260,48 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 	return result, nil
 }
 
+// ResourcePathMatcher is an optional EvidenceLoader extension used to narrow
+// already-authorized resource handles by a normalized workspace path prefix
+// before relevance ranking.
+type ResourcePathMatcher interface {
+	FilterHandlesByPathPrefix(ctx context.Context, handles []protocol.ResourceHandle, normalizedPrefix string) ([]protocol.ResourceHandle, error)
+}
+
+func (s *Service) effectiveEvidenceLimit(topK int) int {
+	if topK > 0 && topK < s.evidenceLimit {
+		return topK
+	}
+	return s.evidenceLimit
+}
+
 func (s *Service) resolveAuthorizedEvidence(
 	queryContext context.Context,
 	request protocol.QueryRequest,
 	budget *traversalBudget,
 ) (resolvedAuthorizedEvidence, error) {
 	authorization := request.Authorization
+	effectiveLimit := s.effectiveEvidenceLimit(request.TopK)
+	pathPrefix, err := protocol.NormalizeQueryPathPrefix(request.PathPrefix)
+	if err != nil {
+		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query path_prefix: %w", err)
+	}
 	allowedResources, err := s.discoverAuthorizedResources(queryContext, authorization, budget)
 	if err != nil {
 		return resolvedAuthorizedEvidence{}, err
+	}
+	if pathPrefix != "" {
+		if matcher, ok := s.loader.(ResourcePathMatcher); ok {
+			allowedResources, err = matcher.FilterHandlesByPathPrefix(queryContext, allowedResources, pathPrefix)
+			if err != nil {
+				if budget != nil {
+					return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
+				}
+				return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query path filter: %w", err)
+			}
+			if len(allowedResources) == 0 {
+				return resolvedAuthorizedEvidence{}, errNoEvidence
+			}
+		}
 	}
 	retrieveRequest := primitive.RetrieveRequest{
 		Authorization:    authorization,
@@ -313,8 +347,12 @@ func (s *Service) resolveAuthorizedEvidence(
 		// Discovery authorized every exact resource before the provider ranked
 		// it, and RetrieveResult.ValidateFor proved the provider stayed inside
 		// that scope. The final evidence check below remains the live revocation
-		// gate immediately before generation or evidence return.
-		selected = appendCandidates(nil, retrieved.Candidates, s.evidenceLimit)
+		// gate immediately before evidence return.
+		candidateLimit := effectiveLimit
+		if pathPrefix != "" && len(retrieved.Candidates) > candidateLimit {
+			candidateLimit = len(retrieved.Candidates)
+		}
+		selected = appendCandidates(nil, retrieved.Candidates, candidateLimit)
 	}
 	if len(selected) == 0 {
 		return resolvedAuthorizedEvidence{}, errNoEvidence
@@ -344,13 +382,13 @@ func (s *Service) resolveAuthorizedEvidence(
 	var checked checkedEvidence
 	if s.traversal.enabled {
 		items, traversalPaths, checked, err = s.finalizeTraversalEvidence(
-			queryContext, authorization, items, traversalGroups, s.evidenceLimit, budget,
+			queryContext, authorization, items, traversalGroups, effectiveLimit, pathPrefix, budget,
 		)
 		if err == nil {
 			budget.setCompletePaths(len(items))
 		}
 	} else {
-		items, checked, err = s.checkEvidence(queryContext, authorization, "f", items)
+		items, checked, err = s.checkEvidenceWithScope(queryContext, authorization, "f", items, effectiveLimit, pathPrefix)
 	}
 	if err != nil {
 		if errors.Is(err, errNoEvidence) {
@@ -1199,11 +1237,13 @@ func (s *Service) checkCachedDecisionBindings(
 	return bindings, nil
 }
 
-func (s *Service) checkEvidence(
+func (s *Service) checkEvidenceWithScope(
 	ctx context.Context,
 	authorization protocol.AuthorizationContext,
 	stage string,
 	items []protocol.EvidenceItem,
+	limit int,
+	pathPrefix string,
 ) ([]protocol.EvidenceItem, checkedEvidence, error) {
 	handles, _, _, err := collectEvidenceHandles(authorization, items)
 	if err != nil {
@@ -1214,6 +1254,18 @@ func (s *Service) checkEvidence(
 		return nil, checkedEvidence{}, err
 	}
 	selected := selectAuthorizedEvidenceItems(items, objects)
+	if pathPrefix != "" {
+		filtered := make([]protocol.EvidenceItem, 0, len(selected))
+		for _, item := range selected {
+			if protocol.MatchesQueryPathPrefix(item.Metadata.SourcePath, pathPrefix) {
+				filtered = append(filtered, item)
+			}
+		}
+		selected = filtered
+	}
+	if limit > 0 && len(selected) > limit {
+		selected = selected[:limit]
+	}
 	if len(selected) == 0 {
 		return nil, checkedEvidence{}, errNoEvidence
 	}
