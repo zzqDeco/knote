@@ -466,6 +466,7 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "http://127.0.0.1:8090", "knote serve base URL")
 	resourcesRaw := fs.String("resource", "", "comma-separated resource_ids to revoke")
+	sourcesRaw := fs.String("source", "", "comma-separated source file paths or folder prefixes to revoke")
 	retire := fs.Bool("retire", false, "globally retire resources in addition to cache epoch invalidation")
 	refresh := fs.Bool("refresh", false, "trigger /v1/admin/refresh instead of /v1/admin/revoke")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -506,16 +507,31 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 			}
 			resourceIDs = append(resourceIDs, id)
 		}
-		if len(resourceIDs) == 0 {
-			fmt.Fprintln(stderr, "--resource is required unless --refresh is set")
+		var sourcePaths []string
+		for _, part := range strings.Split(*sourcesRaw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			normalized, err := protocol.NormalizeQueryPathPrefix(trimmed)
+			if err != nil {
+				fmt.Fprintf(stderr, "invalid source path %q: %v\n", trimmed, err)
+				return 2
+			}
+			sourcePaths = append(sourcePaths, normalized)
+		}
+		if len(resourceIDs) == 0 && len(sourcePaths) == 0 {
+			fmt.Fprintln(stderr, "--resource or --source is required unless --refresh is set")
 			return 2
 		}
 		targetURL = baseURL + "/v1/admin/revoke"
 		bodyBytes, err = json.Marshal(struct {
-			ResourceIDs []protocol.ResourceID `json:"resource_ids"`
+			ResourceIDs []protocol.ResourceID `json:"resource_ids,omitempty"`
+			SourcePaths []string              `json:"source_paths,omitempty"`
 			Retire      bool                  `json:"retire,omitempty"`
 		}{
 			ResourceIDs: resourceIDs,
+			SourcePaths: sourcePaths,
 			Retire:      *retire,
 		})
 		if err != nil {

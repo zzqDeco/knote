@@ -405,3 +405,114 @@ tests:
         object: claim:cross-tenant
         assertions:
           can_view: false
+
+  - name: nested-folder-inheritance-isolation-and-restriction
+    tuples:
+      - user: user:alice
+        relation: member
+        object: organization:acme
+      - user: user:bob
+        relation: member
+        object: organization:acme
+      - user: user:erin
+        relation: member
+        object: organization:acme
+      - user: user:mallory
+        relation: member
+        object: organization:other
+      - user: organization:acme
+        relation: organization
+        object: knowledge_base:kb
+      - user: user:erin
+        relation: editor
+        object: knowledge_base:kb
+      - user: organization:acme
+        relation: organization
+        object: folder:kb/eng
+      - user: knowledge_base:kb
+        relation: parent
+        object: folder:kb/eng
+      - user: user:alice
+        relation: viewer
+        object: folder:kb/eng
+      - user: organization:acme
+        relation: organization
+        object: folder:kb/eng/rfcs
+      - user: folder:kb/eng
+        relation: parent
+        object: folder:kb/eng/rfcs
+      - user: organization:acme
+        relation: organization
+        object: folder:kb/eng/restricted
+      - user: folder:kb/eng
+        relation: parent
+        object: folder:kb/eng/restricted
+      - user: user:*
+        relation: restricted
+        object: folder:kb/eng/restricted
+      - user: user:bob
+        relation: viewer
+        object: folder:kb/eng/restricted
+      - user: organization:acme
+        relation: organization
+        object: folder:kb/hr
+      - user: knowledge_base:kb
+        relation: parent
+        object: folder:kb/hr
+      - user: organization:acme
+        relation: organization
+        object: document:rfc-1
+      - user: folder:kb/eng/rfcs
+        relation: parent
+        object: document:rfc-1
+      - user: organization:acme
+        relation: organization
+        object: document:secret-plan
+      - user: folder:kb/eng/restricted
+        relation: parent
+        object: document:secret-plan
+      - user: organization:acme
+        relation: organization
+        object: document:hr-policy
+      - user: folder:kb/hr
+        relation: parent
+        object: document:hr-policy
+      - user: user:mallory
+        relation: viewer
+        object: folder:kb/eng
+    check:
+      - user: user:alice
+        object: document:rfc-1
+        assertions:
+          can_view: true
+          can_edit: false
+      - user: user:erin
+        object: document:rfc-1
+        assertions:
+          can_view: true
+          can_edit: true
+      - user: user:alice
+        object: document:hr-policy
+        assertions:
+          can_view: false
+          can_edit: false
+      - user: user:alice
+        object: document:secret-plan
+        assertions:
+          can_view: false
+          can_edit: false
+      - user: user:erin
+        object: document:secret-plan
+        assertions:
+          can_view: false
+          can_edit: false
+      - user: user:bob
+        object: document:secret-plan
+        assertions:
+          can_view: true
+          can_edit: false
+      - user: user:mallory
+        object: document:rfc-1
+        assertions:
+          can_view: false
+          can_edit: false

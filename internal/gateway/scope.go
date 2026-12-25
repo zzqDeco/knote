@@ -21,6 +21,13 @@ type ScopeProvider interface {
 	CurrentAuthorizationScope(ctx context.Context) (authorized.ArtifactAuthorizationScope, error)
 }
 
+// RevocationPathResolver is optionally implemented by ScopeProvider (such as
+// *authorized.BundleEvidenceLoader) to expand workspace source file paths or
+// folder prefixes into serving resource IDs for revocation/retirement.
+type RevocationPathResolver interface {
+	ResolveRevocationTargets(ctx context.Context, sourcePaths []string) ([]protocol.ResourceID, error)
+}
+
 // ScopeManagerOptions configures the server-side authorization scope, revision,
 // and revocation coordinator.
 type ScopeManagerOptions struct {
@@ -319,6 +326,33 @@ func (m *ScopeManager) RefreshScope(ctx context.Context) (ScopeStatus, error) {
 		Backend:              m.backendName,
 		ScopeInSync:          true,
 	}, nil
+}
+
+// RevokeTargets resolves any workspace source file or folder prefixes into
+// serving resource IDs, merges them with explicit resourceIDs, and applies
+// epoch revocation/retirement fail-closed.
+func (m *ScopeManager) RevokeTargets(
+	ctx context.Context,
+	resourceIDs []protocol.ResourceID,
+	sourcePaths []string,
+	retire bool,
+) (RevokeResult, error) {
+	if m == nil || m.publisher == nil || m.lifecycle == nil || m.cache == nil || ctx == nil {
+		return RevokeResult{}, fmt.Errorf("scope manager is unavailable")
+	}
+	merged := append([]protocol.ResourceID(nil), resourceIDs...)
+	if len(sourcePaths) > 0 {
+		resolver, ok := m.scopeProvider.(RevocationPathResolver)
+		if !ok {
+			return RevokeResult{}, fmt.Errorf("%w: source_paths revocation is unsupported by scope provider", authz.ErrInvalidRequest)
+		}
+		resolved, err := resolver.ResolveRevocationTargets(ctx, sourcePaths)
+		if err != nil {
+			return RevokeResult{}, fmt.Errorf("%w: %v", authz.ErrInvalidRequest, err)
+		}
+		merged = append(merged, resolved...)
+	}
+	return m.Revoke(ctx, merged, retire)
 }
 
 // Revoke handles live ACL revocation or emergency global resource retirement.

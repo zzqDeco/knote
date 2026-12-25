@@ -33,9 +33,9 @@ Most AI knowledge tools check permissions *after* vector/BM25 retrieval or trust
 | Pillar | Capabilities (`v0.7.0`) |
 | :--- | :--- |
 | **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), content-free Prometheus `GET /metrics` (`KNOTE_METRICS_TOKEN`), audited `/v1/admin/{refresh,revoke}`, and minimal distroless `Dockerfile` / `docker-compose.yml` |
-| **Pure-Go Hybrid Engine** | Pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), OpenFGA `StreamedListObjects` pre-ranking discovery pushdown (`> 50` objects/type), pre-built ASCII/CJK scoped BM25 inverted-index postings, optional offline `embeddings.jsonl` persistence (incremental digest reuse) + `knote serve` pre-filtered Vector RRF fusion, `15s` TTL `RetrieveEvidence` live-revalidation cache, and native Go `claim_bindings.jsonl` traversal |
-| **Structural ReBAC Sync** | Two-plane [OpenFGA 1.1 schema](internal/authz/model/authorization.fga) (`organization`, `knowledge_base`, `document`, `entity`, `claim`); `knote reconcile` persists atomic delta state (`.knote/openfga_structural_state.json`) to apply real structural writes & deletions without ever touching human/IdP ACLs (`member`, `viewer`, `editor`, `restricted`) |
-| **Lifecycle & CLI Control** | Immutable content-addressed bundles under `artifacts/current.json` with lock-serialized bundle GC (`--retain-bundles`), hot bundle reload via `/v1/admin/refresh`, headless `knote retrieve`, closed-schema content-free JSONL telemetry & admin audit logs, and an ultra-lean binary with only three direct Go dependencies (`openfga/go-sdk`, `yaml.v3`, `golang.org/x/sys`) |
+| **Pure-Go Hybrid Engine** | Structure-aware Markdown compiler (YAML frontmatter, heading hierarchy, code-fence protection, exact byte/line spans, full-chunk `Statement` indexing, cross-doc Markdown/WikiLink `Claim` & `Relation` graph), pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), OpenFGA `StreamedListObjects` pre-ranking discovery pushdown (`> 50` objects/type), pre-built ASCII/CJK scoped BM25 inverted-index postings, optional offline `embeddings.jsonl` persistence (incremental digest reuse) + `knote serve` pre-filtered Vector RRF fusion, `15s` TTL `RetrieveEvidence` live-revalidation cache, human-readable `EvidenceMetadata` citations, anti-oracle `top_k` / `path_prefix` scoping, and native Go multi-predicate `claim_bindings.jsonl` traversal (`depends_on`, `derived_from`, `part_of`, `related_to`, `supports`) |
+| **Folder ReBAC & Declarative ACL** | Two-plane [OpenFGA 1.1 schema](internal/authz/model/authorization.fga) (`organization`, `knowledge_base`, recursive `folder`, `document`, `entity`, `claim`); `knote reconcile` syncs structural edges (`organization`, `parent`, `source_document`, `subject`, `object`) via `.knote/openfga_structural_state.json`, while `knote acl` compiles and delta-syncs declarative `.knote/acl.yaml` grants (`member`, `viewer`, `editor`, `restricted`) via `.knote/openfga_acl_state.json` without ever touching structural edges |
+| **Lifecycle & CLI Control** | Immutable content-addressed bundles under `artifacts/current.json` with lock-serialized bundle GC (`--retain-bundles`), hot bundle reload via `/v1/admin/refresh`, resource & folder/source-path revocation (`knote revoke --source ...`), headless `knote retrieve`, closed-schema content-free JSONL telemetry & admin audit logs, and an ultra-lean binary with only three direct Go dependencies (`openfga/go-sdk`, `yaml.v3`, `golang.org/x/sys`) |
 
 ---
 
@@ -165,18 +165,21 @@ Preview or apply structural tuples (`organization`, `knowledge_base`, `document`
 ./bin/knote reconcile --workspace ./my-kb --org acme --json
 ```
 
-Now grant a user (`alice`) membership and read access. **`knote reconcile` manages structural edges only** and never touches human/IdP grants (`member`, `viewer`, `editor`, `restricted`) — without at least one subject ACL tuple, queries fail closed and return `protected content is unavailable`:
+Now grant a user (`alice`) membership and read access. **`knote reconcile` manages structural edges only** (`organization`, `knowledge_base`, `folder`, `document`, `entity`, `claim`) and never touches human/IdP grants (`member`, `viewer`, `editor`, `restricted`) — manage grants either via declarative `.knote/acl.yaml` (`knote acl`) or directly via OpenFGA CLI/IdP:
 
 ```bash
-GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 tuple write \
-  --api-url "$KNOTE_OPENFGA_ENDPOINT" --api-token "$KNOTE_OPENFGA_API_TOKEN" \
-  --store-id "$KNOTE_OPENFGA_STORE_ID" --model-id "$KNOTE_OPENFGA_MODEL_ID" \
-  user:alice member organization:acme
+cat <<'EOF' > ./my-kb/.knote/acl.yaml
+version: 1
+organization: acme
+members:
+  - user:alice
+knowledge_base:
+  viewers:
+    - user:alice
+EOF
 
-GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 tuple write \
-  --api-url "$KNOTE_OPENFGA_ENDPOINT" --api-token "$KNOTE_OPENFGA_API_TOKEN" \
-  --store-id "$KNOTE_OPENFGA_STORE_ID" --model-id "$KNOTE_OPENFGA_MODEL_ID" \
-  user:alice viewer knowledge_base:KnoteKB
+# Sync declarative ACL grants (persists .knote/openfga_acl_state.json for future delta deletes)
+./bin/knote acl --workspace ./my-kb --json
 ```
 
 ### 4. Start the Online MCP Gateway (`knote serve`)
@@ -274,12 +277,12 @@ Configure MCP hosts (Claude Code / Cursor / Codex):
 ### 6. Live Revocation, Hot Reload & Headless CLI
 
 ```bash
-# Headless authorized retrieval (CLI script / CI)
+# Headless authorized retrieval (CLI script / CI, with optional --top-k and --path-prefix)
 KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alice_v1 \
-  ./bin/knote retrieve --workspace ./my-kb --query "zero-trust" --include-paths --json
+  ./bin/knote retrieve --workspace ./my-kb --query "zero-trust" --top-k 5 --path-prefix handbook.md --include-paths --json
 
-# Immediate cache-epoch revocation (add --retire to globally retire a resource)
-./bin/knote revoke --endpoint http://127.0.0.1:8090 --resource res_0123... --json
+# Immediate cache-epoch revocation by resource ID or workspace source/folder path (add --retire to globally retire)
+./bin/knote revoke --endpoint http://127.0.0.1:8090 --source sources/handbook.md --json
 
 # Hot reload after rebuilding & reconciling a new bundle (zero downtime)
 ./bin/knote revoke --endpoint http://127.0.0.1:8090 --refresh --json
@@ -298,14 +301,14 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | `GET /healthz` | None (content-free) | Returns `200` (`status`, `backend`, `projection_ready`) or `503` if selected bundle scope is out of sync |
 | `GET /metrics` | Optional `KNOTE_METRICS_TOKEN` Bearer | Content-free, bounded-cardinality Prometheus `0.0.4` metrics (HTTP/MCP/tool/admin latency & counters, scope epochs, OpenFGA BatchCheck counts); disable with `--enable-metrics=false` |
 | `POST /mcp` | Bearer JWT (`HS256` or `JWKS`) | Streamable HTTP MCP endpoint; enforces `--allowed-origins` (`403`), concurrency cap (`503`), per-principal rate limit (`429` + `Retry-After`), auth (`401`), method check (`405`), and strict JSON decoding (`-32602` on unknown/smuggled fields) |
-| `POST /v1/admin/revoke` | `KNOTE_ADMIN_TOKEN` Bearer | Rotates cache epoch / invalidates `{resource_ids, retire}` and optionally emits content-free audit JSONL |
+| `POST /v1/admin/revoke` | `KNOTE_ADMIN_TOKEN` Bearer | Rotates cache epoch / invalidates `{resource_ids, source_paths, retire}` (expanding folder/file `source_paths` to all dependent resources) and optionally emits content-free audit JSONL |
 | `POST /v1/admin/refresh` | `KNOTE_ADMIN_TOKEN` Bearer | Atomically reloads selected bundle projection & rotates epoch without restarting the server |
 
 ### MCP Tools Contract (`additionalProperties: false`)
 
 | Tool | Input Schema | Behavior |
 | :--- | :--- | :--- |
-| `knote_retrieve_evidence` | `query` (string, minLength `1`, **required**), `include_paths` (boolean, optional) | Runs pre-ranked OpenFGA discovery + scoped retrieval + live Claim traversal; returns `mode: "evidence_only"`, `evidence_package.items`, seed-narrowed `supporting_evidence` chunks, and optional entity-claim `paths` |
+| `knote_retrieve_evidence` | `query` (string, minLength `1`, **required**), `include_paths` (boolean, optional), `top_k` (integer `1..100`, optional), `path_prefix` (string workspace-relative path/folder, optional) | Runs pre-ranked OpenFGA discovery + anti-oracle `path_prefix` scoping + scoped retrieval + live Claim traversal; returns `mode: "evidence_only"`, `evidence_package.items` with `metadata` (`source_path`, `title`, `heading_path`, `span`, `line_span`), seed-narrowed `supporting_evidence` chunks, and optional entity-claim `paths` |
 | `knote_open_citation` | `evidence_package` (object, **required**), `citation_handle` (string, minLength `1`, **required**) | Verifies digest/watermark binding and re-checks OpenFGA live before returning full item or chunk excerpt; returns `"citation is unavailable"` on denial |
 | `knote_read_derived_artifact` | `resource` (object `ResourceHandle`, **required**) | Verifies derived bundle summary provenance and live support boundary permissions |
 | `knote_scope_status` | `{}` (empty object) | Returns content-free scope metadata (`store_id`, `authorization_model_id`, `projection_version`, `revision_epoch`, `cache_epoch`, `scope_in_sync`) |
@@ -400,9 +403,10 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 | :--- | :--- | :--- |
 | `knote serve` | `--workspace`, `--listen` (`127.0.0.1:8090`), `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm` (`300`), `--max-concurrent` (`64`), `--enable-metrics` (`true`) | Start Streamable HTTP or stdio MCP gateway |
 | `knote build` | `--workspace`, `--retain-bundles` (`5`), `--no-embed`, `--json` | Build immutable bundle natively from `sources/` (plus optional `embeddings.jsonl` with digest reuse) and prune old bundles |
-| `knote reconcile` | `--workspace`, `--org` (req), `--dry-run`, `--full`, `--state-file`, `--json` | Project & incrementally sync structural tuples (writes + deletes) to OpenFGA |
-| `knote retrieve` | `--workspace`, `--query` (req), `--fake`, `--include-paths`, `--json` | Run headless Evidence-First retrieval from CLI |
-| `knote revoke` | `--endpoint`, `--resource` (comma list), `--retire`, `--refresh`, `--json` | Invalidate cache epochs, retire resources, or hot-reload bundle on `knote serve` |
+| `knote reconcile` | `--workspace`, `--org` (req), `--dry-run`, `--full`, `--state-file`, `--json` | Project & incrementally sync structural tuples (including recursive `folder` hierarchy) to OpenFGA |
+| `knote acl` | `--workspace`, `--file` (`.knote/acl.yaml`), `--dry-run`, `--full`, `--state-file`, `--json` | Compile & incrementally sync declarative human/IdP ACL grants (`member`/`viewer`/`editor`/`restricted`) to OpenFGA |
+| `knote retrieve` | `--workspace`, `--query` (req), `--top-k`, `--path-prefix`, `--fake`, `--include-paths`, `--json` | Run headless Evidence-First retrieval from CLI |
+| `knote revoke` | `--endpoint`, `--resource` (comma list), `--source` (comma path/folder list), `--retire`, `--refresh`, `--json` | Invalidate cache epochs, retire resources by ID or source path/folder prefix, or hot-reload bundle on `knote serve` |
 | `knote status` | `--workspace`, `--json` | Inspect active bundle readiness, scope, and Git working tree state |
 | `knote version` / `knote --version` | — | Print embedded version, commit, and build timestamp metadata |
 

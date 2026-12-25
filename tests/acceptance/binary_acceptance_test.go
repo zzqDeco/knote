@@ -907,6 +907,188 @@ func TestBuiltBinaryMultiReplicaClusterRevokeAndRetireEndToEnd(t *testing.T) {
 	}
 }
 
+func TestBuiltBinaryFolderReBACDeclarativeACLAndPathRevokeEndToEnd(t *testing.T) {
+	binPath := resolveAcceptanceBinary(t)
+	fga := newMockOpenFGAServer(t)
+	defer fga.Close()
+
+	const (
+		engRFCCanary    = "ENG_RFC_INHERITED_CANARY_551"
+		restrictedCanary = "ENG_RESTRICTED_SUBFOLDER_CANARY_662"
+		hrCanary        = "HR_ISOLATED_FOLDER_CANARY_773"
+	)
+
+	workspace := t.TempDir()
+	mustWriteFile(t, filepath.Join(workspace, "sources", "eng", "rfcs", "design.md"),
+		"---\ntitle: RFC Design\n---\n# RFC Design\n\n## Architecture\n\n"+engRFCCanary+" recursive folder inheritance check.\n")
+	mustWriteFile(t, filepath.Join(workspace, "sources", "eng", "restricted", "secret.md"),
+		"# Eng Restricted\n\n"+restrictedCanary+" confidential subgroup document.\n")
+	mustWriteFile(t, filepath.Join(workspace, "sources", "hr", "policy.md"),
+		"# HR Policy\n\n"+hrCanary+" human resources policy document.\n")
+
+	if _, buildErr, code := runBinary(t, binPath, []string{"build", "--workspace", workspace, "--json"}, nil, ""); code != 0 {
+		t.Fatalf("knote build failed code=%d stderr=%s", code, buildErr)
+	}
+
+	fgaEnv := map[string]string{
+		"KNOTE_OPENFGA_ENDPOINT":  fga.URL(),
+		"KNOTE_OPENFGA_STORE_ID":  acceptanceStoreID,
+		"KNOTE_OPENFGA_MODEL_ID":  acceptanceModelID,
+		"KNOTE_OPENFGA_API_TOKEN": acceptanceOpenFGAToken,
+	}
+
+	// 1. Reconcile nested folder structural hierarchy into mock OpenFGA.
+	if _, recErr, code := runBinary(t, binPath, []string{"reconcile", "--workspace", workspace, "--org", "acme", "--json"}, fgaEnv, ""); code != 0 {
+		t.Fatalf("knote reconcile failed code=%d stderr=%s", code, recErr)
+	}
+
+	// 2. Declarative ACL sync via .knote/acl.yaml (`knote acl`):
+	//    - group:eng (alice) views folder eng (inherits to eng/rfcs, blocked on eng/restricted and hr)
+	//    - bob views restricted folder eng/restricted
+	//    - carol views folder hr
+	aclYAML := `version: 1
+organization: acme
+members:
+  - user:alice
+  - user:bob
+  - user:carol
+  - group:eng#member
+groups:
+  eng:
+    - user:alice
+folders:
+  eng:
+    viewers:
+      - group:eng#member
+  eng/restricted:
+    restricted: true
+    viewers:
+      - user:bob
+  hr:
+    viewers:
+      - user:carol
+`
+	mustWriteFile(t, filepath.Join(workspace, ".knote", "acl.yaml"), aclYAML)
+
+	aclOut, aclErr, code := runBinary(t, binPath, []string{"acl", "--workspace", workspace, "--json"}, fgaEnv, "")
+	if code != 0 {
+		t.Fatalf("knote acl failed code=%d stderr=%s", code, aclErr)
+	}
+	var aclRes struct {
+		Applied      bool `json:"applied"`
+		WritesCount  int  `json:"writes_count"`
+		DeletesCount int  `json:"deletes_count"`
+	}
+	if err := json.Unmarshal([]byte(aclOut), &aclRes); err != nil {
+		t.Fatalf("decode acl JSON: %v\n%s", err, aclOut)
+	}
+	if !aclRes.Applied || aclRes.WritesCount == 0 || aclRes.DeletesCount != 0 {
+		t.Fatalf("unexpected initial knote acl result: %+v", aclRes)
+	}
+
+	// Second knote acl run is an exact no-op.
+	aclOut2, aclErr2, code := runBinary(t, binPath, []string{"acl", "--workspace", workspace, "--json"}, fgaEnv, "")
+	if code != 0 {
+		t.Fatalf("second knote acl failed code=%d stderr=%s", code, aclErr2)
+	}
+	var aclRes2 struct {
+		WritesCount  int `json:"writes_count"`
+		DeletesCount int `json:"deletes_count"`
+	}
+	if err := json.Unmarshal([]byte(aclOut2), &aclRes2); err != nil {
+		t.Fatal(err)
+	}
+	if aclRes2.WritesCount != 0 || aclRes2.DeletesCount != 0 {
+		t.Fatalf("expected idempotent second knote acl run, got %+v", aclRes2)
+	}
+
+	// 3. Start knote serve and verify folder inheritance, restriction, sibling isolation, and metadata.
+	listenAddr := freeLocalAddr(t)
+	serveEnv := mergeEnv(fgaEnv, map[string]string{
+		"KNOTE_MCP_JWT_SECRET": acceptanceJWTSecret,
+		"KNOTE_ADMIN_TOKEN":    acceptanceAdminToken,
+	})
+	serveCmd := exec.Command(binPath, "serve", "--workspace", workspace, "--listen", listenAddr)
+	serveCmd.Env = buildEnvList(serveEnv)
+	var serveStderr bytes.Buffer
+	serveCmd.Stderr = &serveStderr
+	if err := serveCmd.Start(); err != nil {
+		t.Fatalf("start knote serve: %v", err)
+	}
+	t.Cleanup(func() {
+		if serveCmd.Process != nil {
+			_ = serveCmd.Process.Kill()
+			_, _ = serveCmd.Process.Wait()
+		}
+	})
+	baseURL := "http://" + listenAddr
+	waitForHealthz(t, baseURL, &serveStderr)
+
+	aliceJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "alice", "identity_watermark": "wm_alice_f", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	bobJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "bob", "identity_watermark": "wm_bob_f", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	carolJWT := signHS256(t, acceptanceJWTSecret, map[string]any{
+		"sub": "carol", "identity_watermark": "wm_carol_f", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+
+	callRetrieve := func(jwt, query, pathPrefix string) string {
+		args := map[string]any{"query": query}
+		if pathPrefix != "" {
+			args["path_prefix"] = pathPrefix
+		}
+		return postMCP(t, baseURL+"/mcp", jwt, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "knote_retrieve_evidence", "arguments": args},
+		})
+	}
+
+	// Alice inherits read access to sources/eng/rfcs/design.md with full citation metadata.
+	aliceEng := callRetrieve(aliceJWT, engRFCCanary, "eng")
+	if !strings.Contains(aliceEng, engRFCCanary) || !strings.Contains(aliceEng, "sources/eng/rfcs/design.md") {
+		t.Fatalf("alice folder-inherited query missing expected content/metadata: %s", aliceEng)
+	}
+	// Alice is blocked from restricted subfolder eng/restricted and sibling folder hr.
+	if resp := callRetrieve(aliceJWT, restrictedCanary, ""); strings.Contains(resp, restrictedCanary) {
+		t.Fatalf("alice leaked restricted subfolder canary: %s", resp)
+	}
+	if resp := callRetrieve(aliceJWT, hrCanary, ""); strings.Contains(resp, hrCanary) {
+		t.Fatalf("alice leaked sibling hr canary: %s", resp)
+	}
+	// Bob reads eng/restricted directly but cannot read eng/rfcs.
+	if resp := callRetrieve(bobJWT, restrictedCanary, ""); !strings.Contains(resp, restrictedCanary) {
+		t.Fatalf("bob failed to read directly granted restricted subfolder: %s", resp)
+	}
+	if resp := callRetrieve(bobJWT, engRFCCanary, ""); strings.Contains(resp, engRFCCanary) {
+		t.Fatalf("bob leaked eng/rfcs canary: %s", resp)
+	}
+	// Carol reads hr cleanly.
+	if resp := callRetrieve(carolJWT, hrCanary, "hr"); !strings.Contains(resp, hrCanary) {
+		t.Fatalf("carol failed to read hr folder: %s", resp)
+	}
+
+	// 4. Retire entire eng folder via `knote revoke --source sources/eng --retire`.
+	adminEnv := map[string]string{"KNOTE_ADMIN_TOKEN": acceptanceAdminToken}
+	if _, revErr, code := runBinary(t, binPath, []string{
+		"revoke", "--endpoint", baseURL, "--source", "sources/eng", "--retire", "--json",
+	}, adminEnv, ""); code != 0 {
+		t.Fatalf("knote revoke --source sources/eng --retire failed code=%d stderr=%s", code, revErr)
+	}
+
+	// Both eng/rfcs (alice) and eng/restricted (bob) are immediately blocked; hr (carol) remains readable.
+	if resp := callRetrieve(aliceJWT, engRFCCanary, ""); strings.Contains(resp, engRFCCanary) {
+		t.Fatalf("alice still read retired eng/rfcs after folder revoke: %s", resp)
+	}
+	if resp := callRetrieve(bobJWT, restrictedCanary, ""); strings.Contains(resp, restrictedCanary) {
+		t.Fatalf("bob still read retired eng/restricted after folder revoke: %s", resp)
+	}
+	if resp := callRetrieve(carolJWT, hrCanary, ""); !strings.Contains(resp, hrCanary) {
+		t.Fatalf("unrevoked hr folder stopped working after eng folder revoke: %s", resp)
+	}
+}
+
 func findPublishedDocs(t *testing.T, workspace string) (catalog.ResourceMetadata, catalog.ResourceMetadata) {
 	t.Helper()
 	store := local.New(workspace)

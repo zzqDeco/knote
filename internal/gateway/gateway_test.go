@@ -921,3 +921,77 @@ func TestGatewayRetrieveScopingAndMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayAdminRevokeBySourcePathsAndFolderPrefix(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	aliceToken := h.signToken("alice", "wm_alice")
+
+	// Alice initially retrieves aliceCanary cleanly.
+	res, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{
+		"query": aliceCanaryText,
+	})
+	if rpcErr != nil || res["isError"] == true {
+		t.Fatalf("initial alice retrieve failed: res=%+v err=%+v", res, rpcErr)
+	}
+
+	postAdminRevoke := func(body map[string]any) (*http.Response, []byte) {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, h.server.URL+"/v1/admin/revoke", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testAdminToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp, buf.Bytes()
+	}
+
+	// Non-existent source path fails closed with HTTP 400.
+	resp, _ := postAdminRevoke(map[string]any{
+		"source_paths": []string{"sources/does-not-exist.md"},
+		"retire":       true,
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown source_paths status = %d, want 400", resp.StatusCode)
+	}
+
+	// Retire by source_paths ("alice-only.md") expands to doc + chunks + entities + claims + derived artifacts.
+	resp, rawBody := postAdminRevoke(map[string]any{
+		"source_paths": []string{"alice-only.md"},
+		"retire":       true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("source_paths retire status = %d body=%s", resp.StatusCode, string(rawBody))
+	}
+	var revRes gateway.RevokeResult
+	if err := json.Unmarshal(rawBody, &revRes); err != nil {
+		t.Fatal(err)
+	}
+	if !revRes.Retired || revRes.RevokedCount < 4 {
+		t.Fatalf("expected expanded revocation count >= 4 (doc+chunk+entities+claim/derived), got %+v", revRes)
+	}
+
+	// Alice can no longer retrieve alice-only.md even though OpenFGA tuple still exists,
+	// while shared-guide.md remains accessible.
+	afterRes, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{
+		"query": aliceCanaryText,
+	})
+	if rpcErr != nil || afterRes["isError"] != true {
+		t.Fatalf("retired source_paths doc should fail closed: res=%+v err=%+v", afterRes, rpcErr)
+	}
+	sharedRes, rpcErr := h.callTool(aliceToken, "knote_retrieve_evidence", map[string]any{
+		"query": "enterprise permissioned hybrid retrieval",
+	})
+	if rpcErr != nil || sharedRes["isError"] == true {
+		t.Fatalf("unrevoked shared-guide.md should stay readable: res=%+v err=%+v", sharedRes, rpcErr)
+	}
+}

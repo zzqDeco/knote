@@ -2,7 +2,9 @@ package authz
 
 import (
 	"fmt"
+	"path"
 	"sort"
+	"strings"
 
 	"github.com/zzqDeco/knote/internal/catalog"
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -39,6 +41,9 @@ func (p StructuralTupleProjection) Validate() error {
 		return fmt.Errorf("%w: knowledge_base_object must be %s:<id>", ErrInvalidRequest, TypeKnowledgeBase)
 	}
 	seen := make(map[Tuple]struct{}, len(p.Tuples))
+	folderObjects := make(map[string]struct{})
+	folderHasOrg := make(map[string]bool)
+	parentOf := make(map[string]string)
 	for index, tuple := range p.Tuples {
 		if err := tuple.Validate(); err != nil {
 			return fmt.Errorf("structural tuple %d: %w", index, err)
@@ -46,11 +51,36 @@ func (p StructuralTupleProjection) Validate() error {
 		if !isStructuralRelation(tuple.Relation) {
 			return fmt.Errorf("%w: non-structural relation %q is forbidden in structural projection", ErrInvalidRequest, tuple.Relation)
 		}
-		if tuple.Relation == RelationOrganization && tuple.User != p.OrganizationObject {
-			return fmt.Errorf("%w: structural organization tuple must target %q", ErrInvalidRequest, p.OrganizationObject)
+		objRef, err := parseReference("tuple object", tuple.Object, false)
+		if err != nil {
+			return fmt.Errorf("structural tuple %d: %w", index, err)
 		}
-		if tuple.Relation == RelationParent && tuple.User != p.KnowledgeBaseObject {
-			return fmt.Errorf("%w: structural parent tuple must target %q", ErrInvalidRequest, p.KnowledgeBaseObject)
+		if objRef.typeName == TypeFolder {
+			folderObjects[tuple.Object] = struct{}{}
+		}
+		if tuple.Relation == RelationOrganization {
+			if tuple.User != p.OrganizationObject {
+				return fmt.Errorf("%w: structural organization tuple must target %q", ErrInvalidRequest, p.OrganizationObject)
+			}
+			if objRef.typeName == TypeFolder {
+				folderHasOrg[tuple.Object] = true
+			}
+		}
+		if tuple.Relation == RelationParent {
+			userRef, err := parseReference("tuple user", tuple.User, false)
+			if err != nil {
+				return fmt.Errorf("structural tuple %d: %w", index, err)
+			}
+			if tuple.User != p.KnowledgeBaseObject {
+				if userRef.typeName != TypeFolder {
+					return fmt.Errorf("%w: structural parent tuple must target %q or a %s object", ErrInvalidRequest, p.KnowledgeBaseObject, TypeFolder)
+				}
+				folderObjects[tuple.User] = struct{}{}
+			}
+			if existing, dup := parentOf[tuple.Object]; dup && existing != tuple.User {
+				return fmt.Errorf("%w: structural object %q has multiple parent bindings", ErrInvalidRequest, tuple.Object)
+			}
+			parentOf[tuple.Object] = tuple.User
 		}
 		if index > 0 && tupleLess(tuple, p.Tuples[index-1]) {
 			return fmt.Errorf("%w: structural tuples are not in canonical order", ErrInvalidRequest)
@@ -59,6 +89,29 @@ func (p StructuralTupleProjection) Validate() error {
 			return fmt.Errorf("%w: duplicate structural tuple", ErrInvalidRequest)
 		}
 		seen[tuple] = struct{}{}
+	}
+	for folderObj := range folderObjects {
+		if !folderHasOrg[folderObj] {
+			return fmt.Errorf("%w: structural folder %q is missing organization binding", ErrInvalidRequest, folderObj)
+		}
+		if _, ok := parentOf[folderObj]; !ok {
+			return fmt.Errorf("%w: structural folder %q is missing parent binding", ErrInvalidRequest, folderObj)
+		}
+	}
+	for child := range parentOf {
+		visited := make(map[string]struct{})
+		cur := child
+		for cur != p.KnowledgeBaseObject {
+			if _, loop := visited[cur]; loop {
+				return fmt.Errorf("%w: structural parent cycle detected at %q", ErrInvalidRequest, cur)
+			}
+			visited[cur] = struct{}{}
+			next, ok := parentOf[cur]
+			if !ok {
+				return fmt.Errorf("%w: structural parent chain from %q does not reach %q", ErrInvalidRequest, child, p.KnowledgeBaseObject)
+			}
+			cur = next
+		}
 	}
 	return ValidateTuples(p.Tuples)
 }
@@ -121,7 +174,17 @@ func ProjectCatalogStructuralTuples(
 				return StructuralTupleProjection{}, err
 			}
 			addTuple(Tuple{User: orgObject, Relation: RelationOrganization, Object: resource.AuthorizationObject})
-			addTuple(Tuple{User: kbObject, Relation: RelationParent, Object: resource.AuthorizationObject})
+			parentObj := kbObject
+			for _, relFolder := range documentFolderChain(resource.SourceKey) {
+				folderObj, err := CanonicalFolderObject(projection.Scope.KnowledgeBaseID, relFolder)
+				if err != nil {
+					return StructuralTupleProjection{}, fmt.Errorf("document %s folder %q: %w", resource.ResourceID, relFolder, err)
+				}
+				addTuple(Tuple{User: orgObject, Relation: RelationOrganization, Object: folderObj})
+				addTuple(Tuple{User: parentObj, Relation: RelationParent, Object: folderObj})
+				parentObj = folderObj
+			}
+			addTuple(Tuple{User: parentObj, Relation: RelationParent, Object: resource.AuthorizationObject})
 
 		case protocol.ResourceEntity:
 			if err := requireAuthorizationObjectType(resource, TypeEntity); err != nil {
@@ -297,6 +360,26 @@ func servingAuthorizationResource(
 		return catalog.ResourceMetadata{}, fmt.Errorf("%w: referenced %s is not a serving %s", ErrInvalidRequest, resourceID, resourceType)
 	}
 	return resource, nil
+}
+
+func documentFolderChain(sourceKey string) []string {
+	dir := path.Dir(strings.TrimSpace(sourceKey))
+	if dir == "." || dir == "/" || dir == "sources" {
+		return nil
+	}
+	rel := strings.TrimPrefix(dir, "sources/")
+	if rel == "" || rel == "." || rel == "/" {
+		return nil
+	}
+	segments := strings.Split(rel, "/")
+	chain := make([]string, 0, len(segments))
+	for i := range segments {
+		if segments[i] == "" || segments[i] == "." || segments[i] == ".." {
+			return nil
+		}
+		chain = append(chain, strings.Join(segments[:i+1], "/"))
+	}
+	return chain
 }
 
 func tupleLess(left, right Tuple) bool {
