@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -69,45 +68,6 @@ const (
 	ConsistencyMinimizeLatency   Consistency = "minimize_latency"
 	ConsistencyHigherConsistency Consistency = "higher_consistency"
 )
-
-type Mode string
-
-const (
-	ModeLocal   Mode = "local"
-	ModeOpenFGA Mode = "openfga"
-)
-
-// Config is safe to persist: credentials are deliberately absent and the
-// OpenFGA API token is read only from APITokenEnv when the authorizer is built.
-type Config struct {
-	Mode                 Mode          `json:"mode" yaml:"mode"`
-	AuthorizationModelID string        `json:"authorization_model_id" yaml:"authorization_model_id"`
-	Endpoint             string        `json:"endpoint,omitempty" yaml:"endpoint,omitempty"`
-	StoreID              string        `json:"store_id,omitempty" yaml:"store_id,omitempty"`
-	Timeout              time.Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	Consistency          Consistency   `json:"consistency,omitempty" yaml:"consistency,omitempty"`
-}
-
-func New(config Config, localTuples []Tuple) (Authorizer, error) {
-	if config.Mode == "" {
-		config.Mode = ModeLocal
-	}
-	if err := validateModelID(config.AuthorizationModelID); err != nil {
-		return nil, err
-	}
-	switch config.Mode {
-	case ModeLocal:
-		return NewLocalAuthorizer(config.AuthorizationModelID, localTuples)
-	case ModeOpenFGA:
-		return NewOpenFGA(OpenFGAConfig{
-			Endpoint: config.Endpoint, StoreID: config.StoreID,
-			AuthorizationModelID: config.AuthorizationModelID,
-			Timeout:              config.Timeout, Consistency: config.Consistency,
-		})
-	default:
-		return nil, fmt.Errorf("%w: unsupported authorization mode %q", ErrInvalidRequest, config.Mode)
-	}
-}
 
 func (c Consistency) validate(allowEmpty bool) error {
 	if allowEmpty && c == "" {

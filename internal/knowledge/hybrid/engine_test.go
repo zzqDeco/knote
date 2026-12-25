@@ -487,54 +487,16 @@ func newLocalAuthorizerFromBuild(
 	if err := json.Unmarshal(snapshot.Files["projection.json"], &projection); err != nil {
 		t.Fatal(err)
 	}
-	var tuples []authz.Tuple
-	orgID := "organization:org-local"
-	kbID := "knowledge_base:" + projection.Scope.KnowledgeBaseID
-	tuples = append(tuples,
-		authz.Tuple{User: "user:alice", Relation: "member", Object: orgID},
-		authz.Tuple{User: orgID, Relation: "organization", Object: kbID},
-	)
-
-	docPathByID := make(map[protocol.ResourceID]string)
-	for _, meta := range projection.Resources {
-		if meta.Type == protocol.ResourceDocument {
-			docPathByID[meta.ResourceID] = meta.SourceKey
-		}
-	}
-	claimProjection, err := authz.ProjectCatalogClaimTuples(projection)
+	structural, err := authz.ProjectCatalogStructuralTuples(projection, "org-local")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, item := range claimProjection.Bindings {
-		tuples = append(tuples, item.Tuple)
-	}
+	tuples := make([]authz.Tuple, 0, len(structural.Tuples)+len(docAccess)+1)
+	tuples = append(tuples, authz.Tuple{User: "user:alice", Relation: authz.RelationMember, Object: structural.OrganizationObject})
+	tuples = append(tuples, structural.Tuples...)
 	for _, meta := range projection.Resources {
-		switch meta.Type {
-		case protocol.ResourceDocument:
-			docObj := meta.AuthorizationObject
-			tuples = append(tuples,
-				authz.Tuple{User: orgID, Relation: "organization", Object: docObj},
-				authz.Tuple{User: kbID, Relation: "parent", Object: docObj},
-			)
-			if docAccess[meta.SourceKey] {
-				tuples = append(tuples, authz.Tuple{User: "user:alice", Relation: "viewer", Object: docObj})
-			}
-		case protocol.ResourceEntity:
-			// Locate parent document via source_key prefix "<docPath>#entity:..."
-			docPath, _, _ := strings.Cut(meta.SourceKey, "#")
-			var parentDocObj string
-			for docID, path := range docPathByID {
-				if path == docPath {
-					parentDocObj = "document:" + string(docID)
-					break
-				}
-			}
-			tuples = append(tuples,
-				authz.Tuple{User: orgID, Relation: "organization", Object: meta.AuthorizationObject},
-				authz.Tuple{User: parentDocObj, Relation: "source_document", Object: meta.AuthorizationObject},
-			)
-		case protocol.ResourceClaim:
-			tuples = append(tuples, authz.Tuple{User: orgID, Relation: "organization", Object: meta.AuthorizationObject})
+		if meta.Type == protocol.ResourceDocument && docAccess[meta.SourceKey] {
+			tuples = append(tuples, authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: meta.AuthorizationObject})
 		}
 	}
 	modelID := "01ARZ3NDEKTSV4RRFFQ69G5FAV"

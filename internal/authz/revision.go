@@ -2,10 +2,84 @@ package authz
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
 )
+
+var (
+	ErrRevisionSkew        = errors.New("authorization revision skew")
+	ErrRegrantRevision     = errors.New("authorization regrant requires a newer revision")
+	ErrRevisionUnavailable = errors.New("authorization revision unavailable")
+	ErrRevisionPending     = errors.New("authorization revision update is already pending")
+)
+
+// AuthorizationRevision is the complete published authorization snapshot.
+// Epoch is monotonic within one OpenFGA store; the other fields are the exact
+// values that must be copied into new authorization contexts.
+type AuthorizationRevision struct {
+	StoreID              string `json:"store_id"`
+	AuthorizationModelID string `json:"authorization_model_id"`
+	IdentityWatermark    string `json:"identity_watermark"`
+	ACLWatermark         string `json:"acl_watermark"`
+	Epoch                uint64 `json:"epoch"`
+}
+
+func (r AuthorizationRevision) Validate() error {
+	if err := validateStoreID(r.StoreID); err != nil {
+		return err
+	}
+	if err := validateModelID(r.AuthorizationModelID); err != nil {
+		return err
+	}
+	if err := validateToken("identity_watermark", r.IdentityWatermark); err != nil {
+		return err
+	}
+	if err := validateToken("acl_watermark", r.ACLWatermark); err != nil {
+		return err
+	}
+	if r.Epoch == 0 {
+		return fmt.Errorf("%w: authorization epoch must be positive", ErrInvalidRequest)
+	}
+	return nil
+}
+
+func (r AuthorizationRevision) validateAdvance(base AuthorizationRevision) error {
+	if err := base.Validate(); err != nil {
+		return fmt.Errorf("base revision: %w", err)
+	}
+	if err := r.Validate(); err != nil {
+		return fmt.Errorf("target revision: %w", err)
+	}
+	if r.StoreID != base.StoreID {
+		return fmt.Errorf("%w: authorization revision cannot change stores", ErrInvalidRequest)
+	}
+	if r.Epoch <= base.Epoch {
+		return fmt.Errorf("%w: target epoch %d is not newer than %d", ErrRegrantRevision, r.Epoch, base.Epoch)
+	}
+	return nil
+}
+
+type RevisionPublisher interface {
+	Current(context.Context) (AuthorizationRevision, error)
+	Reserve(context.Context, AuthorizationRevision, AuthorizationRevision) (RevisionReservation, error)
+	Publish(context.Context, RevisionReservation) error
+	Abort(RevisionReservation)
+}
+
+type RevisionReservation struct {
+	ID       string                `json:"id"`
+	Expected AuthorizationRevision `json:"expected"`
+	Target   AuthorizationRevision `json:"target"`
+}
+
+func (r RevisionReservation) Validate() error {
+	if err := validateToken("revision reservation ID", r.ID); err != nil {
+		return err
+	}
+	return r.Target.validateAdvance(r.Expected)
+}
 
 // AtomicRevisionPublisher is an in-process compare-and-swap publication point.
 // A durable implementation can satisfy RevisionPublisher without changing the

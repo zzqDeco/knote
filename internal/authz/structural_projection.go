@@ -286,3 +286,25 @@ func isStructuralRelation(relation string) bool {
 		return false
 	}
 }
+
+func servingAuthorizationResource(
+	resources map[protocol.ResourceID]catalog.ResourceMetadata,
+	resourceID protocol.ResourceID,
+	resourceType protocol.ResourceType,
+) (catalog.ResourceMetadata, error) {
+	resource, ok := resources[resourceID]
+	if !ok || resource.Type != resourceType || !resource.IsServing() {
+		return catalog.ResourceMetadata{}, fmt.Errorf("%w: referenced %s is not a serving %s", ErrInvalidRequest, resourceID, resourceType)
+	}
+	return resource, nil
+}
+
+func tupleLess(left, right Tuple) bool {
+	if left.Object != right.Object {
+		return left.Object < right.Object
+	}
+	if left.Relation != right.Relation {
+		return left.Relation < right.Relation
+	}
+	return left.User < right.User
+}

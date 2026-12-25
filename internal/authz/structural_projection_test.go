@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"testing"
 
 	"github.com/zzqDeco/knote/internal/catalog"
@@ -272,4 +273,167 @@ func testStructuralProjectionWithDerivedAndChunkEntities(t *testing.T, projectio
 		t.Fatal(err)
 	}
 	return p
+}
+
+func testCatalogProjection(t *testing.T, projectionVersion string) catalog.Projection {
+	t.Helper()
+	scope := catalog.Scope{TenantID: "tenant-authz", KnowledgeBaseID: "kb-authz"}
+	versions := protocol.ResourceVersions{
+		Source: "source-v2", Content: "content-v2", ACL: "acl-v2",
+		Index: "index-v2", Graph: "graph-v2", Projection: projectionVersion,
+	}
+	documentDigest := protocol.NewContentDigest("document-content")
+	document := testPublishedMetadata(
+		t, scope, protocol.ResourceDocument, "source", "document:source",
+		documentDigest, versions,
+	)
+	snapshot, err := catalog.NewSourceSnapshot(
+		scope,
+		"source-authz",
+		versions.Source,
+		"security-authz",
+		[]catalog.SourceDocumentSnapshot{{
+			SourceKey: "source", SourceVersion: versions.Source, ContentDigest: documentDigest,
+			ACLVersion: versions.ACL, AuthorizationObject: document.AuthorizationObject,
+			Sensitivity: catalog.SensitivityInternal, SecurityDomain: "security-authz",
+		}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	documentRef := catalog.DocumentVersionRef{
+		ResourceID: document.ResourceID, SourceVersion: versions.Source,
+		ContentVersion: versions.Content, ACLVersion: versions.ACL,
+		ProjectionVersion: projectionVersion,
+	}
+	provenance := catalog.Provenance{
+		DerivationMode: protocol.DerivationAllRequired,
+		Supports: []catalog.Support{{
+			SupportID: "support-source", Complete: true,
+			Evidence: []catalog.EvidenceRef{{
+				ResourceID: document.ResourceID, Type: protocol.ResourceDocument,
+				Versions: versions, Document: documentRef,
+			}},
+		}},
+	}
+	predicate, err := protocol.NewClaimPredicateKey(string(protocol.ClaimPredicateRelatedTo))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chunk, err := catalog.NewResourceMetadata(
+		scope,
+		protocol.ResourceChunk,
+		"source#chunk:0",
+		document.AuthorizationObject,
+		document.ResourceID,
+		protocol.NewContentDigest("document-chunk"),
+		versions,
+		catalog.SensitivityInternal,
+		"security-authz",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk.ServingState = catalog.StatePublished
+	chunk.ProjectionStatus = catalog.SucceededProjectionStatus()
+	chunk.Dependencies = []protocol.ResourceID{document.ResourceID}
+
+	resources := []catalog.ResourceMetadata{document, chunk}
+	for _, suffix := range []string{"alpha", "zeta"} {
+		subject := testPublishedMetadata(
+			t, scope, protocol.ResourceEntity, suffix+"-subject", "entity:"+suffix+"-subject",
+			protocol.NewContentDigest(suffix+"-subject"), versions,
+		)
+		subject.Dependencies = []protocol.ResourceID{document.ResourceID}
+		object := testPublishedMetadata(
+			t, scope, protocol.ResourceEntity, suffix+"-object", "entity:"+suffix+"-object",
+			protocol.NewContentDigest(suffix+"-object"), versions,
+		)
+		object.Dependencies = []protocol.ResourceID{document.ResourceID}
+		claim := testPublishedMetadata(
+			t, scope, protocol.ResourceClaim, suffix, "claim:"+suffix,
+			protocol.NewContentDigest("claim-content-must-not-escape-"+suffix), versions,
+		)
+		claim.ClaimRecord = &catalog.ClaimProjectionRecord{
+			BindingState:      catalog.ClaimBindingSourceBacked,
+			SubjectResourceID: subject.ResourceID,
+			PredicateKey:      predicate,
+			ObjectResourceID:  object.ResourceID,
+			SourceDocument:    documentRef,
+			Provenance:        provenance,
+		}
+		claim.Dependencies = canonicalTestResourceIDs(
+			document.ResourceID, subject.ResourceID, object.ResourceID,
+		)
+		resources = append(resources, subject, object, claim)
+	}
+
+	unbound := testPublishedMetadata(
+		t, scope, protocol.ResourceClaim, "unbound", "claim:unbound",
+		protocol.NewContentDigest("unbound"), versions,
+	)
+	unbound.ClaimRecord = &catalog.ClaimProjectionRecord{
+		BindingState:   catalog.ClaimBindingUnbound,
+		SourceDocument: documentRef,
+		Provenance:     provenance,
+	}
+	unbound.Dependencies = []protocol.ResourceID{document.ResourceID}
+	resources = append(resources, unbound)
+
+	revoked := testPublishedMetadata(
+		t, scope, protocol.ResourceClaim, "revoked", "claim:revoked",
+		protocol.NewContentDigest("revoked"), versions,
+	)
+	revoked.ServingState = catalog.StateRevoked
+	revoked.ClaimRecord = &catalog.ClaimProjectionRecord{
+		BindingState:   catalog.ClaimBindingUnbound,
+		SourceDocument: documentRef,
+		Provenance:     provenance,
+	}
+	revoked.Dependencies = []protocol.ResourceID{document.ResourceID}
+	resources = append(resources, revoked)
+
+	projection, err := catalog.NewProjection(
+		scope, projectionVersion, snapshot.Ref(), catalog.StatePublished, resources,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return projection
+}
+
+func testPublishedMetadata(
+	t *testing.T,
+	scope catalog.Scope,
+	resourceType protocol.ResourceType,
+	sourceKey string,
+	authorizationObject string,
+	digest protocol.ContentDigest,
+	versions protocol.ResourceVersions,
+) catalog.ResourceMetadata {
+	t.Helper()
+	metadata, err := catalog.NewResourceMetadata(
+		scope,
+		resourceType,
+		sourceKey,
+		authorizationObject,
+		"",
+		digest,
+		versions,
+		catalog.SensitivityInternal,
+		"security-authz",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata.ServingState = catalog.StatePublished
+	metadata.ProjectionStatus = catalog.SucceededProjectionStatus()
+	return metadata
+}
+
+func canonicalTestResourceIDs(resourceIDs ...protocol.ResourceID) []protocol.ResourceID {
+	result := append([]protocol.ResourceID(nil), resourceIDs...)
+	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	return result
 }

@@ -13,6 +13,59 @@ import (
 // service's default tuple-write limit.
 const MaxTupleOperationsPerWrite = 100
 
+type TupleWriteRequest struct {
+	StoreID              string  `json:"store_id"`
+	AuthorizationModelID string  `json:"authorization_model_id"`
+	Writes               []Tuple `json:"writes,omitempty"`
+	Deletes              []Tuple `json:"deletes,omitempty"`
+}
+
+func (r TupleWriteRequest) Validate() error {
+	if err := validateStoreID(r.StoreID); err != nil {
+		return err
+	}
+	if err := validateModelID(r.AuthorizationModelID); err != nil {
+		return err
+	}
+	seen := make(map[Tuple]string, len(r.Writes)+len(r.Deletes))
+	groups := []struct {
+		name   string
+		tuples []Tuple
+	}{
+		{name: "deletes", tuples: r.Deletes},
+		{name: "writes", tuples: r.Writes},
+	}
+	for _, group := range groups {
+		name, tuples := group.name, group.tuples
+		for index, tuple := range tuples {
+			if err := tuple.Validate(); err != nil {
+				return fmt.Errorf("%s tuple %d: %w", name, index, err)
+			}
+			if index > 0 && tupleLess(tuple, tuples[index-1]) {
+				return fmt.Errorf("%w: %s are not in canonical order", ErrInvalidRequest, name)
+			}
+			if existing, duplicate := seen[tuple]; duplicate {
+				return fmt.Errorf("%w: tuple appears in both %s and %s operations or is duplicated", ErrInvalidRequest, existing, name)
+			}
+			seen[tuple] = name
+		}
+	}
+	return nil
+}
+
+type TupleWriter interface {
+	ApplyTupleChanges(context.Context, TupleWriteRequest) error
+}
+
+type TupleWriterFunc func(context.Context, TupleWriteRequest) error
+
+func (f TupleWriterFunc) ApplyTupleChanges(ctx context.Context, request TupleWriteRequest) error {
+	if f == nil {
+		return fmt.Errorf("%w: tuple writer is not initialized", ErrInvalidRequest)
+	}
+	return f(ctx, request)
+}
+
 var _ TupleWriter = (*OpenFGAAuthorizer)(nil)
 
 // ApplyTupleChanges writes deterministic transactional batches. Duplicate
