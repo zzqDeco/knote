@@ -3,9 +3,33 @@ package authz
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
+
+	"github.com/zzqDeco/knote/internal/protocol"
 )
+
+const revisionTestStoreID = "01GXSA8YR785C4FYS3C0RTG7B1"
+
+func testClaimResourceID(t *testing.T, sourceKey string) protocol.ResourceID {
+	t.Helper()
+	resourceID, err := protocol.NewStableResourceID("tenant-authz", "kb-authz", protocol.ResourceClaim, sourceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resourceID
+}
+
+func testAuthorizationRevision(epoch uint64) AuthorizationRevision {
+	return AuthorizationRevision{
+		StoreID:              revisionTestStoreID,
+		AuthorizationModelID: phase2ReconciliationModelID,
+		IdentityWatermark:    "identity-v1",
+		ACLWatermark:         "acl-v" + strconv.FormatUint(epoch, 10),
+		Epoch:                epoch,
+	}
+}
 
 func TestAtomicRevisionPublisherReservationIsInvisibleAndExclusive(t *testing.T) {
 	base := testAuthorizationRevision(1)

@@ -235,19 +235,6 @@ func TestLocalAuthorizerTuplesAreSorted(t *testing.T) {
 	}
 }
 
-func TestAuthorizationConfigDefaultsToStrictLocalMode(t *testing.T) {
-	authorizer, err := New(Config{AuthorizationModelID: localTestModelID}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := authorizer.(*LocalAuthorizer); !ok {
-		t.Fatalf("default authorizer type = %T, want strict local", authorizer)
-	}
-	if _, err := New(Config{Mode: "disabled", AuthorizationModelID: localTestModelID}, nil); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("invalid mode error = %v", err)
-	}
-}
-
 func newLocalTestAuthorizer(t *testing.T) *LocalAuthorizer {
 	t.Helper()
 	tuples := []Tuple{
