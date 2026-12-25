@@ -143,7 +143,110 @@ func (s Store) PruneOldArtifactBundles(ctx context.Context, retain int) (int, er
 			return pruned, err
 		}
 	}
+	if err := s.pruneObsoleteProjectionJournals(keep); err != nil {
+		return pruned, err
+	}
 	return pruned, nil
+}
+
+func (s Store) pruneObsoleteProjectionJournals(keep map[string]bool) error {
+	byBaseDir := filepath.Join(s.ProjectionStoreRoot(), "by-base")
+	info, err := os.Lstat(byBaseDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect projection journals before pruning: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("projection journals path is not a real directory: %s", byBaseDir)
+	}
+
+	baseEntries, err := os.ReadDir(byBaseDir)
+	if err != nil {
+		return fmt.Errorf("read projection journals directory: %w", err)
+	}
+	removedAny := false
+	for _, baseEntry := range baseEntries {
+		baseName := baseEntry.Name()
+		if strings.HasPrefix(baseName, ".") {
+			continue
+		}
+		basePath := filepath.Join(byBaseDir, baseName)
+		baseInfo, statErr := os.Lstat(basePath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
+			continue
+		}
+
+		successorsDir := filepath.Join(basePath, "successors")
+		succInfo, succErr := os.Lstat(successorsDir)
+		if errors.Is(succErr, os.ErrNotExist) {
+			if entries, readErr := os.ReadDir(basePath); readErr == nil && len(entries) == 0 {
+				if err := os.Remove(basePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				removedAny = true
+			}
+			continue
+		}
+		if succErr != nil {
+			return succErr
+		}
+		if succInfo.Mode()&os.ModeSymlink != 0 || !succInfo.IsDir() {
+			return fmt.Errorf("projection journal successors path is not a real directory: %s", successorsDir)
+		}
+
+		succEntries, err := os.ReadDir(successorsDir)
+		if err != nil {
+			return err
+		}
+		for _, succEntry := range succEntries {
+			projName := succEntry.Name()
+			if strings.HasPrefix(projName, ".") || keep[projName] {
+				continue
+			}
+			projPath := filepath.Join(successorsDir, projName)
+			projInfo, projErr := os.Lstat(projPath)
+			if errors.Is(projErr, os.ErrNotExist) {
+				continue
+			}
+			if projErr != nil {
+				return projErr
+			}
+			if projInfo.Mode()&os.ModeSymlink != 0 || !projInfo.IsDir() {
+				continue
+			}
+			if err := os.RemoveAll(projPath); err != nil {
+				return fmt.Errorf("remove obsolete projection journal %q: %w", projName, err)
+			}
+			removedAny = true
+		}
+
+		if remaining, readErr := os.ReadDir(successorsDir); readErr == nil && len(remaining) == 0 {
+			if err := os.Remove(successorsDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			removedAny = true
+		}
+		if remaining, readErr := os.ReadDir(basePath); readErr == nil && len(remaining) == 0 {
+			if err := os.Remove(basePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			removedAny = true
+		}
+	}
+	if removedAny {
+		if err := syncArtifactDirectory(byBaseDir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func artifactBundleTimestamp(bundleDir string, dirInfo os.FileInfo) time.Time {

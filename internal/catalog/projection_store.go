@@ -12,6 +12,8 @@ import (
 	"strings"
 )
 
+const batchResultsFilename = "batch_receipts.json"
+
 var (
 	ErrIncompleteReceipts  = errors.New("projection operation receipts are incomplete")
 	ErrJournalConflict     = errors.New("projection journal record conflicts with persisted state")
@@ -339,18 +341,13 @@ func (s *ProjectionStore) Execute(
 			return err
 		}
 
-		persistedResults := make(map[string]OperationResult, len(plan.Operations))
+		persistedResults, err := s.loadPersistedResultsMapLocked(plan)
+		if err != nil {
+			return err
+		}
 		operationFailed := false
-		for _, operation := range plan.Operations {
-			persisted, readErr := s.readResultLocked(plan.Run.RunID, operation.OperationID)
-			if readErr == nil {
-				persistedResults[operation.OperationID] = persisted
-				operationFailed = operationFailed || persisted.Outcome == OperationFailed
-				continue
-			}
-			if !errors.Is(readErr, os.ErrNotExist) {
-				return readErr
-			}
+		for _, persisted := range persistedResults {
+			operationFailed = operationFailed || persisted.Outcome == OperationFailed
 		}
 		for _, operation := range plan.Operations {
 			if _, persisted := persistedResults[operation.OperationID]; persisted {
@@ -391,6 +388,141 @@ func (s *ProjectionStore) Execute(
 	return execution, err
 }
 
+// ExecuteBatch runs plan operations like Execute but persists all operation
+// receipts in a single atomic batch_receipts.json file instead of one synced
+// file per operation, avoiding O(N) fsync storms on large local builds while
+// preserving fail-closed replay, crash recovery, and conflict detection.
+func (s *ProjectionStore) ExecuteBatch(
+	ctx context.Context,
+	plan ProjectionPlan,
+	current Projection,
+	executor OperationExecutor,
+) (ProjectionExecution, error) {
+	if executor == nil {
+		return ProjectionExecution{}, fmt.Errorf("projection operation executor is required")
+	}
+	var execution ProjectionExecution
+	err := s.withLock(func() error {
+		if err := s.stageLocked(plan); err != nil {
+			return err
+		}
+		if err := current.Validate(); err != nil {
+			return err
+		}
+		if current.Scope != plan.Run.Scope || current.Version != plan.Run.BaseProjectionVersion {
+			return fmt.Errorf("projection plan does not match the supplied base projection")
+		}
+		journalRun, err := s.readRunLocked(plan.Run.RunID)
+		if err != nil {
+			return err
+		}
+		if journalRun.State == RunSucceeded || journalRun.State == RunFailed {
+			execution, err = s.persistedExecutionLocked(plan, journalRun.State)
+			return err
+		}
+		pointer, err := s.readServingPointerLocked()
+		if err != nil {
+			return err
+		}
+		if err := s.reconcilePointerOwnerLocked(pointer); err != nil {
+			return err
+		}
+		journalRun, err = s.readRunLocked(plan.Run.RunID)
+		if err != nil {
+			return err
+		}
+		if journalRun.State == RunSucceeded || journalRun.State == RunFailed {
+			execution, err = s.persistedExecutionLocked(plan, journalRun.State)
+			return err
+		}
+		if err := s.verifyBaseProjectionLocked(current, plan); err != nil {
+			return err
+		}
+		if !pointerMatchesBase(pointer, plan, current) {
+			if pointer.ProjectionVersion == plan.Run.ProjectionVersion &&
+				pointer.RunID == plan.Run.RunID && pointer.PlanID == plan.PlanID {
+				execution, err = s.finalizeLocked(plan, current)
+				return err
+			}
+			execution, err = s.persistStaleFailureLocked(plan, current, pointer)
+			if err != nil {
+				return err
+			}
+			return ErrStaleServingPointer
+		}
+		if err := validateReplayPlan(plan, current); err != nil {
+			return fmt.Errorf("preflight projection plan: %w", err)
+		}
+		journalRun.State = RunRunning
+		if err := s.writeJSON(s.runPath(plan.Run.RunID), journalRun); err != nil {
+			return err
+		}
+
+		persistedResults, err := s.loadPersistedResultsMapLocked(plan)
+		if err != nil {
+			return err
+		}
+		operationFailed := false
+		for _, persisted := range persistedResults {
+			operationFailed = operationFailed || persisted.Outcome == OperationFailed
+		}
+		allResults := make([]OperationResult, 0, len(plan.Operations))
+		newResults := make([]OperationResult, 0, len(plan.Operations)-len(persistedResults))
+		for _, operation := range plan.Operations {
+			if persisted, ok := persistedResults[operation.OperationID]; ok {
+				allResults = append(allResults, persisted)
+				continue
+			}
+			result := OperationResult{
+				OperationID: operation.OperationID, Outcome: OperationFailed,
+				ErrorCode: "operation_execution_failed",
+			}
+			executorInvoked := false
+			if operationFailed {
+				result.ErrorCode = "operation_blocked"
+			} else if ctx.Err() == nil {
+				executorInvoked = true
+				candidate, executeErr := executor.Execute(ctx, operation)
+				if executeErr == nil && candidate.OperationID == operation.OperationID && candidate.Validate() == nil {
+					result = candidate
+				} else if executeErr == nil {
+					result.ErrorCode = "invalid_operation_result"
+				}
+			} else {
+				result.ErrorCode = "operation_context_cancelled"
+			}
+			result = canonicalJournalResult(result)
+			allResults = append(allResults, result)
+			newResults = append(newResults, result)
+			if executorInvoked {
+				execution.ExecutedOperationIDs = append(execution.ExecutedOperationIDs, operation.OperationID)
+			}
+			operationFailed = operationFailed || result.Outcome == OperationFailed
+		}
+		if len(newResults) > 0 {
+			if _, batchErr := s.readBatchResultsLocked(plan.Run.RunID); errors.Is(batchErr, os.ErrNotExist) {
+				if err := s.writeBatchResultsOnceLocked(plan, allResults); err != nil {
+					return err
+				}
+			} else if batchErr == nil {
+				for _, result := range newResults {
+					if err := s.recordResultLocked(plan, result); err != nil {
+						return err
+					}
+				}
+			} else {
+				return batchErr
+			}
+		}
+		sort.Strings(execution.ExecutedOperationIDs)
+		finalized, err := s.finalizeLocked(plan, current)
+		finalized.ExecutedOperationIDs = execution.ExecutedOperationIDs
+		execution = finalized
+		return err
+	})
+	return execution, err
+}
+
 func (s *ProjectionStore) stageLocked(plan ProjectionPlan) error {
 	if err := plan.Validate(); err != nil {
 		return err
@@ -413,6 +545,9 @@ func (s *ProjectionStore) stageLocked(plan ProjectionPlan) error {
 	for _, operation := range plan.Operations {
 		if err := validateJournalToken("operation_id", operation.OperationID); err != nil {
 			return err
+		}
+		if operation.OperationID+".json" == batchResultsFilename {
+			return ErrJournalConflict
 		}
 	}
 	if err := s.ensureDir(s.runDir(plan.Run.RunID)); err != nil {
@@ -686,18 +821,37 @@ func (s *ProjectionStore) persistStaleFailureLocked(
 	current Projection,
 	pointer ServingPointer,
 ) (ProjectionExecution, error) {
-	for _, operation := range plan.Operations {
-		if _, err := s.readResultLocked(plan.Run.RunID, operation.OperationID); err == nil {
-			continue
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return ProjectionExecution{}, err
+	persisted, err := s.loadPersistedResultsMapLocked(plan)
+	if err != nil {
+		return ProjectionExecution{}, err
+	}
+	if len(persisted) < len(plan.Operations) {
+		allResults := make([]OperationResult, 0, len(plan.Operations))
+		missing := make([]OperationResult, 0, len(plan.Operations)-len(persisted))
+		for _, operation := range plan.Operations {
+			if existing, ok := persisted[operation.OperationID]; ok {
+				allResults = append(allResults, existing)
+				continue
+			}
+			result := OperationResult{
+				OperationID: operation.OperationID, Outcome: OperationFailed,
+				ErrorCode: "stale_base_projection",
+			}
+			allResults = append(allResults, result)
+			missing = append(missing, result)
 		}
-		result := OperationResult{
-			OperationID: operation.OperationID, Outcome: OperationFailed,
-			ErrorCode: "stale_base_projection",
-		}
-		if err := s.recordResultLocked(plan, result); err != nil {
-			return ProjectionExecution{}, err
+		if _, batchErr := s.readBatchResultsLocked(plan.Run.RunID); errors.Is(batchErr, os.ErrNotExist) {
+			if err := s.writeBatchResultsOnceLocked(plan, allResults); err != nil {
+				return ProjectionExecution{}, err
+			}
+		} else if batchErr == nil {
+			for _, result := range missing {
+				if err := s.recordResultLocked(plan, result); err != nil {
+					return ProjectionExecution{}, err
+				}
+			}
+		} else {
+			return ProjectionExecution{}, batchErr
 		}
 	}
 	results, err := s.completeResultsLocked(plan)
@@ -735,14 +889,15 @@ func (s *ProjectionStore) persistStaleFailureLocked(
 }
 
 func (s *ProjectionStore) completeResultsLocked(plan ProjectionPlan) ([]OperationResult, error) {
+	persisted, err := s.loadPersistedResultsMapLocked(plan)
+	if err != nil {
+		return nil, err
+	}
 	results := make([]OperationResult, 0, len(plan.Operations))
 	for _, operation := range plan.Operations {
-		result, err := s.readResultLocked(plan.Run.RunID, operation.OperationID)
-		if errors.Is(err, os.ErrNotExist) {
+		result, ok := persisted[operation.OperationID]
+		if !ok {
 			return nil, ErrIncompleteReceipts
-		}
-		if err != nil {
-			return nil, err
 		}
 		if result.OperationID != operation.OperationID {
 			return nil, ErrJournalConflict
@@ -753,6 +908,87 @@ func (s *ProjectionStore) completeResultsLocked(plan ProjectionPlan) ([]Operatio
 		return nil, fmt.Errorf("sync projection result receipts: %w", err)
 	}
 	return results, nil
+}
+
+func (s *ProjectionStore) loadPersistedResultsMapLocked(plan ProjectionPlan) (map[string]OperationResult, error) {
+	planOps := make(map[string]struct{}, len(plan.Operations))
+	for _, operation := range plan.Operations {
+		planOps[operation.OperationID] = struct{}{}
+	}
+	persisted := make(map[string]OperationResult, len(plan.Operations))
+	batchResults, err := s.readBatchResultsLocked(plan.Run.RunID)
+	if err == nil {
+		for _, result := range batchResults {
+			if _, ok := planOps[result.OperationID]; !ok {
+				return nil, ErrJournalConflict
+			}
+			persisted[result.OperationID] = canonicalJournalResult(result)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, operation := range plan.Operations {
+		result, readErr := s.readResultLocked(plan.Run.RunID, operation.OperationID)
+		if errors.Is(readErr, os.ErrNotExist) {
+			continue
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		if result.OperationID != operation.OperationID {
+			return nil, ErrJournalConflict
+		}
+		canonical := canonicalJournalResult(result)
+		if existing, ok := persisted[operation.OperationID]; ok && existing != canonical {
+			return nil, ErrJournalConflict
+		}
+		persisted[operation.OperationID] = canonical
+	}
+	return persisted, nil
+}
+
+func (s *ProjectionStore) readBatchResultsLocked(runID string) ([]OperationResult, error) {
+	var results []OperationResult
+	if err := s.readJSON(s.batchResultsPath(runID), &results); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(results))
+	for _, result := range results {
+		if err := result.Validate(); err != nil {
+			return nil, fmt.Errorf("persisted batch operation result: %w", err)
+		}
+		if _, dup := seen[result.OperationID]; dup {
+			return nil, ErrJournalConflict
+		}
+		seen[result.OperationID] = struct{}{}
+	}
+	return results, nil
+}
+
+func (s *ProjectionStore) writeBatchResultsOnceLocked(plan ProjectionPlan, results []OperationResult) error {
+	planOps := make(map[string]struct{}, len(plan.Operations))
+	for _, operation := range plan.Operations {
+		planOps[operation.OperationID] = struct{}{}
+	}
+	canonical := make([]OperationResult, 0, len(results))
+	seen := make(map[string]struct{}, len(results))
+	for _, result := range results {
+		if err := result.Validate(); err != nil {
+			return err
+		}
+		if _, ok := planOps[result.OperationID]; !ok {
+			return fmt.Errorf("result operation %s is not in plan %s", result.OperationID, plan.PlanID)
+		}
+		if _, dup := seen[result.OperationID]; dup {
+			return ErrJournalConflict
+		}
+		seen[result.OperationID] = struct{}{}
+		canonical = append(canonical, canonicalJournalResult(result))
+	}
+	sort.Slice(canonical, func(i, j int) bool {
+		return canonical[i].OperationID < canonical[j].OperationID
+	})
+	return s.writeJSONOnce(s.batchResultsPath(plan.Run.RunID), canonical)
 }
 
 func (s *ProjectionStore) persistedExecutionLocked(plan ProjectionPlan, state RunState) (ProjectionExecution, error) {
@@ -1112,6 +1348,9 @@ func (s *ProjectionStore) planPath(runID string) string {
 }
 func (s *ProjectionStore) resultPath(runID, operationID string) string {
 	return filepath.Join(s.resultsDir(runID), operationID+".json")
+}
+func (s *ProjectionStore) batchResultsPath(runID string) string {
+	return filepath.Join(s.resultsDir(runID), batchResultsFilename)
 }
 func (s *ProjectionStore) runProjectionPath(runID string) string {
 	return filepath.Join(s.runDir(runID), "projection.json")

@@ -1208,3 +1208,173 @@ func assertServingVersion(t *testing.T, store *ProjectionStore, want string) {
 		t.Fatalf("serving version = %q, want %q", pointer.ProjectionVersion, want)
 	}
 }
+
+func TestProjectionStoreExecuteBatchPersistsSingleReceiptFileAndAdvancesPointer(t *testing.T) {
+	scope := testScope()
+	currentSnapshot := testSnapshot(t, scope, "source-v1")
+	current := testProjection(t, scope, "projection-v1", currentSnapshot.Ref(), nil)
+	store, err := NewProjectionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InitializeServing(current); err != nil {
+		t.Fatal(err)
+	}
+
+	const docCount = 170 // 170 resources -> >500 planned operations (index + graph + artifact)
+	sourceKeys := make([]string, docCount)
+	desired := make([]ResourceMetadata, docCount)
+	for i := range docCount {
+		key := fmt.Sprintf("sources/doc-%03d.md", i)
+		sourceKeys[i] = key
+		desired[i] = testMetadata(
+			t, scope, protocol.ResourceDocument, key, "projection-v2",
+			"source-v2", fmt.Sprintf("content-%03d", i), "projection-v2", "", fmt.Sprintf("doc:%03d", i),
+		)
+	}
+	nextSnapshot := testSnapshot(t, scope, "source-v2", sourceKeys...)
+	run := testRun(scope, current.Version, "projection-v2", nextSnapshot.Ref())
+	run.RunID = "run-batch-v2"
+	run.IdempotencyKey = "sync-batch-v2"
+	plan, err := PlanResources(run, current, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Operations) < 500 {
+		t.Fatalf("expected >=500 planned operations, got %d", len(plan.Operations))
+	}
+
+	var calls atomic.Int64
+	execution, err := store.ExecuteBatch(context.Background(), plan, current, successfulCountingExecutor(&calls))
+	if err != nil {
+		t.Fatalf("ExecuteBatch: %v", err)
+	}
+	if !execution.PointerAdvanced || execution.Report.RunState != RunSucceeded {
+		t.Fatalf("unexpected batch execution: %+v", execution)
+	}
+	if calls.Load() != int64(len(plan.Operations)) {
+		t.Fatalf("executor calls = %d, want %d", calls.Load(), len(plan.Operations))
+	}
+	assertServingVersion(t, store, "projection-v2")
+
+	entries, err := os.ReadDir(store.resultsDir(plan.Run.RunID))
+	if err != nil {
+		t.Fatalf("read results dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != batchResultsFilename {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("expected only %s in results dir, got %v", batchResultsFilename, names)
+	}
+
+	// Idempotent retry performs zero executor calls and returns a no-op.
+	retryExec, err := store.ExecuteBatch(context.Background(), plan, current, successfulCountingExecutor(&calls))
+	if err != nil {
+		t.Fatalf("ExecuteBatch retry: %v", err)
+	}
+	if !retryExec.IdempotentNoop || retryExec.PointerAdvanced || calls.Load() != int64(len(plan.Operations)) {
+		t.Fatalf("unexpected retry execution: %+v calls=%d", retryExec, calls.Load())
+	}
+}
+
+func TestProjectionStoreExecuteBatchBlocksSubsequentOperationsOnFailure(t *testing.T) {
+	store, current, plan := testProjectionStorePlan(t, t.TempDir(), "projection-v2")
+	if len(plan.Operations) < 2 {
+		t.Fatalf("need at least 2 operations, got %d", len(plan.Operations))
+	}
+	var calls atomic.Int64
+	executor := OperationExecutorFunc(func(_ context.Context, op ProjectionOperation) (OperationResult, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			return OperationResult{}, errors.New("boom")
+		}
+		return OperationResult{OperationID: op.OperationID, Outcome: OperationSucceeded}, nil
+	})
+	execution, err := store.ExecuteBatch(context.Background(), plan, current, executor)
+	if err != nil {
+		t.Fatalf("ExecuteBatch failure should persist failed run, got err=%v", err)
+	}
+	if execution.PointerAdvanced || execution.Report.RunState != RunFailed {
+		t.Fatalf("expected failed run without pointer advance, got %+v", execution)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected executor to stop after first failure, calls=%d", calls.Load())
+	}
+	assertServingVersion(t, store, "projection-v1")
+
+	batchResults, err := store.readBatchResultsLocked(plan.Run.RunID)
+	if err != nil {
+		t.Fatalf("read batch receipts: %v", err)
+	}
+	if len(batchResults) != len(plan.Operations) {
+		t.Fatalf("batch receipt count = %d, want %d", len(batchResults), len(plan.Operations))
+	}
+	byID := make(map[string]OperationResult, len(batchResults))
+	for _, r := range batchResults {
+		byID[r.OperationID] = r
+	}
+	if byID[plan.Operations[0].OperationID].ErrorCode != "operation_execution_failed" {
+		t.Fatalf("first op receipt = %+v, want operation_execution_failed", byID[plan.Operations[0].OperationID])
+	}
+	for _, op := range plan.Operations[1:] {
+		if byID[op.OperationID].ErrorCode != "operation_blocked" {
+			t.Fatalf("subsequent op %s receipt = %+v, want operation_blocked", op.OperationID, byID[op.OperationID])
+		}
+	}
+}
+
+func TestProjectionStoreExecuteBatchRecoversInterruptedPointerOwnerAndDetectsConflict(t *testing.T) {
+	store, current, plan := testProjectionStorePlan(t, t.TempDir(), "projection-v2")
+	injected := errors.New("crash right after pointer advance")
+	store.afterPointerAdvanced = func(ServingPointer) error { return injected }
+
+	if _, err := store.ExecuteBatch(context.Background(), plan, current, successfulCountingExecutor(nil)); !errors.Is(err, injected) {
+		t.Fatalf("first ExecuteBatch error = %v, want injected", err)
+	}
+	store.afterPointerAdvanced = nil
+	assertServingVersion(t, store, "projection-v2")
+
+	// Next successor plan triggers reconcilePointerOwnerLocked over batch_receipts.json.
+	servingV2, err := store.ServingProjection()
+	if err != nil {
+		t.Fatalf("ServingProjection v2: %v", err)
+	}
+	planV3 := testProjectionStorePlanFromCurrent(t, servingV2, "projection-v3")
+	execV3, err := store.ExecuteBatch(context.Background(), planV3, servingV2, successfulCountingExecutor(nil))
+	if err != nil {
+		t.Fatalf("ExecuteBatch v3 after crash recovery: %v", err)
+	}
+	if !execV3.PointerAdvanced {
+		t.Fatal("v3 did not advance pointer after batch crash recovery")
+	}
+	assertServingVersion(t, store, "projection-v3")
+	runV2, err := store.Run(plan.Run.RunID)
+	if err != nil || runV2.State != RunSucceeded {
+		t.Fatalf("recovered v2 run = (%+v, %v), want RunSucceeded", runV2, err)
+	}
+
+	// Conflicting individual receipt alongside batch_receipts.json must fail closed with ErrJournalConflict.
+	conflictStore, conflictBase, conflictPlan := testProjectionStorePlan(t, t.TempDir(), "projection-v2")
+	if err := conflictStore.Stage(conflictPlan); err != nil {
+		t.Fatal(err)
+	}
+	batchRes := []OperationResult{{
+		OperationID: conflictPlan.Operations[0].OperationID,
+		Outcome:     OperationSucceeded,
+	}}
+	if err := conflictStore.writeBatchResultsOnceLocked(conflictPlan, batchRes); err != nil {
+		t.Fatal(err)
+	}
+	if err := conflictStore.RecordResult(conflictPlan, OperationResult{
+		OperationID: conflictPlan.Operations[0].OperationID,
+		Outcome:     OperationFailed,
+		ErrorCode:   "operation_execution_failed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conflictStore.ExecuteBatch(context.Background(), conflictPlan, conflictBase, successfulCountingExecutor(nil)); !errors.Is(err, ErrJournalConflict) {
+		t.Fatalf("conflicting batch vs individual receipt error = %v, want ErrJournalConflict", err)
+	}
+}
