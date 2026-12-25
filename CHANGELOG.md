@@ -3,6 +3,50 @@
 This project follows semantic versioning. GitHub Releases remains the source of
 truth for published tags and binary assets.
 
+## [0.7.0] - 2026-12-25
+
+### Added
+
+- **Multi-Replica HA State Coordination & Distributed Rate Limiting (`internal/gateway`, `cmd/knote/serve.go`)**:
+  Added pluggable, content-free `StateCoordinator` and `DistributedRateLimiter`
+  contracts (`ClusterState` v1 with monotonic `cluster_epoch`, canonical
+  `retired_resources`, and bounded 64-epoch `recent_revocations`, documented in
+  `doc/adr/0008-multi-replica-state-coordination.md`) with two zero-new-dependency
+  implementations: `FileStateCoordinator` (`KNOTE_CLUSTER_STATE_PATH`) using
+  cross-platform OS file locks and atomic temp-sync-replace writes, and a
+  pure-Go stdlib RESP2 `RedisStateCoordinator` (`KNOTE_CLUSTER_REDIS_URL`,
+  supporting `redis://` / `rediss://`, `AUTH`, `SELECT`, optimistic
+  `WATCH`/`MULTI`/`EXEC` CAS, and SHA-256-keyed `INCR`/`PEXPIRE` distributed
+  rate limiting) (#142).
+- **Zero-Dependency Prometheus `/metrics` & Distroless Docker Packaging (`internal/gateway`, `cmd/knote`, `Dockerfile`, `docker-compose.yml`)**:
+  Added closed-cardinality, content-free Prometheus `0.0.4` exposition at
+  `GET /metrics` (`--enable-metrics`, optional `KNOTE_METRICS_TOKEN`, and
+  `(*Metrics).TelemetrySink()` bridge for authorized pipeline stages & OpenFGA
+  `BatchCheck` counts), plus multi-stage distroless `Dockerfile`,
+  `.dockerignore`, and sidecar `docker-compose.yml` (#141).
+
+### Changed
+
+- **Batched Projection Receipts, Incremental Chunk Reuse & Journal GC (`internal/catalog`, `internal/knowledge/versioned`, `internal/repository/local`)**:
+  Added `(*catalog.ProjectionStore).ExecuteBatch` persisting all operation
+  receipts in a single atomic `results/batch_receipts.json` file (cutting
+  600-doc Aliyun ECS builds from `140.8s`/`223.8s` to `16.3s`/`16.8s` while
+  keeping `Execute` backward-compatible and fail-closed), added deterministic
+  `ContentDigest` document chunk reuse across rebuilds, and extended
+  `PruneOldArtifactBundles` to prune obsolete `.knote/projections/by-base/`
+  journals under publication lock (cutting 120-doc 4-build workspace footprint
+  from `164.0 MB` to `90.7 MB`) (#140).
+
+### Removed
+
+- **Legacy Dead Session & TUI Event Contracts (`internal/protocol`, `internal/repository`)**:
+  Removed unused `internal/repository/local/session.go`,
+  `internal/protocol/session_authorization*.go`, `Sessions`,
+  `PermissionedSessions`, `RebindablePermissionedSessions`, `SessionSummary`,
+  and legacy `Event*`/`SessionInfo`/`Task*`/`Permission*`/`Confirm*` contracts
+  (`-1,614` lines) while preserving `ProtectedContentBinding` and
+  `.knote/config.yaml` (#139).
+
 ## [0.6.0] - 2026-12-24
 
 ### Added
