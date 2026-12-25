@@ -31,9 +31,9 @@ func TestArtifactBundleManifestRequiresVersionedGraphBindingPair(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy := manifest
-	legacy.GraphBindingContractVersion = GraphBindingContractVersionV1
-	if err := legacy.Validate(); err != nil {
-		t.Fatalf("valid v1 graph binding manifest was rejected: %v", err)
+	legacy.GraphBindingContractVersion = 1
+	if err := legacy.Validate(); err == nil {
+		t.Fatal("unsupported v1 graph binding manifest was accepted")
 	}
 
 	missing := manifest

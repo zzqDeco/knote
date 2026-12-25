@@ -223,7 +223,7 @@ func TestSourceBackedClaimRejectsCrossDocumentVersionAndUndeclaredKeys(t *testin
 	}
 }
 
-func TestFullReconciliationRemovesStaleSourceBackedClaimFromEveryServingProjection(t *testing.T) {
+func TestReplacementProjectionRemovesStaleSourceBackedClaimFromEveryServingProjection(t *testing.T) {
 	currentFixture := newSourceBackedClaimFixture(t, "source-v1", "projection-v1", protocol.DerivationAllRequired)
 	currentCanonical, err := currentFixture.catalog.Canonical()
 	if err != nil {
@@ -241,34 +241,21 @@ func TestFullReconciliationRemovesStaleSourceBackedClaimFromEveryServingProjecti
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := testRun(current.Scope, current.Version, "projection-v2", desiredFixture.document.Snapshot)
-	plan, err := PlanFullReconciliation(run, current, desiredCanonical)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, report, err := Replay(plan, current, SuccessfulResults(plan))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.RunState != RunSucceeded || next.IsServing(currentFixture.claim.Metadata.ResourceID) {
+	next := publishedProjectionFromCatalog(t, desiredCanonical, desiredFixture.document.Snapshot)
+	if next.IsServing(currentFixture.claim.Metadata.ResourceID) {
 		t.Fatalf("stale Claim remained in the serving Catalog: %+v", next)
-	}
-	for _, resource := range next.Resources {
-		if resource.ResourceID == currentFixture.claim.Metadata.ResourceID && resource.ClaimRecord != nil {
-			t.Fatalf("stale Claim record remained in the replacement projection: %+v", resource)
-		}
 	}
 	resources, claims, err := ProjectionGraphBindings(next)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(claims) != 0 {
-		t.Fatalf("stale Claim binding remained after reconciliation: %+v", claims)
+		t.Fatalf("stale Claim binding remained after replacement: %+v", claims)
 	}
 	for _, binding := range resources {
 		if binding.Resource.Type == protocol.ResourceClaim ||
 			binding.Resource.ResourceID == currentFixture.claim.Metadata.ResourceID {
-			t.Fatalf("stale graph Claim resource remained after reconciliation: %+v", binding)
+			t.Fatalf("stale graph Claim resource remained after replacement: %+v", binding)
 		}
 	}
 }

@@ -2,7 +2,6 @@ package repository
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -190,131 +189,6 @@ func TestValidateGraphArtifactPayloadsPreservesLegacyV2WithoutGraphContract(t *t
 	}
 }
 
-func TestValidateGraphArtifactPayloadsUpgradesV1ClaimBindings(t *testing.T) {
-	set := sourceBackedArtifactSet(t)
-	payloads, err := CanonicalArtifactFiles(set)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := make(map[string][]byte, len(payloads))
-	for _, payload := range payloads {
-		files[payload.Descriptor.Path] = payload.Data
-	}
-
-	v1Resources, v1Claims := v1GraphArtifactBindings(set)
-	v1Manifest := set.BundleManifest
-	v1Manifest.GraphBindingContractVersion = protocol.GraphBindingContractVersionV1
-	files["projection.json"] = set.ProjectionJSON
-	files[protocol.GraphBindingsArtifactPath], err = marshalJSONL(v1Resources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files[protocol.ClaimBindingsArtifactPath], err = marshalJSONL(v1Claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v2Field := range [][]byte{
-		[]byte(`"subject_resource_id"`), []byte(`"object_resource_id"`),
-		[]byte(`"source_document_resource_id"`), []byte(`"source_version"`),
-		[]byte(`"provenance_resource_ids"`), []byte(`"supports"`),
-	} {
-		if bytes.Contains(files[protocol.ClaimBindingsArtifactPath], v2Field) {
-			t.Fatalf("v1 compatibility fixture contains v2 field %s", v2Field)
-		}
-	}
-	if err := ValidateGraphArtifactPayloads(v1Manifest, files); err != nil {
-		t.Fatalf("valid v1 graph payload was rejected: %v", err)
-	}
-}
-
-func TestValidateGraphArtifactPayloadsPreservesLegacyV1ClaimResourcesAndPredicates(t *testing.T) {
-	set := sourceBackedArtifactSet(t)
-	var projection catalog.Projection
-	if err := json.Unmarshal(set.ProjectionJSON, &projection); err != nil {
-		t.Fatal(err)
-	}
-	for index := range projection.Resources {
-		if projection.Resources[index].Type == protocol.ResourceClaim {
-			projection.Resources[index].ClaimRecord = nil
-		}
-	}
-	projectionJSON, err := json.Marshal(projection)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v1Resources, v1Claims := v1GraphArtifactBindings(set)
-	v1Claims[0].PredicateKey = protocol.ClaimPredicateKey("pred_ffffffffffffffffffffffffffffffff")
-	claims, err := marshalJSONL(set.Claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	graphBindings, err := marshalJSONL(v1Resources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	claimBindings, err := marshalJSONL(v1Claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest := set.BundleManifest
-	manifest.GraphBindingContractVersion = protocol.GraphBindingContractVersionV1
-	files := map[string][]byte{
-		"projection.json":                  projectionJSON,
-		"claims.jsonl":                     claims,
-		protocol.GraphBindingsArtifactPath: graphBindings,
-		protocol.ClaimBindingsArtifactPath: claimBindings,
-	}
-	if err := ValidateGraphArtifactPayloads(manifest, files); err != nil {
-		t.Fatalf("valid legacy v1 bundle was rejected: %v", err)
-	}
-
-	files[protocol.ClaimBindingsArtifactPath] = nil
-	if err := ValidateGraphArtifactPayloads(manifest, files); err != nil {
-		t.Fatalf("legacy v1 Claim resource without semantic binding was rejected: %v", err)
-	}
-}
-
-func TestValidateGraphArtifactPayloadsRejectsSupportedV1ClaimOutsideProjection(t *testing.T) {
-	set := sourceBackedArtifactSet(t)
-	var projection catalog.Projection
-	if err := json.Unmarshal(set.ProjectionJSON, &projection); err != nil {
-		t.Fatal(err)
-	}
-	for index := range projection.Resources {
-		if projection.Resources[index].Type == protocol.ResourceClaim {
-			projection.Resources[index].ClaimRecord = nil
-		}
-	}
-	projectionJSON, err := json.Marshal(projection)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v1Resources, v1Claims := v1GraphArtifactBindings(set)
-	claims, err := marshalJSONL(set.Claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	graphBindings, err := marshalJSONL(v1Resources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	claimBindings, err := marshalJSONL(v1Claims)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest := set.BundleManifest
-	manifest.GraphBindingContractVersion = protocol.GraphBindingContractVersionV1
-	files := map[string][]byte{
-		"projection.json":                  projectionJSON,
-		"claims.jsonl":                     claims,
-		protocol.GraphBindingsArtifactPath: graphBindings,
-		protocol.ClaimBindingsArtifactPath: claimBindings,
-	}
-	if err := ValidateGraphArtifactPayloads(manifest, files); !errors.Is(err, ErrArtifactProjectionMismatch) {
-		t.Fatalf("supported v1 Claim outside projection error = %v, want generic projection mismatch", err)
-	}
-}
-
 func TestValidateGraphArtifactPayloadsRejectsEmptyLegacyGraphProjection(t *testing.T) {
 	projectionVersion := "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	manifest := protocol.ArtifactBundleManifest{
@@ -378,47 +252,6 @@ func TestValidateGraphArtifactPayloadsRejectsCurrentContractClaimlessLegacyProje
 	if err := ValidateGraphArtifactPayloads(manifest, files); !errors.Is(err, ErrArtifactProjectionMismatch) {
 		t.Fatalf("current claimless legacy projection error = %v, want generic projection mismatch", err)
 	}
-}
-
-func v1GraphArtifactBindings(set ArtifactSet) ([]protocol.GraphResourceBinding, []protocol.ClaimTripleBinding) {
-	v1GraphIDs := make(map[protocol.GraphObjectID]protocol.GraphObjectID, len(set.GraphBindings))
-	v1Resources := append([]protocol.GraphResourceBinding(nil), set.GraphBindings...)
-	for index := range v1Resources {
-		v1Resources[index].Version = protocol.GraphBindingContractVersionV1
-		identity := fmt.Sprintf(
-			"%d\x00%s\x00%s",
-			protocol.GraphBindingContractVersionV1,
-			v1Resources[index].Resource.Versions.Projection,
-			v1Resources[index].Resource.ResourceID,
-		)
-		digest := sha256.Sum256([]byte(identity))
-		v1Resources[index].GraphObjectID = protocol.GraphObjectID(fmt.Sprintf("kg_%x", digest[:16]))
-		v1GraphIDs[set.GraphBindings[index].GraphObjectID] = v1Resources[index].GraphObjectID
-	}
-	protocol.SortGraphResourceBindings(v1Resources)
-	v1Claims := append([]protocol.ClaimTripleBinding(nil), set.ClaimBindings...)
-	for index := range v1Claims {
-		v1Claims[index].Provenance = append([]protocol.GraphObjectID(nil), v1Claims[index].Provenance...)
-		v1Claims[index].Version = protocol.GraphBindingContractVersionV1
-		v1Claims[index].Claim = v1GraphIDs[v1Claims[index].Claim]
-		v1Claims[index].Subject = v1GraphIDs[v1Claims[index].Subject]
-		v1Claims[index].Object = v1GraphIDs[v1Claims[index].Object]
-		v1Claims[index].SourceDocument = v1GraphIDs[v1Claims[index].SourceDocument]
-		for provenanceIndex, graphObjectID := range v1Claims[index].Provenance {
-			v1Claims[index].Provenance[provenanceIndex] = v1GraphIDs[graphObjectID]
-		}
-		sort.Slice(v1Claims[index].Provenance, func(left, right int) bool {
-			return v1Claims[index].Provenance[left] < v1Claims[index].Provenance[right]
-		})
-		v1Claims[index].Supports = nil
-		v1Claims[index].SubjectResourceID = ""
-		v1Claims[index].ObjectResourceID = ""
-		v1Claims[index].SourceDocumentResourceID = ""
-		v1Claims[index].SourceVersion = ""
-		v1Claims[index].ProvenanceResourceIDs = nil
-	}
-	protocol.SortClaimTripleBindings(v1Claims)
-	return v1Resources, v1Claims
 }
 
 func sourceBackedArtifactSet(t *testing.T) ArtifactSet {

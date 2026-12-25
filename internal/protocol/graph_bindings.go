@@ -9,8 +9,7 @@ import (
 )
 
 const (
-	GraphBindingContractVersionV1 = 1
-	GraphBindingContractVersion   = 2
+	GraphBindingContractVersion = 2
 )
 
 const (
@@ -39,7 +38,7 @@ func newGraphObjectID(contractVersion int, projectionVersion string, resourceID 
 }
 
 func IsSupportedGraphBindingContractVersion(version int) bool {
-	return version == GraphBindingContractVersionV1 || version == GraphBindingContractVersion
+	return version == GraphBindingContractVersion
 }
 
 func (id GraphObjectID) Validate() error {
@@ -221,12 +220,8 @@ func (b ClaimTripleBinding) Validate() error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	predicateErr := b.PredicateKey.Validate()
-	if b.Version == GraphBindingContractVersionV1 {
-		predicateErr = b.PredicateKey.validateOpaque()
-	}
-	if predicateErr != nil {
-		return predicateErr
+	if err := b.PredicateKey.Validate(); err != nil {
+		return err
 	}
 	if b.Derivation != DerivationAnySupport && b.Derivation != DerivationAllRequired {
 		return fmt.Errorf("unsupported claim derivation %q", b.Derivation)
@@ -234,31 +229,23 @@ func (b ClaimTripleBinding) Validate() error {
 	if len(b.Provenance) == 0 {
 		return fmt.Errorf("claim binding provenance is required")
 	}
-	if b.Version == GraphBindingContractVersionV1 {
-		if b.SubjectResourceID != "" || b.ObjectResourceID != "" ||
-			b.SourceDocumentResourceID != "" || b.SourceVersion != "" ||
-			len(b.ProvenanceResourceIDs) != 0 || len(b.Supports) != 0 {
-			return fmt.Errorf("claim binding v1 contains v2 identity or support fields")
+	for name, id := range map[string]ResourceID{
+		"subject_resource_id":         b.SubjectResourceID,
+		"object_resource_id":          b.ObjectResourceID,
+		"source_document_resource_id": b.SourceDocumentResourceID,
+	} {
+		if err := id.Validate(); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
-	} else {
-		for name, id := range map[string]ResourceID{
-			"subject_resource_id":         b.SubjectResourceID,
-			"object_resource_id":          b.ObjectResourceID,
-			"source_document_resource_id": b.SourceDocumentResourceID,
-		} {
-			if err := id.Validate(); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		}
-		if err := validateToken("source_version", b.SourceVersion); err != nil {
-			return err
-		}
-		if len(b.ProvenanceResourceIDs) == 0 {
-			return fmt.Errorf("claim binding stable provenance is required")
-		}
-		if len(b.Supports) == 0 {
-			return fmt.Errorf("claim binding grouped provenance is required")
-		}
+	}
+	if err := validateToken("source_version", b.SourceVersion); err != nil {
+		return err
+	}
+	if len(b.ProvenanceResourceIDs) == 0 {
+		return fmt.Errorf("claim binding stable provenance is required")
+	}
+	if len(b.Supports) == 0 {
+		return fmt.Errorf("claim binding grouped provenance is required")
 	}
 	for index, id := range b.Provenance {
 		if err := id.Validate(); err != nil {
@@ -268,31 +255,29 @@ func (b ClaimTripleBinding) Validate() error {
 			return fmt.Errorf("claim binding provenance must be unique and sorted")
 		}
 	}
-	if b.Version == GraphBindingContractVersion {
-		for index, id := range b.ProvenanceResourceIDs {
-			if err := id.Validate(); err != nil {
-				return fmt.Errorf("provenance_resource_ids %d: %w", index, err)
-			}
-			if index > 0 && b.ProvenanceResourceIDs[index-1] >= id {
-				return fmt.Errorf("claim binding provenance_resource_ids must be unique and sorted")
-			}
+	for index, id := range b.ProvenanceResourceIDs {
+		if err := id.Validate(); err != nil {
+			return fmt.Errorf("provenance_resource_ids %d: %w", index, err)
 		}
-		groupedGraph := make([]GraphObjectID, 0)
-		groupedStable := make([]ResourceID, 0)
-		for index, support := range b.Supports {
-			if err := support.Validate(); err != nil {
-				return fmt.Errorf("claim support %d: %w", index, err)
-			}
-			if index > 0 && b.Supports[index-1].SupportKey >= support.SupportKey {
-				return fmt.Errorf("claim supports must be unique and sorted by support_key")
-			}
-			groupedGraph = append(groupedGraph, support.Provenance...)
-			groupedStable = append(groupedStable, support.ProvenanceResourceIDs...)
+		if index > 0 && b.ProvenanceResourceIDs[index-1] >= id {
+			return fmt.Errorf("claim binding provenance_resource_ids must be unique and sorted")
 		}
-		if !graphObjectIDSlicesEqual(b.Provenance, canonicalGraphObjectIDs(groupedGraph)) ||
-			!resourceIDSlicesEqual(b.ProvenanceResourceIDs, canonicalResourceIDs(groupedStable)) {
-			return fmt.Errorf("claim support groups do not match flattened provenance")
+	}
+	groupedGraph := make([]GraphObjectID, 0)
+	groupedStable := make([]ResourceID, 0)
+	for index, support := range b.Supports {
+		if err := support.Validate(); err != nil {
+			return fmt.Errorf("claim support %d: %w", index, err)
 		}
+		if index > 0 && b.Supports[index-1].SupportKey >= support.SupportKey {
+			return fmt.Errorf("claim supports must be unique and sorted by support_key")
+		}
+		groupedGraph = append(groupedGraph, support.Provenance...)
+		groupedStable = append(groupedStable, support.ProvenanceResourceIDs...)
+	}
+	if !graphObjectIDSlicesEqual(b.Provenance, canonicalGraphObjectIDs(groupedGraph)) ||
+		!resourceIDSlicesEqual(b.ProvenanceResourceIDs, canonicalResourceIDs(groupedStable)) {
+		return fmt.Errorf("claim support groups do not match flattened provenance")
 	}
 	return nil
 }
@@ -421,18 +406,12 @@ func ValidateClaimTripleBindings(resources []GraphResourceBinding, claims []Clai
 			}
 			return nil
 		}
-		stableProvenance := claim.ProvenanceResourceIDs
-		if claim.Version == GraphBindingContractVersionV1 {
-			stableProvenance = nil
-		}
-		if err := validateProvenance(claim.Provenance, stableProvenance, "provenance"); err != nil {
+		if err := validateProvenance(claim.Provenance, claim.ProvenanceResourceIDs, "provenance"); err != nil {
 			return err
 		}
-		if claim.Version == GraphBindingContractVersion {
-			for supportIndex, support := range claim.Supports {
-				if err := validateProvenance(support.Provenance, support.ProvenanceResourceIDs, fmt.Sprintf("support %d provenance", supportIndex)); err != nil {
-					return err
-				}
+		for supportIndex, support := range claim.Supports {
+			if err := validateProvenance(support.Provenance, support.ProvenanceResourceIDs, fmt.Sprintf("support %d provenance", supportIndex)); err != nil {
+				return err
 			}
 		}
 		if claimResource.TenantID != source.TenantID || claimResource.KnowledgeBaseID != source.KnowledgeBaseID {
@@ -440,138 +419,6 @@ func ValidateClaimTripleBindings(resources []GraphResourceBinding, claims []Clai
 		}
 	}
 	return nil
-}
-
-// UpgradeGraphBindingContract converts a coherent v1 projection to v2. V1
-// all_required provenance becomes one group, while any_support provenance
-// becomes one independently sufficient group per evidence resource.
-func UpgradeGraphBindingContract(
-	resources []GraphResourceBinding,
-	claims []ClaimTripleBinding,
-) ([]GraphResourceBinding, []ClaimTripleBinding, error) {
-	if err := ValidateClaimTripleBindings(resources, claims); err != nil {
-		return nil, nil, err
-	}
-	if resources[0].Version == GraphBindingContractVersion {
-		return cloneGraphResourceBindings(resources), cloneClaimTripleBindings(claims), nil
-	}
-
-	upgradedResources := make([]GraphResourceBinding, 0, len(resources))
-	upgradedGraphIDs := make(map[GraphObjectID]GraphObjectID, len(resources))
-	resourcesByGraphID := make(map[GraphObjectID]ResourceHandle, len(resources))
-	for _, resource := range resources {
-		upgraded, err := NewGraphResourceBinding(resource.Resource)
-		if err != nil {
-			return nil, nil, err
-		}
-		upgradedResources = append(upgradedResources, upgraded)
-		upgradedGraphIDs[resource.GraphObjectID] = upgraded.GraphObjectID
-		resourcesByGraphID[resource.GraphObjectID] = resource.Resource
-	}
-	SortGraphResourceBindings(upgradedResources)
-
-	upgradedClaims := make([]ClaimTripleBinding, 0, len(claims))
-	for _, claim := range claims {
-		// V1 accepted opaque predicate digests before the checked-in allowlist.
-		// Keep those bundles readable without promoting undeclared edges into v2.
-		if !isSupportedClaimPredicateKey(claim.PredicateKey) {
-			continue
-		}
-		upgraded := claim
-		upgraded.Version = GraphBindingContractVersion
-		upgraded.Claim = upgradedGraphIDs[claim.Claim]
-		upgraded.Subject = upgradedGraphIDs[claim.Subject]
-		upgraded.Object = upgradedGraphIDs[claim.Object]
-		upgraded.SourceDocument = upgradedGraphIDs[claim.SourceDocument]
-		upgraded.Provenance = make([]GraphObjectID, 0, len(claim.Provenance))
-		for _, graphID := range claim.Provenance {
-			upgraded.Provenance = append(upgraded.Provenance, upgradedGraphIDs[graphID])
-		}
-		upgraded.Provenance = canonicalGraphObjectIDs(upgraded.Provenance)
-		upgraded.SubjectResourceID = resourcesByGraphID[claim.Subject].ResourceID
-		upgraded.ObjectResourceID = resourcesByGraphID[claim.Object].ResourceID
-		upgraded.SourceDocumentResourceID = resourcesByGraphID[claim.SourceDocument].ResourceID
-		upgraded.SourceVersion = resourcesByGraphID[claim.SourceDocument].Versions.Source
-		upgraded.ProvenanceResourceIDs = make([]ResourceID, 0, len(claim.Provenance))
-		for _, graphID := range claim.Provenance {
-			upgraded.ProvenanceResourceIDs = append(upgraded.ProvenanceResourceIDs, resourcesByGraphID[graphID].ResourceID)
-		}
-		upgraded.ProvenanceResourceIDs = canonicalResourceIDs(upgraded.ProvenanceResourceIDs)
-		upgraded.Supports = nil
-
-		claimResourceID := resourcesByGraphID[claim.Claim].ResourceID
-		switch claim.Derivation {
-		case DerivationAllRequired:
-			key, err := derivedV1ClaimSupportKey(claimResourceID, claim.Derivation, upgraded.ProvenanceResourceIDs)
-			if err != nil {
-				return nil, nil, err
-			}
-			upgraded.Supports = []ClaimSupportBinding{{
-				SupportKey: key, Provenance: append([]GraphObjectID(nil), upgraded.Provenance...),
-				ProvenanceResourceIDs: append([]ResourceID(nil), upgraded.ProvenanceResourceIDs...),
-			}}
-		case DerivationAnySupport:
-			for _, graphID := range claim.Provenance {
-				resourceID := resourcesByGraphID[graphID].ResourceID
-				key, err := derivedV1ClaimSupportKey(claimResourceID, claim.Derivation, []ResourceID{resourceID})
-				if err != nil {
-					return nil, nil, err
-				}
-				upgraded.Supports = append(upgraded.Supports, ClaimSupportBinding{
-					SupportKey: key, Provenance: []GraphObjectID{upgradedGraphIDs[graphID]},
-					ProvenanceResourceIDs: []ResourceID{resourceID},
-				})
-			}
-			sort.Slice(upgraded.Supports, func(i, j int) bool {
-				return upgraded.Supports[i].SupportKey < upgraded.Supports[j].SupportKey
-			})
-		}
-		upgradedClaims = append(upgradedClaims, upgraded)
-	}
-	SortClaimTripleBindings(upgradedClaims)
-	if err := ValidateClaimTripleBindings(upgradedResources, upgradedClaims); err != nil {
-		return nil, nil, err
-	}
-	return upgradedResources, upgradedClaims, nil
-}
-
-func derivedV1ClaimSupportKey(
-	claimResourceID ResourceID,
-	derivation DerivationMode,
-	provenanceResourceIDs []ResourceID,
-) (ClaimSupportKey, error) {
-	parts := make([]string, len(provenanceResourceIDs))
-	for index, resourceID := range provenanceResourceIDs {
-		parts[index] = string(resourceID)
-	}
-	return NewClaimSupportKey(fmt.Sprintf(
-		"v1:%s:%s:%s",
-		claimResourceID,
-		derivation,
-		strings.Join(parts, ","),
-	))
-}
-
-func cloneGraphResourceBindings(bindings []GraphResourceBinding) []GraphResourceBinding {
-	return append([]GraphResourceBinding(nil), bindings...)
-}
-
-func cloneClaimTripleBindings(bindings []ClaimTripleBinding) []ClaimTripleBinding {
-	cloned := append([]ClaimTripleBinding(nil), bindings...)
-	for index := range cloned {
-		cloned[index].Provenance = append([]GraphObjectID(nil), bindings[index].Provenance...)
-		cloned[index].ProvenanceResourceIDs = append([]ResourceID(nil), bindings[index].ProvenanceResourceIDs...)
-		cloned[index].Supports = append([]ClaimSupportBinding(nil), bindings[index].Supports...)
-		for supportIndex := range cloned[index].Supports {
-			cloned[index].Supports[supportIndex].Provenance = append(
-				[]GraphObjectID(nil), bindings[index].Supports[supportIndex].Provenance...,
-			)
-			cloned[index].Supports[supportIndex].ProvenanceResourceIDs = append(
-				[]ResourceID(nil), bindings[index].Supports[supportIndex].ProvenanceResourceIDs...,
-			)
-		}
-	}
-	return cloned
 }
 
 func SortGraphResourceBindings(bindings []GraphResourceBinding) {

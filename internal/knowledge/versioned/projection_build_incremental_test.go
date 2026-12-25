@@ -55,10 +55,9 @@ func TestVersionedBuildIncrementalChunkReuseParityWithColdBuild(t *testing.T) {
 		t.Fatalf("ReadCurrentArtifactBundle (incremental): %v", err)
 	}
 
-	// Verify batch_receipts.json was written for the projection run.
-	batchMatches, err := filepath.Glob(filepath.Join(incStore.ProjectionStoreRoot(), "by-base", "*", "successors", incRes.BundleManifest.ProjectionVersion, "runs", "*", "results", "batch_receipts.json"))
-	if err != nil || len(batchMatches) == 0 {
-		t.Fatalf("expected batch_receipts.json for projection %s, glob=(%v, %v)", incRes.BundleManifest.ProjectionVersion, batchMatches, err)
+	// Verify no legacy .knote/projections WAL directory is created.
+	if _, err := os.Stat(filepath.Join(incWS, ".knote", "projections")); !os.IsNotExist(err) {
+		t.Fatalf("expected no .knote/projections WAL directory, stat err=%v", err)
 	}
 
 	// Workspace 2: cold build directly from the final v2 sources.

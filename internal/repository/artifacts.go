@@ -256,39 +256,23 @@ func ValidateGraphArtifactPayloads(
 	if err != nil {
 		return ErrArtifactProjectionMismatch
 	}
-	graphBindingCount := len(graphBindings)
-	claimBindingCount := len(claimBindings)
-	if manifest.GraphBindingContractVersion == protocol.GraphBindingContractVersionV1 {
-		graphBindings, claimBindings, err = protocol.UpgradeGraphBindingContract(graphBindings, claimBindings)
-		if err != nil {
-			return ErrArtifactProjectionMismatch
-		}
-	}
-	projection, projectionErr := decodeProjection(files["projection.json"])
-	projectionResourceCount := len(projection.Resources)
-	if projectionErr != nil {
-		projectionResourceCount = len(graphBindings)
-		if err := validateLegacyGraphArtifactProjection(
-			manifest, files["projection.json"], claims, graphBindings, claimBindings,
-		); err != nil {
-			return ErrArtifactProjectionMismatch
-		}
+	projection, err := decodeProjection(files["projection.json"])
+	if err != nil {
+		return ErrArtifactProjectionMismatch
 	}
 	counts := map[string]int{
-		"projection.json":                  projectionResourceCount,
+		"projection.json":                  len(projection.Resources),
 		"claims.jsonl":                     len(claims),
-		protocol.GraphBindingsArtifactPath: graphBindingCount,
-		protocol.ClaimBindingsArtifactPath: claimBindingCount,
+		protocol.GraphBindingsArtifactPath: len(graphBindings),
+		protocol.ClaimBindingsArtifactPath: len(claimBindings),
 	}
 	for _, descriptor := range manifest.Files {
 		if count, ok := counts[descriptor.Path]; ok && descriptor.Count != count {
 			return ErrArtifactProjectionMismatch
 		}
 	}
-	if projectionErr == nil {
-		if err := validateDecodedGraphArtifactProjection(manifest, projection, claims, graphBindings, claimBindings); err != nil {
-			return ErrArtifactProjectionMismatch
-		}
+	if err := validateDecodedGraphArtifactProjection(manifest, projection, claims, graphBindings, claimBindings); err != nil {
+		return ErrArtifactProjectionMismatch
 	}
 	return nil
 }
@@ -329,69 +313,12 @@ func validateGraphArtifactProjection(
 ) error {
 	projection, err := decodeProjection(projectionData)
 	if err != nil {
-		if legacyErr := validateLegacyGraphArtifactProjection(
-			manifest, projectionData, claims, graphBindings, claimBindings,
-		); legacyErr != nil {
-			return fmt.Errorf("decode projection: %w", err)
-		}
-		if len(graphBindings) != projectionResourceCount {
-			return fmt.Errorf("legacy projection resource count differs")
-		}
-		return nil
+		return fmt.Errorf("decode projection: %w", err)
 	}
 	if len(projection.Resources) != projectionResourceCount {
 		return fmt.Errorf("projection resource count differs")
 	}
 	return validateDecodedGraphArtifactProjection(manifest, projection, claims, graphBindings, claimBindings)
-}
-
-func validateLegacyGraphArtifactProjection(
-	manifest protocol.ArtifactBundleManifest,
-	projectionData []byte,
-	claims []protocol.Claim,
-	graphBindings []protocol.GraphResourceBinding,
-	claimBindings []protocol.ClaimTripleBinding,
-) error {
-	var envelope map[string]json.RawMessage
-	decoder := json.NewDecoder(bytes.NewReader(projectionData))
-	if err := decoder.Decode(&envelope); err != nil || len(envelope) != 1 {
-		return ErrArtifactProjectionMismatch
-	}
-	if err := requireJSONEOF(decoder); err != nil {
-		return ErrArtifactProjectionMismatch
-	}
-	var version string
-	if data, ok := envelope["version"]; !ok || json.Unmarshal(data, &version) != nil ||
-		version != manifest.ProjectionVersion {
-		return ErrArtifactProjectionMismatch
-	}
-	if manifest.GraphBindingContractVersion != protocol.GraphBindingContractVersionV1 {
-		return ErrArtifactProjectionMismatch
-	}
-	if len(graphBindings) == 0 || len(claimBindings) != 0 ||
-		protocol.ValidateGraphResourceBindings(graphBindings) != nil {
-		return ErrArtifactProjectionMismatch
-	}
-	versions := graphBindings[0].Resource.Versions
-	if versions.Source != manifest.SourceSnapshot.Version || versions.ACL != manifest.AuthorizationVersion ||
-		versions.Projection != manifest.ProjectionVersion {
-		return ErrArtifactProjectionMismatch
-	}
-	graphClaimIDs := make([]string, 0)
-	for _, binding := range graphBindings {
-		if binding.Resource.Type == protocol.ResourceClaim {
-			graphClaimIDs = append(graphClaimIDs, string(binding.Resource.ResourceID))
-		}
-	}
-	sort.Strings(graphClaimIDs)
-	claimIDs := make([]string, len(claims))
-	for index, claim := range claims {
-		claimIDs[index] = claim.ClaimID
-	}
-	if !reflect.DeepEqual(claimIDs, graphClaimIDs) || manifest.Compatibility.ClaimCount != len(claims) {
-		return ErrArtifactProjectionMismatch
-	}
-	return nil
 }
 
 func validateDecodedGraphArtifactProjection(
@@ -408,13 +335,7 @@ func validateDecodedGraphArtifactProjection(
 		projection.SourceSnapshot.DocumentCount != manifest.SourceSnapshot.DocumentCount {
 		return fmt.Errorf("projection identity differs from manifest")
 	}
-	var err error
-	if manifest.GraphBindingContractVersion == protocol.GraphBindingContractVersionV1 {
-		err = validateUpgradedV1ProjectionGraphBindings(projection, graphBindings, claimBindings)
-	} else {
-		err = catalog.ValidateProjectionGraphBindings(projection, graphBindings, claimBindings)
-	}
-	if err != nil {
+	if err := catalog.ValidateProjectionGraphBindings(projection, graphBindings, claimBindings); err != nil {
 		return fmt.Errorf("graph bindings: %w", err)
 	}
 	expectedClaimIDs := make([]string, 0)
@@ -436,57 +357,6 @@ func validateDecodedGraphArtifactProjection(
 		return fmt.Errorf("claim artifacts differ from projection")
 	}
 	return nil
-}
-
-func validateUpgradedV1ProjectionGraphBindings(
-	projection catalog.Projection,
-	graphBindings []protocol.GraphResourceBinding,
-	claimBindings []protocol.ClaimTripleBinding,
-) error {
-	expectedGraph, err := legacyV1ProjectionGraphBindings(projection)
-	if err != nil || !reflect.DeepEqual(expectedGraph, graphBindings) {
-		return ErrArtifactProjectionMismatch
-	}
-	_, expectedClaims, err := catalog.ProjectionGraphBindings(projection)
-	if err != nil {
-		return ErrArtifactProjectionMismatch
-	}
-	if len(expectedClaims) != len(claimBindings) {
-		return ErrArtifactProjectionMismatch
-	}
-	for index := range expectedClaims {
-		expected := expectedClaims[index]
-		actual := claimBindings[index]
-		expected.Supports = nil
-		actual.Supports = nil
-		if !reflect.DeepEqual(expected, actual) {
-			return ErrArtifactProjectionMismatch
-		}
-	}
-	return nil
-}
-
-func legacyV1ProjectionGraphBindings(projection catalog.Projection) ([]protocol.GraphResourceBinding, error) {
-	bindings := make([]protocol.GraphResourceBinding, 0, len(projection.Resources))
-	for _, resource := range projection.Resources {
-		if !resource.IsServing() {
-			continue
-		}
-		handle, err := resource.ServingHandle()
-		if err != nil {
-			return nil, err
-		}
-		binding, err := protocol.NewGraphResourceBinding(handle)
-		if err != nil {
-			return nil, err
-		}
-		bindings = append(bindings, binding)
-	}
-	protocol.SortGraphResourceBindings(bindings)
-	if err := protocol.ValidateGraphResourceBindings(bindings); err != nil {
-		return nil, err
-	}
-	return bindings, nil
 }
 
 func decodeProjection(data []byte) (catalog.Projection, error) {

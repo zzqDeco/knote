@@ -28,15 +28,7 @@ const (
 
 func (s Store) writeArtifactBundle(ctx context.Context, set repository.ArtifactSet) error {
 	if set.BundleManifest.Version == 0 {
-		payloads, err := repository.CanonicalArtifactFiles(set)
-		if err != nil {
-			return err
-		}
-		artifactsDir := filepath.Join(s.workspace, "artifacts")
-		if err := ensureRealArtifactDirectory(artifactsDir); err != nil {
-			return err
-		}
-		return writeCompatibilityExports(artifactsDir, set.Manifest, payloads)
+		return fmt.Errorf("artifact bundle manifest is required")
 	}
 	base, err := s.currentArtifactPublicationBase(ctx)
 	if err != nil {
@@ -48,8 +40,8 @@ func (s Store) writeArtifactBundle(ctx context.Context, set repository.ArtifactS
 	return s.PublishArtifacts(ctx, base, set.BundleManifest)
 }
 
-// StageArtifacts writes and verifies an immutable candidate bundle and the v1
-// compatibility exports without changing the serving pointer.
+// StageArtifacts writes and verifies an immutable candidate bundle without
+// changing the serving pointer.
 func (s Store) StageArtifacts(ctx context.Context, set repository.ArtifactSet) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -86,9 +78,8 @@ func (s Store) StageArtifacts(ctx context.Context, set repository.ArtifactSet) e
 	return nil
 }
 
-// PublishArtifacts atomically selects a fully staged immutable bundle. The
-// caller must only invoke this after the canonical ProjectionStore CAS has
-// published the same projection version.
+// PublishArtifacts atomically selects a fully staged immutable bundle via
+// compare-and-swap on artifacts/current.json.
 func (s Store) PublishArtifacts(
 	ctx context.Context,
 	base repository.ArtifactPublicationBase,
@@ -135,11 +126,6 @@ func (s Store) PublishArtifacts(
 	if err := validateArtifactBundleDirectory(bundleDir); err != nil {
 		return err
 	}
-	compatibility, err := stageCompatibilityExportsFromBundle(artifactsDir, manifest)
-	if err != nil {
-		return err
-	}
-	defer compatibility.cleanup()
 	currentPath := filepath.Join(artifactsDir, "current.json")
 	if err := validateArtifactFileDestination(currentPath); err != nil {
 		return err
@@ -170,21 +156,7 @@ func (s Store) PublishArtifacts(
 	if err := replaceArtifactFile(pointerTemporary, currentPath); err != nil {
 		return err
 	}
-	if err := syncArtifactDirectory(artifactsDir); err != nil {
-		return err
-	}
-	// current.json is the serving commit point. Compatibility exports are
-	// best-effort after it advances so a partial legacy refresh cannot turn a
-	// successfully selected bundle into a failed build. Keep publication
-	// serialized through the legacy refresh so an older publisher cannot
-	// overwrite exports produced by a newer current pointer.
-	if s.beforeCompatibilityPublish != nil {
-		if err := s.beforeCompatibilityPublish(); err != nil {
-			return nil
-		}
-	}
-	_ = compatibility.publish()
-	return nil
+	return syncArtifactDirectory(artifactsDir)
 }
 
 func (s Store) currentArtifactPublicationBase(ctx context.Context) (repository.ArtifactPublicationBase, error) {
@@ -505,11 +477,7 @@ func (s Store) committableArtifactPaths(ctx context.Context) ([]string, bool, er
 	}
 	manifest, err := s.ReadCurrentArtifactManifest(ctx)
 	if errors.Is(err, repository.ErrArtifactCurrentNotFound) {
-		// Commit prunes unpublished bundles before adding paths. Keep only flat
-		// exports so a staged v2 build cannot delete active v1 data or stage the
-		// publication lock that protects this commit.
-		paths, legacyErr := committableLegacyArtifactPaths(artifactsDir)
-		return paths, true, legacyErr
+		return nil, true, nil
 	}
 	if err != nil {
 		return nil, true, fmt.Errorf("validate selected artifacts for commit: %w", err)
@@ -518,64 +486,12 @@ func (s Store) committableArtifactPaths(ctx context.Context) ([]string, bool, er
 	paths := []string{
 		"artifacts/current.json",
 		filepath.ToSlash(filepath.Join("artifacts", "bundles", manifest.ProjectionID, bundleManifestName)),
-		"artifacts/manifest.json",
-	}
-	bundleDir := filepath.Join(bundlesDir, manifest.ProjectionID)
-	compatibilityManifest, err := marshalIndentedJSON(manifest.Compatibility)
-	if err != nil {
-		return nil, true, err
-	}
-	if err := requireArtifactExport(filepath.Join(artifactsDir, bundleManifestName), compatibilityManifest); err != nil {
-		return nil, true, err
 	}
 	for _, descriptor := range manifest.Files {
-		bundlePath := filepath.Join(bundleDir, descriptor.Path)
 		paths = append(paths, filepath.ToSlash(filepath.Join("artifacts", "bundles", manifest.ProjectionID, descriptor.Path)))
-		if descriptor.Path == "projection.json" {
-			continue
-		}
-		data, err := os.ReadFile(bundlePath)
-		if err != nil {
-			return nil, true, err
-		}
-		if err := requireArtifactExport(filepath.Join(artifactsDir, descriptor.Path), data); err != nil {
-			return nil, true, err
-		}
-		paths = append(paths, filepath.ToSlash(filepath.Join("artifacts", descriptor.Path)))
 	}
 	sort.Strings(paths)
 	return paths, true, nil
-}
-
-func committableLegacyArtifactPaths(artifactsDir string) ([]string, error) {
-	entries, err := os.ReadDir(artifactsDir)
-	if err != nil {
-		return nil, err
-	}
-	var paths []string
-	for _, entry := range entries {
-		switch entry.Name() {
-		case "bundles", "current.json", artifactPublicationLockName:
-			continue
-		}
-		path := filepath.Join(artifactsDir, entry.Name())
-		info, err := os.Lstat(path)
-		if err != nil {
-			return nil, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("legacy artifact is not a regular file: %s", path)
-		}
-		if info.IsDir() {
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("legacy artifact is not a regular file: %s", path)
-		}
-		paths = append(paths, filepath.ToSlash(filepath.Join("artifacts", entry.Name())))
-	}
-	sort.Strings(paths)
-	return paths, nil
 }
 
 func (s Store) pruneUnselectedArtifactBundles(ctx context.Context) error {
@@ -612,20 +528,6 @@ func (s Store) pruneUnselectedArtifactBundles(ctx context.Context) error {
 		}
 	}
 	return syncArtifactDirectory(bundlesDir)
-}
-
-func requireArtifactExport(path string, expected []byte) error {
-	if err := validateArtifactFileDestination(path); err != nil {
-		return fmt.Errorf("validate selected artifact export for commit: %w", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read selected artifact export for commit: %w", err)
-	}
-	if !bytes.Equal(data, expected) {
-		return fmt.Errorf("selected artifact export %q does not match current bundle", filepath.Base(path))
-	}
-	return nil
 }
 
 func ensureImmutableBundle(bundleDir string, payloads []repository.ArtifactFilePayload, manifestData []byte) error {
@@ -784,87 +686,6 @@ func verifyStagedArtifactBundle(
 	return nil
 }
 
-func writeCompatibilityExports(artifactsDir string, manifest protocol.ArtifactManifest, payloads []repository.ArtifactFilePayload) error {
-	for _, payload := range payloads {
-		if payload.Descriptor.Path == "projection.json" {
-			continue
-		}
-		if err := atomicWriteBytes(filepath.Join(artifactsDir, payload.Descriptor.Path), payload.Data); err != nil {
-			return err
-		}
-	}
-	return writeJSON(filepath.Join(artifactsDir, "manifest.json"), manifest)
-}
-
-type stagedArtifactFile struct {
-	destination string
-	temporary   string
-}
-
-type stagedCompatibilityExports struct {
-	files []stagedArtifactFile
-}
-
-func stageCompatibilityExportsFromBundle(
-	artifactsDir string,
-	manifest protocol.ArtifactBundleManifest,
-) (stagedCompatibilityExports, error) {
-	bundleDir := filepath.Join(artifactsDir, "bundles", manifest.ProjectionID)
-	exports := make([]repository.ArtifactFilePayload, 0, len(manifest.Files))
-	for _, descriptor := range manifest.Files {
-		if descriptor.Path == "projection.json" {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(bundleDir, descriptor.Path))
-		if err != nil {
-			return stagedCompatibilityExports{}, err
-		}
-		exports = append(exports, repository.ArtifactFilePayload{Descriptor: descriptor, Data: data})
-	}
-	manifestData, err := marshalIndentedJSON(manifest.Compatibility)
-	if err != nil {
-		return stagedCompatibilityExports{}, err
-	}
-	exports = append(exports, repository.ArtifactFilePayload{
-		Descriptor: protocol.ArtifactBundleFile{Path: bundleManifestName},
-		Data:       manifestData,
-	})
-
-	staged := stagedCompatibilityExports{files: make([]stagedArtifactFile, 0, len(exports))}
-	for _, export := range exports {
-		destination := filepath.Join(artifactsDir, export.Descriptor.Path)
-		if err := validateArtifactFileDestination(destination); err != nil {
-			staged.cleanup()
-			return stagedCompatibilityExports{}, err
-		}
-		temporary, err := stageArtifactBytes(destination, export.Data)
-		if err != nil {
-			staged.cleanup()
-			return stagedCompatibilityExports{}, err
-		}
-		staged.files = append(staged.files, stagedArtifactFile{destination: destination, temporary: temporary})
-	}
-	return staged, nil
-}
-
-func (s stagedCompatibilityExports) publish() error {
-	for _, file := range s.files {
-		if err := replaceArtifactFile(file.temporary, file.destination); err != nil {
-			return err
-		}
-	}
-	if len(s.files) == 0 {
-		return nil
-	}
-	return syncArtifactDirectory(filepath.Dir(s.files[0].destination))
-}
-
-func (s stagedCompatibilityExports) cleanup() {
-	for _, file := range s.files {
-		_ = os.Remove(file.temporary)
-	}
-}
-
 func validateArtifactFileDestination(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -874,7 +695,7 @@ func validateArtifactFileDestination(path string) error {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("artifact compatibility export is not a regular file: %s", path)
+		return fmt.Errorf("artifact destination is not a regular file: %s", path)
 	}
 	return nil
 }

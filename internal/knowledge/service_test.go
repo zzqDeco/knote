@@ -271,8 +271,6 @@ func (r *memoryRepo) ReadCurrentProjection(context.Context) ([]byte, error) {
 	return append([]byte(nil), r.artifacts.ProjectionJSON...), nil
 }
 
-func (r *memoryRepo) ProjectionStoreRoot() string { return r.projectionRoot }
-
 func (r *memoryRepo) ReadManifest(context.Context) (protocol.ArtifactManifest, error) {
 	return r.artifacts.Manifest, nil
 }

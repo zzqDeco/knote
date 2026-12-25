@@ -545,12 +545,6 @@ func buildVerifiedBundleSnapshot(snapshot repository.SelectedArtifactBundle) (ve
 	if err != nil {
 		return verifiedBundleSnapshot{}, fmt.Errorf("%w: decode claim bindings", primitive.ErrInvalidGraphBinding)
 	}
-	if snapshot.Manifest.GraphBindingContractVersion == protocol.GraphBindingContractVersionV1 {
-		graphBindings, claimBindings, err = protocol.UpgradeGraphBindingContract(graphBindings, claimBindings)
-		if err != nil {
-			return verifiedBundleSnapshot{}, fmt.Errorf("%w: upgrade v1 graph contract", primitive.ErrInvalidGraphBinding)
-		}
-	}
 	if err := protocol.ValidateGraphResourceBindings(graphBindings); err != nil {
 		return verifiedBundleSnapshot{}, fmt.Errorf("%w: invalid graph bindings", primitive.ErrInvalidGraphBinding)
 	}

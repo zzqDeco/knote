@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -295,7 +294,7 @@ func TestProjectionIdentityExcludesAbsoluteWorkspacePaths(t *testing.T) {
 	}
 }
 
-func TestServiceFailedStageLeavesCatalogAndArtifactPointersServingPriorVersionAndAllowsRetry(t *testing.T) {
+func TestServiceFailedStageLeavesArtifactPointerServingPriorVersionAndAllowsRetry(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	repo.config.Knowledge.Namespace = "FailureTest"
@@ -314,23 +313,6 @@ func TestServiceFailedStageLeavesCatalogAndArtifactPointersServingPriorVersionAn
 	if repo.artifacts.BundleManifest.ProjectionVersion != first.BundleManifest.ProjectionVersion {
 		t.Fatalf("failed projection replaced artifact pointer: got=%s want=%s",
 			repo.artifacts.BundleManifest.ProjectionVersion, first.BundleManifest.ProjectionVersion)
-	}
-	empty, err := emptyBaseProjection(catalog.Scope{TenantID: localTenantID, KnowledgeBaseID: canonicalNamespace(repo.config.Knowledge.Namespace)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := catalog.NewProjectionStore(projectionJournalRoot(
-		repo.projectionRoot, empty.Version, first.BundleManifest.ProjectionVersion,
-	))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pointer, err := store.ServingPointer()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pointer.ProjectionVersion != first.BundleManifest.ProjectionVersion {
-		t.Fatalf("failed projection advanced catalog pointer: got=%s want=%s", pointer.ProjectionVersion, first.BundleManifest.ProjectionVersion)
 	}
 
 	// Clearing stage error allows retrying unchanged projection cleanly.
@@ -411,7 +393,7 @@ func TestServiceBuildFailsClosedWhenSourcesAreAllBlank(t *testing.T) {
 	}
 }
 
-func TestServiceDivergentSuccessorAfterCheckoutIgnoresStalePrivateJournal(t *testing.T) {
+func TestServiceDivergentSuccessorAfterCheckoutPublishesDistinctProjection(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	repo.config.Knowledge.Namespace = "CheckoutJournalTest"
@@ -440,11 +422,6 @@ func TestServiceDivergentSuccessorAfterCheckoutIgnoresStalePrivateJournal(t *tes
 		t.Fatalf("divergent checkout reused projection: base=%s branch-a=%s branch-b=%s",
 			base.BundleManifest.ProjectionVersion, branchA.BundleManifest.ProjectionVersion,
 			branchB.BundleManifest.ProjectionVersion)
-	}
-	for _, successor := range []string{branchA.BundleManifest.ProjectionVersion, branchB.BundleManifest.ProjectionVersion} {
-		if _, err := os.Stat(projectionJournalRoot(repo.projectionRoot, base.BundleManifest.ProjectionVersion, successor)); err != nil {
-			t.Fatalf("successor journal %s: %v", successor, err)
-		}
 	}
 }
 
@@ -480,7 +457,7 @@ func TestServiceDivergentSuccessorRejectsChangedPublicBase(t *testing.T) {
 	}
 }
 
-func TestServiceArtifactPointerFailureRollsBackCatalogAndRetryCommitsTogether(t *testing.T) {
+func TestServiceArtifactPointerFailurePreservesPriorBundleAndRetryCommits(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	repo.config.Knowledge.Namespace = "RecoveryTest"
@@ -499,26 +476,6 @@ func TestServiceArtifactPointerFailureRollsBackCatalogAndRetryCommitsTogether(t 
 	if repo.artifacts.BundleManifest.ProjectionVersion != first.BundleManifest.ProjectionVersion {
 		t.Fatal("failed public pointer publication changed selected artifacts")
 	}
-	store, err := catalog.NewProjectionStore(projectionJournalRoot(
-		repo.projectionRoot,
-		first.BundleManifest.ProjectionVersion,
-		failed.BundleManifest.ProjectionVersion,
-	))
-	if err != nil {
-		t.Fatal(err)
-	}
-	servingAfterFailure, err := store.ServingProjection()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if servingAfterFailure.Version != first.BundleManifest.ProjectionVersion {
-		t.Fatalf("artifact failure left Catalog at %s while artifacts served %s",
-			servingAfterFailure.Version, repo.artifacts.BundleManifest.ProjectionVersion)
-	}
-	rolledBackCandidate := filepath.Join(store.Root(), "projections", failed.BundleManifest.ProjectionVersion+".json")
-	if _, err := os.Stat(rolledBackCandidate); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("rolled back Catalog candidate still exists: %v", err)
-	}
 	repo.publishErr = nil
 	recovered, err := svc.Build(ctx)
 	if err != nil {
@@ -526,19 +483,9 @@ func TestServiceArtifactPointerFailureRollsBackCatalogAndRetryCommitsTogether(t 
 	}
 	if recovered.BundleManifest.ProjectionVersion != failed.BundleManifest.ProjectionVersion ||
 		repo.artifacts.BundleManifest.ProjectionVersion != failed.BundleManifest.ProjectionVersion {
-		t.Fatalf("retry did not finish the catalog-selected projection: failed=%s recovered=%s current=%s",
+		t.Fatalf("retry did not finish the selected projection: failed=%s recovered=%s current=%s",
 			failed.BundleManifest.ProjectionVersion, recovered.BundleManifest.ProjectionVersion,
 			repo.artifacts.BundleManifest.ProjectionVersion)
-	}
-	servingAfterRetry, err := store.ServingProjection()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if servingAfterRetry.Version != repo.artifacts.BundleManifest.ProjectionVersion ||
-		servingAfterRetry.Version != recovered.BundleManifest.ProjectionVersion {
-		t.Fatalf("retry diverged Catalog and artifact pointers: catalog=%s artifact=%s result=%s",
-			servingAfterRetry.Version, repo.artifacts.BundleManifest.ProjectionVersion,
-			recovered.BundleManifest.ProjectionVersion)
 	}
 }
 
@@ -727,8 +674,6 @@ func (r *memoryRepo) ReadCurrentProjection(context.Context) ([]byte, error) {
 	}
 	return append([]byte(nil), r.artifacts.ProjectionJSON...), nil
 }
-
-func (r *memoryRepo) ProjectionStoreRoot() string { return r.projectionRoot }
 
 func (r *memoryRepo) ReadManifest(context.Context) (protocol.ArtifactManifest, error) {
 	return r.artifacts.Manifest, nil
