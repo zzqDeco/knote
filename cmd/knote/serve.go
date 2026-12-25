@@ -27,9 +27,13 @@ const (
 	mcpJWKSURLEnv     = "KNOTE_MCP_JWKS_URL"
 	mcpJWTIssuerEnv   = "KNOTE_MCP_JWT_ISSUER"
 	mcpJWTAudienceEnv = "KNOTE_MCP_JWT_AUDIENCE"
-	adminTokenEnv     = "KNOTE_ADMIN_TOKEN"
-	adminAuditPathEnv = "KNOTE_ADMIN_AUDIT_PATH"
-	metricsTokenEnv   = "KNOTE_METRICS_TOKEN"
+	adminTokenEnv          = "KNOTE_ADMIN_TOKEN"
+	adminAuditPathEnv      = "KNOTE_ADMIN_AUDIT_PATH"
+	metricsTokenEnv        = "KNOTE_METRICS_TOKEN"
+	clusterStatePathEnv    = "KNOTE_CLUSTER_STATE_PATH"
+	clusterRedisURLEnv     = "KNOTE_CLUSTER_REDIS_URL"
+	clusterKeyPrefixEnv    = "KNOTE_CLUSTER_KEY_PREFIX"
+	clusterSyncIntervalEnv = "KNOTE_CLUSTER_SYNC_INTERVAL"
 
 	defaultServeRateLimitRPM  = 300
 	defaultServeMaxConcurrent = 64
@@ -53,6 +57,15 @@ type serveRuntime struct {
 	StdioClaims    gateway.PrincipalClaims
 	Backend        string
 	EmbeddingModel string
+	ClusterMode    string
+	coordinator    gateway.StateCoordinator
+}
+
+func (r *serveRuntime) Close() error {
+	if r == nil || r.coordinator == nil {
+		return nil
+	}
+	return r.coordinator.Close()
 }
 
 func runServeCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -72,6 +85,7 @@ func runServeCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	defer func() { _ = rt.Close() }()
 
 	if opts.MCPStdio {
 		if err := rt.MCPHandler.ServeStdio(ctx, stdin, stdout, rt.StdioClaims); err != nil {
@@ -84,8 +98,15 @@ func runServeCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 	srv := gateway.NewHTTPServer(opts.ListenAddr, rt.HTTPHandler)
 	errCh := make(chan error, 1)
 	go func() {
+		var extras []string
 		if rt.EmbeddingModel != "" {
-			fmt.Fprintf(stderr, "knote mcp gateway listening on %s (backend=%s, vector_model=%s)\n", opts.ListenAddr, rt.Backend, rt.EmbeddingModel)
+			extras = append(extras, "vector_model="+rt.EmbeddingModel)
+		}
+		if rt.ClusterMode != "" {
+			extras = append(extras, "cluster="+rt.ClusterMode)
+		}
+		if len(extras) > 0 {
+			fmt.Fprintf(stderr, "knote mcp gateway listening on %s (backend=%s, %s)\n", opts.ListenAddr, rt.Backend, strings.Join(extras, ", "))
 		} else {
 			fmt.Fprintf(stderr, "knote mcp gateway listening on %s (backend=%s)\n", opts.ListenAddr, rt.Backend)
 		}
@@ -315,12 +336,24 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, fmt.Errorf("initialize authorized service: %w", err)
 	}
 
+	coordinator, distributedLimiter, clusterMode, err := loadOptionalClusterCoordinator(openFGA, opts.RateLimitRPM)
+	if err != nil {
+		return nil, err
+	}
+	closeCoordinatorOnErr := true
+	defer func() {
+		if closeCoordinatorOnErr && coordinator != nil {
+			_ = coordinator.Close()
+		}
+	}()
+
 	scopeMgr, err := gateway.NewScopeManager(ctx, gateway.ScopeManagerOptions{
 		StoreID:              openFGA.StoreID,
 		AuthorizationModelID: openFGA.AuthorizationModelID,
 		BackendName:          backendName,
 		Cache:                cache,
 		ScopeProvider:        loader,
+		Coordinator:          coordinator,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize gateway scope manager: %w", err)
@@ -341,6 +374,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		AllowedOrigins:        opts.AllowedOrigins,
 		ServerVersion:         version,
 		RateLimitPerMinute:    opts.RateLimitRPM,
+		DistributedLimiter:    distributedLimiter,
 		MaxConcurrentRequests: opts.MaxConcurrent,
 		AdminAuditWriter:      adminAuditWriter,
 		Metrics:               gatewayMetrics,
@@ -351,13 +385,78 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, err
 	}
 
+	closeCoordinatorOnErr = false
 	return &serveRuntime{
 		HTTPHandler:    httpHandler,
 		MCPHandler:     mcpHandler,
 		StdioClaims:    stdioClaims,
 		Backend:        backendName,
 		EmbeddingModel: embeddingModel,
+		ClusterMode:    clusterMode,
+		coordinator:    coordinator,
 	}, nil
+}
+
+func loadOptionalClusterCoordinator(
+	openFGA authz.OpenFGAConfig,
+	rateLimitRPM int,
+) (gateway.StateCoordinator, gateway.DistributedRateLimiter, string, error) {
+	statePath := os.Getenv(clusterStatePathEnv)
+	redisURL := strings.TrimSpace(os.Getenv(clusterRedisURLEnv))
+	hasFile := strings.TrimSpace(statePath) != ""
+	hasRedis := redisURL != ""
+	if hasFile && hasRedis {
+		return nil, nil, "", fmt.Errorf("only one of %s or %s may be configured", clusterStatePathEnv, clusterRedisURLEnv)
+	}
+	if !hasFile && !hasRedis {
+		return nil, nil, "", nil
+	}
+
+	syncInterval := gateway.DefaultClusterSyncInterval
+	useExplicit := false
+	if rawInterval := strings.TrimSpace(os.Getenv(clusterSyncIntervalEnv)); rawInterval != "" {
+		parsed, err := time.ParseDuration(rawInterval)
+		if err != nil || parsed < 0 {
+			return nil, nil, "", fmt.Errorf("%s must be a non-negative Go duration", clusterSyncIntervalEnv)
+		}
+		syncInterval = parsed
+		useExplicit = true
+	}
+
+	if hasFile {
+		coord, err := gateway.NewFileStateCoordinator(gateway.FileCoordinatorConfig{
+			Path:                 statePath,
+			StoreID:              openFGA.StoreID,
+			AuthorizationModelID: openFGA.AuthorizationModelID,
+			SyncInterval:         syncInterval,
+			UseExplicitInterval:  useExplicit,
+		})
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("configure file cluster coordinator: %w", err)
+		}
+		return coord, nil, "file", nil
+	}
+
+	coord, err := gateway.NewRedisStateCoordinator(gateway.RedisCoordinatorConfig{
+		URL:                  redisURL,
+		StoreID:              openFGA.StoreID,
+		AuthorizationModelID: openFGA.AuthorizationModelID,
+		KeyPrefix:            strings.TrimSpace(os.Getenv(clusterKeyPrefixEnv)),
+		SyncInterval:         syncInterval,
+		UseExplicitInterval:  useExplicit,
+	})
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("configure redis cluster coordinator: %w", err)
+	}
+	var limiter gateway.DistributedRateLimiter
+	if rateLimitRPM > 0 {
+		limiter, err = coord.RateLimiter(rateLimitRPM)
+		if err != nil {
+			_ = coord.Close()
+			return nil, nil, "", fmt.Errorf("configure redis distributed rate limiter: %w", err)
+		}
+	}
+	return coord, limiter, "redis", nil
 }
 
 type adminAuditFileWriter struct {

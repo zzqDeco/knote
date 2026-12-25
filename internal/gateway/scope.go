@@ -29,6 +29,7 @@ type ScopeManagerOptions struct {
 	BackendName          string
 	Cache                *authorized.QueryCache
 	ScopeProvider        ScopeProvider
+	Coordinator          StateCoordinator
 	Now                  func() time.Time
 }
 
@@ -63,11 +64,14 @@ type ScopeManager struct {
 	publisher     *authz.AtomicRevisionPublisher
 	lifecycle     *authz.EpochRevocationLifecycle
 	scopeProvider ScopeProvider
+	coordinator   StateCoordinator
 	now           func() time.Time
 
-	scopeMu    sync.RWMutex
-	scope      authorized.ArtifactAuthorizationScope
-	requestSeq atomic.Uint64
+	scopeMu            sync.RWMutex
+	scope              authorized.ArtifactAuthorizationScope
+	retired            map[protocol.ResourceID]struct{}
+	appliedRevokeEpoch uint64
+	requestSeq         atomic.Uint64
 }
 
 // NewScopeManager reads the initial selected bundle scope and initializes atomic
@@ -123,17 +127,44 @@ func NewScopeManager(ctx context.Context, opts ScopeManagerOptions) (*ScopeManag
 	if err != nil {
 		return nil, fmt.Errorf("initialize revocation lifecycle: %w", err)
 	}
-	return &ScopeManager{
-		storeID:       opts.StoreID,
-		modelID:       opts.AuthorizationModelID,
-		backendName:   opts.BackendName,
-		cache:         opts.Cache,
-		publisher:     publisher,
-		lifecycle:     lifecycle,
-		scopeProvider: opts.ScopeProvider,
-		now:           opts.Now,
-		scope:         scope,
-	}, nil
+	mgr := &ScopeManager{
+		storeID:            opts.StoreID,
+		modelID:            opts.AuthorizationModelID,
+		backendName:        opts.BackendName,
+		cache:              opts.Cache,
+		publisher:          publisher,
+		lifecycle:          lifecycle,
+		scopeProvider:      opts.ScopeProvider,
+		coordinator:        opts.Coordinator,
+		now:                opts.Now,
+		scope:              scope,
+		retired:            make(map[protocol.ResourceID]struct{}),
+		appliedRevokeEpoch: 1,
+	}
+	if opts.Coordinator != nil {
+		initialCluster := ClusterState{
+			Version:              ClusterStateVersion,
+			StoreID:              opts.StoreID,
+			AuthorizationModelID: opts.AuthorizationModelID,
+			TenantID:             scope.TenantID,
+			KnowledgeBaseID:      scope.KnowledgeBaseID,
+			ProjectionVersion:    scope.ProjectionVersion,
+			ACLWatermark:         scope.ACLWatermark,
+			ClusterEpoch:         1,
+			UpdatedAt:            mgr.nowUTC(),
+		}
+		clusterState, err := opts.Coordinator.Bootstrap(ctx, initialCluster)
+		if err != nil {
+			return nil, fmt.Errorf("bootstrap cluster state coordinator: %w", err)
+		}
+		mgr.scopeMu.Lock()
+		applyErr := mgr.applyClusterStateLocked(ctx, clusterState)
+		mgr.scopeMu.Unlock()
+		if applyErr != nil {
+			return nil, fmt.Errorf("apply initial cluster state: %w", applyErr)
+		}
+	}
+	return mgr, nil
 }
 
 // BeginRequest constructs a fresh per-request AuthorizationContext strictly from
@@ -147,6 +178,9 @@ func (m *ScopeManager) BeginRequest(
 	}
 	if err := claims.Validate(); err != nil {
 		return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, ErrUnauthorized
+	}
+	if err := m.syncCluster(ctx); err != nil {
+		return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
 	}
 	liveScope, err := m.scopeProvider.CurrentAuthorizationScope(ctx)
 	if err != nil {
@@ -190,6 +224,9 @@ func (m *ScopeManager) FinishRequest(
 	if m == nil || m.publisher == nil || m.lifecycle == nil || m.scopeProvider == nil || ctx == nil {
 		return authorized.ErrProtectedContentUnavailable
 	}
+	if err := m.syncCluster(ctx); err != nil {
+		return authorized.ErrProtectedContentUnavailable
+	}
 	liveScope, err := m.scopeProvider.CurrentAuthorizationScope(ctx)
 	if err != nil || liveScope != m.boundScope() {
 		return authorized.ErrProtectedContentUnavailable
@@ -216,6 +253,34 @@ func (m *ScopeManager) RefreshScope(ctx context.Context) (ScopeStatus, error) {
 	nextScope, err := m.scopeProvider.CurrentAuthorizationScope(ctx)
 	if err != nil {
 		return ScopeStatus{}, fmt.Errorf("read current authorization scope: %w", err)
+	}
+
+	if m.coordinator != nil {
+		clusterState, err := m.coordinator.PublishRefresh(ctx, nextScope, m.nowUTC())
+		if err != nil {
+			return ScopeStatus{}, fmt.Errorf("publish cluster refresh: %w", err)
+		}
+		m.scopeMu.Lock()
+		applyErr := m.applyClusterStateLocked(ctx, clusterState)
+		bound := m.scope
+		m.scopeMu.Unlock()
+		if applyErr != nil {
+			return ScopeStatus{}, fmt.Errorf("apply cluster refresh: %w", applyErr)
+		}
+		rev, err := m.publisher.Current(ctx)
+		if err != nil {
+			return ScopeStatus{}, fmt.Errorf("read authorization revision: %w", err)
+		}
+		return ScopeStatus{
+			TenantID:             bound.TenantID,
+			KnowledgeBaseID:      bound.KnowledgeBaseID,
+			ProjectionVersion:    bound.ProjectionVersion,
+			AuthorizationModelID: rev.AuthorizationModelID,
+			RevisionEpoch:        rev.Epoch,
+			CacheEpoch:           m.cache.Epoch(),
+			Backend:              m.backendName,
+			ScopeInSync:          nextScope == bound,
+		}, nil
 	}
 
 	m.scopeMu.Lock()
@@ -278,6 +343,29 @@ func (m *ScopeManager) Revoke(
 		if err := id.Validate(); err != nil {
 			return RevokeResult{}, fmt.Errorf("%w: %v", authz.ErrInvalidRequest, err)
 		}
+	}
+
+	if m.coordinator != nil {
+		clusterState, err := m.coordinator.PublishRevoke(ctx, canonical, retire, m.nowUTC())
+		if err != nil {
+			return RevokeResult{}, fmt.Errorf("publish cluster revocation: %w", err)
+		}
+		m.scopeMu.Lock()
+		applyErr := m.applyClusterStateLocked(ctx, clusterState)
+		m.scopeMu.Unlock()
+		if applyErr != nil {
+			return RevokeResult{}, fmt.Errorf("apply cluster revocation: %w", applyErr)
+		}
+		rev, err := m.publisher.Current(ctx)
+		if err != nil {
+			return RevokeResult{}, fmt.Errorf("read authorization revision: %w", err)
+		}
+		return RevokeResult{
+			RevisionEpoch: rev.Epoch,
+			CacheEpoch:    m.cache.Epoch(),
+			RevokedCount:  len(canonical),
+			Retired:       retire,
+		}, nil
 	}
 
 	m.scopeMu.Lock()
@@ -343,6 +431,9 @@ func (m *ScopeManager) Status(ctx context.Context) (ScopeStatus, error) {
 	if m == nil || m.publisher == nil || m.scopeProvider == nil || ctx == nil {
 		return ScopeStatus{}, fmt.Errorf("scope manager is unavailable")
 	}
+	if err := m.syncCluster(ctx); err != nil {
+		return ScopeStatus{}, fmt.Errorf("sync cluster state: %w", err)
+	}
 	liveScope, liveErr := m.scopeProvider.CurrentAuthorizationScope(ctx)
 	bound := m.boundScope()
 	rev, err := m.publisher.Current(ctx)
@@ -363,6 +454,123 @@ func (m *ScopeManager) Status(ctx context.Context) (ScopeStatus, error) {
 		Backend:              m.backendName,
 		ScopeInSync:          liveErr == nil && liveScope == bound,
 	}, nil
+}
+
+func (m *ScopeManager) syncCluster(ctx context.Context) error {
+	if m.coordinator == nil {
+		return nil
+	}
+	state, err := m.coordinator.Load(ctx)
+	if err != nil {
+		return err
+	}
+	m.scopeMu.RLock()
+	upToDate := m.appliedRevokeEpoch == state.ClusterEpoch &&
+		m.scope.TenantID == state.TenantID &&
+		m.scope.KnowledgeBaseID == state.KnowledgeBaseID &&
+		m.scope.ProjectionVersion == state.ProjectionVersion &&
+		m.scope.ACLWatermark == state.ACLWatermark &&
+		len(state.RetiredResources) == len(m.retired)
+	m.scopeMu.RUnlock()
+	if upToDate {
+		return nil
+	}
+
+	m.scopeMu.Lock()
+	defer m.scopeMu.Unlock()
+	return m.applyClusterStateLocked(ctx, state)
+}
+
+func (m *ScopeManager) applyClusterStateLocked(ctx context.Context, state ClusterState) error {
+	if err := state.Validate(); err != nil {
+		return err
+	}
+	if err := ensureClusterScopeMatch(state, m.storeID, m.modelID); err != nil {
+		return err
+	}
+	current, err := m.publisher.Current(ctx)
+	if err != nil {
+		return fmt.Errorf("read local authorization revision: %w", err)
+	}
+	if state.ClusterEpoch < current.Epoch {
+		return fmt.Errorf("cluster epoch %d regressed behind local epoch %d", state.ClusterEpoch, current.Epoch)
+	}
+
+	var newRetired []protocol.ResourceID
+	for _, id := range state.RetiredResources {
+		if _, exists := m.retired[id]; !exists {
+			newRetired = append(newRetired, id)
+		}
+	}
+	newRetired = canonicalResourceIDs(newRetired)
+
+	targetScope := authorized.ArtifactAuthorizationScope{
+		TenantID:          state.TenantID,
+		KnowledgeBaseID:   state.KnowledgeBaseID,
+		ProjectionVersion: state.ProjectionVersion,
+		ACLWatermark:      state.ACLWatermark,
+	}
+
+	if state.ClusterEpoch == current.Epoch {
+		if len(newRetired) > 0 || state.ACLWatermark != current.ACLWatermark {
+			return fmt.Errorf("cluster state diverged at epoch %d", state.ClusterEpoch)
+		}
+		m.scope = targetScope
+		m.appliedRevokeEpoch = state.ClusterEpoch
+		return nil
+	}
+
+	target := current
+	target.ACLWatermark = state.ACLWatermark
+	target.Epoch = state.ClusterEpoch
+
+	reservation, err := m.publisher.Reserve(ctx, current, target)
+	if err != nil {
+		return fmt.Errorf("reserve cluster authorization revision: %w", err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			m.publisher.Abort(reservation)
+		}
+	}()
+
+	if len(newRetired) > 0 {
+		transition := authz.RevocationTransition{
+			BaseRevision:       current,
+			TargetRevision:     target,
+			RetiredResourceIDs: newRetired,
+		}
+		if err := m.lifecycle.Prepare(ctx, transition); err != nil {
+			return fmt.Errorf("prepare cluster resource retirement: %w", err)
+		}
+		if err := m.lifecycle.Commit(ctx, transition); err != nil {
+			return fmt.Errorf("commit cluster resource retirement: %w", err)
+		}
+	}
+	for _, batch := range state.RecentRevocations {
+		if batch.Epoch <= m.appliedRevokeEpoch {
+			continue
+		}
+		for _, id := range batch.ResourceIDs {
+			if _, err := m.cache.InvalidateResource(id, batch.UpdatedAt); err != nil {
+				return fmt.Errorf("invalidate cluster revoked resource: %w", err)
+			}
+		}
+	}
+	if _, err := m.cache.RotateEpoch(m.nowUTC()); err != nil {
+		return fmt.Errorf("rotate cache epoch during cluster sync: %w", err)
+	}
+	if err := m.publisher.Publish(ctx, reservation); err != nil {
+		return fmt.Errorf("publish cluster authorization revision: %w", err)
+	}
+	published = true
+	for _, id := range newRetired {
+		m.retired[id] = struct{}{}
+	}
+	m.scope = targetScope
+	m.appliedRevokeEpoch = state.ClusterEpoch
+	return nil
 }
 
 func (m *ScopeManager) boundScope() authorized.ArtifactAuthorizationScope {
