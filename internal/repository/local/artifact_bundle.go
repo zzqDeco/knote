@@ -26,20 +26,6 @@ const (
 	artifactPublicationLockPoll  = 10 * time.Millisecond
 )
 
-func (s Store) writeArtifactBundle(ctx context.Context, set repository.ArtifactSet) error {
-	if set.BundleManifest.Version == 0 {
-		return fmt.Errorf("artifact bundle manifest is required")
-	}
-	base, err := s.currentArtifactPublicationBase(ctx)
-	if err != nil {
-		return err
-	}
-	if err := s.StageArtifacts(ctx, set); err != nil {
-		return err
-	}
-	return s.PublishArtifacts(ctx, base, set.BundleManifest)
-}
-
 // StageArtifacts writes and verifies an immutable candidate bundle without
 // changing the serving pointer.
 func (s Store) StageArtifacts(ctx context.Context, set repository.ArtifactSet) error {
@@ -457,77 +443,6 @@ func (s Store) ReadCurrentArtifactBundle(ctx context.Context) (repository.Select
 		return repository.SelectedArtifactBundle{}, repository.ErrArtifactPublicationStaleBase
 	}
 	return snapshot.Clone(), nil
-}
-
-// committableArtifactPaths returns the exact selected serving snapshot. Other
-// immutable bundles are runtime state and must not be added to Git.
-func (s Store) committableArtifactPaths(ctx context.Context) ([]string, bool, error) {
-	artifactsDir := filepath.Join(s.workspace, "artifacts")
-	bundlesDir := filepath.Join(artifactsDir, "bundles")
-	if _, err := os.Lstat(bundlesDir); errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
-	} else if err != nil {
-		return nil, true, err
-	}
-	if err := validateArtifactBundleDirectory(artifactsDir); err != nil {
-		return nil, true, err
-	}
-	if err := validateArtifactBundleDirectory(bundlesDir); err != nil {
-		return nil, true, err
-	}
-	manifest, err := s.ReadCurrentArtifactManifest(ctx)
-	if errors.Is(err, repository.ErrArtifactCurrentNotFound) {
-		return nil, true, nil
-	}
-	if err != nil {
-		return nil, true, fmt.Errorf("validate selected artifacts for commit: %w", err)
-	}
-
-	paths := []string{
-		"artifacts/current.json",
-		filepath.ToSlash(filepath.Join("artifacts", "bundles", manifest.ProjectionID, bundleManifestName)),
-	}
-	for _, descriptor := range manifest.Files {
-		paths = append(paths, filepath.ToSlash(filepath.Join("artifacts", "bundles", manifest.ProjectionID, descriptor.Path)))
-	}
-	sort.Strings(paths)
-	return paths, true, nil
-}
-
-func (s Store) pruneUnselectedArtifactBundles(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	artifactsDir := filepath.Join(s.workspace, "artifacts")
-	bundlesDir := filepath.Join(artifactsDir, "bundles")
-	if err := validateArtifactBundleDirectory(bundlesDir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("validate artifact bundles before pruning: %w", err)
-	}
-	manifest, err := s.ReadCurrentArtifactManifest(ctx)
-	selectedProjectionID := ""
-	if errors.Is(err, repository.ErrArtifactCurrentNotFound) {
-		// A staged first build may be interrupted before current.json is
-		// published. With no selected bundle, every candidate is disposable.
-	} else if err != nil {
-		return fmt.Errorf("validate selected artifacts before pruning: %w", err)
-	} else {
-		selectedProjectionID = manifest.ProjectionID
-	}
-	entries, err := os.ReadDir(bundlesDir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.Name() == selectedProjectionID {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(bundlesDir, entry.Name())); err != nil {
-			return fmt.Errorf("remove unselected artifact bundle %q: %w", entry.Name(), err)
-		}
-	}
-	return syncArtifactDirectory(bundlesDir)
 }
 
 func ensureImmutableBundle(bundleDir string, payloads []repository.ArtifactFilePayload, manifestData []byte) error {

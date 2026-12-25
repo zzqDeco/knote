@@ -44,7 +44,7 @@ func TestPermissionedAcceptancePolicyOracleAndRetrievalMetrics(t *testing.T) {
 	for _, test := range tests {
 		authorization := fixture.Authorization(test.principal, test.session)
 		started := time.Now()
-		result, queryErr := service.Query(context.Background(), protocol.QueryRequest{
+		result, queryErr := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "What is knote?", Authorization: authorization,
 		})
 		queryLatencies = append(queryLatencies, time.Since(started))
@@ -64,10 +64,6 @@ func TestPermissionedAcceptancePolicyOracleAndRetrievalMetrics(t *testing.T) {
 		got := resourceIDs(result.Evidence.Items)
 		if !reflect.DeepEqual(got, test.want) {
 			acceptanceFatalf(t, invariant, "%s evidence = %v, want %v", test.principal, got, test.want)
-		}
-		if !reflect.DeepEqual(result.Generation.EvidenceResourceIDs, test.want) {
-			acceptanceFatalf(t, invariant, "%s generation evidence = %v, want %v",
-				test.principal, result.Generation.EvidenceResourceIDs, test.want)
 		}
 
 		allowed := make(map[protocol.ResourceID]bool, len(test.want))
@@ -93,11 +89,13 @@ func TestPermissionedAcceptancePolicyOracleAndRetrievalMetrics(t *testing.T) {
 			}
 		}
 
-		if strings.Contains(result.Generation.Answer, fixtureDeniedCanaryContent) {
-			acceptanceFatalf(t, invariant, "%s answer contains the denied canary", test.principal)
-		}
-		if test.principal == fixture.Bob && strings.Contains(result.Generation.Answer, fixtureIntroContent) {
-			acceptanceFatalf(t, invariant, "Bob answer contains Alice-only evidence")
+		for _, item := range result.Evidence.Items {
+			if strings.Contains(item.Content, fixtureDeniedCanaryContent) {
+				acceptanceFatalf(t, invariant, "%s evidence contains the denied canary", test.principal)
+			}
+			if test.principal == fixture.Bob && strings.Contains(item.Content, fixtureIntroContent) {
+				acceptanceFatalf(t, invariant, "Bob evidence contains Alice-only content")
+			}
 		}
 	}
 
@@ -119,9 +117,9 @@ func TestPermissionedAcceptancePolicyOracleAndRetrievalMetrics(t *testing.T) {
 	}
 
 	stats := backend.stats()
-	if len(stats.retrieveRequests) != 2 || len(stats.generateRequests) != 2 || stats.expandCalls != 0 {
-		acceptanceFatalf(t, invariant, "backend calls retrieve=%d generate=%d expand=%d",
-			len(stats.retrieveRequests), len(stats.generateRequests), stats.expandCalls)
+	if len(stats.retrieveRequests) != 2 || stats.expandCalls != 0 {
+		acceptanceFatalf(t, invariant, "backend calls retrieve=%d expand=%d",
+			len(stats.retrieveRequests), stats.expandCalls)
 	}
 	for _, request := range stats.retrieveRequests {
 		if request.Limit != 3 {
@@ -170,7 +168,7 @@ func TestPermissionedAcceptanceVisibleEntityHiddenClaim(t *testing.T) {
 	service := acceptanceService(t, invariant, backend, authorizer, loader, 2, 2)
 	authorization := acceptanceAuthorization("session-visible-entity")
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "Which claims are visible?", Authorization: authorization,
 	})
 	if err != nil {
@@ -179,9 +177,9 @@ func TestPermissionedAcceptanceVisibleEntityHiddenClaim(t *testing.T) {
 	if got, want := resourceIDs(result.Evidence.Items), []protocol.ResourceID{entity.ResourceID}; !reflect.DeepEqual(got, want) {
 		acceptanceFatalf(t, invariant, "evidence=%v, want %v", got, want)
 	}
-	if strings.Contains(result.Generation.Answer, claimContent) ||
+	if strings.Contains(fmt.Sprintf("%+v", result.Evidence), claimContent) ||
 		containsResource(loader.recordedCalls(), claim.ResourceID) {
-		acceptanceFatalf(t, invariant, "protected claim reached loader or generation")
+		acceptanceFatalf(t, invariant, "protected claim reached loader or evidence")
 	}
 	for _, decision := range result.Evidence.Decisions {
 		if decision.Resource.ResourceID == claim.ResourceID {
@@ -298,7 +296,7 @@ func TestPermissionedAcceptanceProvenancePathSemantics(t *testing.T) {
 			}}
 			authorizer := localRecordingAuthorizer(t, invariant, allResources, test.allowed)
 			service := acceptanceService(t, invariant, backend, authorizer, loader, 1, 1)
-			result, err := service.Query(context.Background(), protocol.QueryRequest{
+			result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "Is the path authorized?", Authorization: acceptanceAuthorization("session-" + strings.ReplaceAll(test.name, " ", "-")),
 			})
 
@@ -325,20 +323,16 @@ func TestPermissionedAcceptanceProvenancePathSemantics(t *testing.T) {
 					acceptanceFatalf(t, invariant, "authorized path decisions=%d, want %d",
 						len(result.Evidence.Decisions), test.wantPathResources)
 				}
-				if len(backendStats.generateRequests) != 1 ||
-					!reflect.DeepEqual(evidenceIDs(backendStats.generateRequests[0].Evidence), []protocol.ResourceID{derived.ResourceID}) {
-					acceptanceFatalf(t, invariant, "authorized path generation requests=%v", backendStats.generateRequests)
+				if got := resourceIDs(result.Evidence.Items); !reflect.DeepEqual(got, []protocol.ResourceID{derived.ResourceID}) {
+					acceptanceFatalf(t, invariant, "authorized path evidence=%v", got)
 				}
 				completePaths++
 				return
 			}
 
 			if err == nil {
+				unauthorizedPathParticipation++
 				acceptanceFatalf(t, invariant, "unauthorized or incomplete path succeeded")
-			}
-			if len(backendStats.generateRequests) != 0 {
-				unauthorizedPathParticipation += len(backendStats.generateRequests)
-				acceptanceFatalf(t, invariant, "blocked path reached generation")
 			}
 			if test.deniedIntermediate {
 				foundDeniedCheck := false
@@ -410,7 +404,7 @@ func TestPermissionedAcceptanceAuthorizationFailuresFailClosed(t *testing.T) {
 			authorizer := &recordingAuthorizer{decide: test.decide}
 			service := acceptanceService(t, invariant, backend, authorizer, loader, 2, 2)
 			started := time.Now()
-			_, err := service.Query(context.Background(), protocol.QueryRequest{
+			_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "fail closed", Authorization: acceptanceAuthorization("session-fail-closed-" + test.name),
 			})
 			if elapsed := time.Since(started); elapsed > acceptanceQueryBudget {
@@ -424,10 +418,6 @@ func TestPermissionedAcceptanceAuthorizationFailuresFailClosed(t *testing.T) {
 			}
 			if calls := loader.recordedCalls(); len(calls) != 0 {
 				acceptanceFatalf(t, invariant, "%s reached loader: %v", test.name, calls)
-			}
-			backendStats := backend.stats()
-			if len(backendStats.generateRequests) != 0 {
-				acceptanceFatalf(t, invariant, "%s reached generation", test.name)
 			}
 			authzStats := authorizer.stats()
 			if len(authzStats.requests) != 1 || totalBatchChecks(authzStats.requests) != 2 {
@@ -451,7 +441,7 @@ func TestPermissionedAcceptanceCrossTenantStopsBeforeContentBoundaries(t *testin
 	}}
 	service := acceptanceService(t, invariant, backend, authorizer, loader, 1, 1)
 
-	_, err := service.Query(context.Background(), protocol.QueryRequest{
+	_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "cross tenant", Authorization: acceptanceAuthorization("session-cross-tenant"),
 	})
 	if err == nil {
@@ -464,18 +454,15 @@ func TestPermissionedAcceptanceCrossTenantStopsBeforeContentBoundaries(t *testin
 		acceptanceFatalf(t, invariant, "cross-tenant candidate reached loader")
 	}
 	stats := backend.stats()
-	if len(stats.generateRequests) != 0 {
-		acceptanceFatalf(t, invariant, "cross-tenant candidate reached generator")
-	}
 	if maximum := maxDuration(stats.retrieveLatencies); maximum > acceptanceRetrievalBudget {
 		acceptanceFatalf(t, invariant, "retrieval latency %s exceeds budget %s", maximum, acceptanceRetrievalBudget)
 	}
-	t.Logf("projection=%s authz_model=%s cross_tenant_loader_count=0 cross_tenant_generator_count=0 unauthorized_evidence=0 false_allows=0",
+	t.Logf("projection=%s authz_model=%s cross_tenant_loader_count=0 unauthorized_evidence=0 false_allows=0",
 		acceptanceProjectionVersion, fixture.AuthorizationModelID)
 }
 
 func TestPermissionedAcceptanceRevocationSLO(t *testing.T) {
-	const invariant = "revocation denies cached replay, citation, and subsequent evidence within SLO"
+	const invariant = "revocation denies cached entries, citation, and subsequent evidence within SLO"
 	const revocationSamples = 16
 	latencies := make([]time.Duration, 0, revocationSamples)
 	unauthorizedEvidence := 0
@@ -487,13 +474,13 @@ func TestPermissionedAcceptanceRevocationSLO(t *testing.T) {
 			acceptanceFatalf(t, invariant, "sample %d create cache: %v", sample, err)
 		}
 		application, err := fixture.NewApplication(backend, fixture.ApplicationOptions{
-			Cache: cache, RetrieverVersion: "acceptance-retriever-v1", PromptVersion: "acceptance-prompt-v1",
+			Cache: cache, RetrieverVersion: "acceptance-retriever-v1",
 		})
 		if err != nil {
 			acceptanceFatalf(t, invariant, "sample %d create fixture application: %v", sample, err)
 		}
 		authorization := fixture.Authorization(fixture.Alice, fmt.Sprintf("session-revocation-%02d", sample))
-		result, err := application.Service.Query(context.Background(), protocol.QueryRequest{
+		result, err := application.Service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "What is knote?", Authorization: authorization,
 		})
 		if err != nil {
@@ -502,12 +489,10 @@ func TestPermissionedAcceptanceRevocationSLO(t *testing.T) {
 		if got, want := resourceIDs(result.Evidence.Items), []protocol.ResourceID{fixtureIntroID, fixtureOverviewID}; !reflect.DeepEqual(got, want) {
 			acceptanceFatalf(t, invariant, "sample %d initial evidence=%v, want %v", sample, got, want)
 		}
-		binding, err := protocol.NewProtectedContentBinding(authorization, result.Evidence)
-		if err != nil {
-			acceptanceFatalf(t, invariant, "sample %d create protected binding: %v", sample, err)
-		}
-		if err := application.AuthorizeProtectedContent(context.Background(), authorization, binding); err != nil {
-			acceptanceFatalf(t, invariant, "sample %d protected content denied before revocation: %v", sample, err)
+		if _, err := application.Service.OpenCitation(
+			context.Background(), authorization, result.Evidence, "cite_intro",
+		); err != nil {
+			acceptanceFatalf(t, invariant, "sample %d citation denied before revocation: %v", sample, err)
 		}
 		if err := application.RemoveTuple(authz.Tuple{
 			User: "user:" + fixture.Alice, Relation: authz.RelationMember, Object: "group:fixture-private-readers",
@@ -516,21 +501,13 @@ func TestPermissionedAcceptanceRevocationSLO(t *testing.T) {
 		}
 
 		revokedAt := time.Now().UTC()
-		report, err := application.Apply(context.Background(), authorized.RevocationRequest{
-			Authorization: authorization,
-			Binding:       binding,
-			ResourceIDs:   []protocol.ResourceID{fixtureIntroID},
-			RevokedAt:     revokedAt,
-		})
+		report, err := application.Cache.InvalidateResource(fixtureIntroID, revokedAt)
 		if err != nil {
-			acceptanceFatalf(t, invariant, "sample %d apply revocation: %v", sample, err)
+			acceptanceFatalf(t, invariant, "sample %d invalidate resource: %v", sample, err)
 		}
 		latencies = append(latencies, report.PropagationLatency)
-		if report.InvalidatedResourceCount != 1 || report.DeniedCount != 1 || report.AllowedCount != 1 {
-			acceptanceFatalf(t, invariant, "sample %d revocation report=%+v", sample, report)
-		}
-		if err := application.AuthorizeProtectedContent(context.Background(), authorization, binding); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
-			acceptanceFatalf(t, invariant, "sample %d old protected session access error=%v", sample, err)
+		if report.RemovedEntries != 1 {
+			acceptanceFatalf(t, invariant, "sample %d invalidation report=%+v", sample, report)
 		}
 		if _, err := application.Service.OpenCitation(
 			context.Background(), authorization, result.Evidence, "cite_intro",
@@ -538,7 +515,7 @@ func TestPermissionedAcceptanceRevocationSLO(t *testing.T) {
 			acceptanceFatalf(t, invariant, "sample %d old citation access error=%v", sample, err)
 		}
 
-		after, err := application.Service.Query(context.Background(), protocol.QueryRequest{
+		after, err := application.Service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "What is knote?", Authorization: authorization,
 		})
 		if err != nil {
@@ -547,15 +524,13 @@ func TestPermissionedAcceptanceRevocationSLO(t *testing.T) {
 		if got, want := resourceIDs(after.Evidence.Items), []protocol.ResourceID{fixtureOverviewID}; !reflect.DeepEqual(got, want) {
 			acceptanceFatalf(t, invariant, "sample %d post-revocation evidence=%v, want %v", sample, got, want)
 		}
-		if strings.Contains(after.Generation.Answer, fixtureIntroContent) ||
-			strings.Contains(after.Generation.Answer, fixtureDeniedCanaryContent) {
-			unauthorizedEvidence++
-			acceptanceFatalf(t, invariant, "sample %d post-revocation answer leaked revoked evidence", sample)
-		}
-		for _, resourceID := range after.Generation.EvidenceResourceIDs {
-			if resourceID == fixtureIntroID || resourceID == fixtureDeniedCanaryID {
+		for _, item := range after.Evidence.Items {
+			if strings.Contains(item.Content, fixtureIntroContent) ||
+				strings.Contains(item.Content, fixtureDeniedCanaryContent) ||
+				item.Resource.ResourceID == fixtureIntroID ||
+				item.Resource.ResourceID == fixtureDeniedCanaryID {
 				unauthorizedEvidence++
-				acceptanceFatalf(t, invariant, "sample %d post-revocation generation used %s", sample, resourceID)
+				acceptanceFatalf(t, invariant, "sample %d post-revocation evidence leaked %s", sample, item.Resource.ResourceID)
 			}
 		}
 		stats := backend.stats()

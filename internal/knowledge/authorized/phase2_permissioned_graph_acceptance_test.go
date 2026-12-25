@@ -117,7 +117,7 @@ func TestPhase2PermissionedGraphPolicyOracleAcceptanceMetrics(t *testing.T) {
 				cohort.principal,
 				fmt.Sprintf("session-phase2-%s-%02d", cohort.principal, round),
 			)
-			result, err := service.Query(context.Background(), protocol.QueryRequest{
+			result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "Which Phase 2 graph facts are authorized?", Authorization: authorization,
 			})
 			backendStats := graph.backend.graphStats()
@@ -186,9 +186,9 @@ func TestPhase2PermissionedGraphPolicyOracleAcceptanceMetrics(t *testing.T) {
 				if err == nil {
 					acceptanceFatalf(t, invariant, "%s round %d unexpectedly returned evidence", cohort.principal, round)
 				}
-				if len(backendStats.retrieveRequests) != 0 || len(backendStats.generateRequests) != 0 ||
+				if len(backendStats.retrieveRequests) != 0 ||
 					len(graph.loader.recordedCalls()) != 0 {
-					acceptanceFatalf(t, invariant, "%s crossed retrieval/content/generation after policy denial", cohort.principal)
+					acceptanceFatalf(t, invariant, "%s crossed retrieval/content after policy denial", cohort.principal)
 				}
 				continue
 			}
@@ -211,19 +211,17 @@ func TestPhase2PermissionedGraphPolicyOracleAcceptanceMetrics(t *testing.T) {
 				acceptanceFatalf(t, invariant, "%s round %d evidence package: %v", cohort.principal, round, err)
 			}
 			gotEvidence := resourceIDs(result.Evidence.Items)
-			if !reflect.DeepEqual(gotEvidence, cohort.wantEvidence) ||
-				!reflect.DeepEqual(result.Generation.EvidenceResourceIDs, cohort.wantEvidence) {
-				acceptanceFatalf(t, invariant, "%s round %d evidence=%v generation=%v, want %v",
-					cohort.principal, round, gotEvidence, result.Generation.EvidenceResourceIDs, cohort.wantEvidence)
+			if !reflect.DeepEqual(gotEvidence, cohort.wantEvidence) {
+				acceptanceFatalf(t, invariant, "%s round %d evidence=%v, want %v",
+					cohort.principal, round, gotEvidence, cohort.wantEvidence)
 			}
-			if len(backendStats.retrieveRequests) != 1 || len(backendStats.generateRequests) != 1 {
-				acceptanceFatalf(t, invariant, "%s retrieve/generate calls=%d/%d, want 1/1",
-					cohort.principal, len(backendStats.retrieveRequests), len(backendStats.generateRequests))
+			if len(backendStats.retrieveRequests) != 1 {
+				acceptanceFatalf(t, invariant, "%s retrieve calls=%d, want 1",
+					cohort.principal, len(backendStats.retrieveRequests))
 			}
-			generate := backendStats.generateRequests[0]
-			gotPaths := phase2GeneratePathIDs(generate.Paths)
+			gotPaths := phase2GeneratePathIDs(result.Paths)
 			if !reflect.DeepEqual(gotPaths, cohort.wantPaths) {
-				acceptanceFatalf(t, invariant, "%s generated paths=%v, want %v", cohort.principal, gotPaths, cohort.wantPaths)
+				acceptanceFatalf(t, invariant, "%s paths=%v, want %v", cohort.principal, gotPaths, cohort.wantPaths)
 			}
 			if report.AuthorizedPathCompleteness != 1 ||
 				report.SelectedPathCount != len(cohort.wantPaths) ||
@@ -248,24 +246,24 @@ func TestPhase2PermissionedGraphPolicyOracleAcceptanceMetrics(t *testing.T) {
 					falseAllows++
 				}
 			}
-			for _, path := range generate.Paths {
+			for _, path := range result.Paths {
 				seen := make(map[protocol.ResourceID]struct{}, len(path.Resources))
 				for _, resource := range path.Resources {
 					if !allowed[resource.ResourceID] {
 						unauthorizedPathParticipation++
 					}
 					if _, duplicate := seen[resource.ResourceID]; duplicate {
-						acceptanceFatalf(t, invariant, "%s generated a cyclic path %v", cohort.principal, phase2PathResourceIDs(path))
+						acceptanceFatalf(t, invariant, "%s returned a cyclic path %v", cohort.principal, phase2PathResourceIDs(path))
 					}
 					seen[resource.ResourceID] = struct{}{}
 				}
 			}
-			for _, evidence := range generate.Evidence {
-				if !allowed[evidence.Resource.ResourceID] {
+			for _, item := range result.Evidence.Items {
+				if !allowed[item.Resource.ResourceID] {
 					unauthorizedGeneratorUse++
 				}
 			}
-			phase2AssertProtectedCanariesAbsent(t, invariant, result, generate)
+			phase2AssertProtectedCanariesAbsent(t, invariant, result)
 			phase2AssertDynamicSupports(t, invariant, graph, result)
 			phase2AssertFilteredExpansionFrontiers(t, invariant, cohort.principal, backendStats.expands)
 		}
@@ -344,14 +342,14 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 			acceptanceFatalf(t, invariant, "remove required support viewer: %v", err)
 		}
 		service := graph.newService(t, invariant, oracle, nil, phase2TraversalConfig(3))
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "dynamic all-required denial", Authorization: fixture.Authorization(fixture.Alice, "session-phase2-all-deny"),
 		})
 		if err != nil {
 			acceptanceFatalf(t, invariant, "query failed: %v", err)
 		}
-		if got, want := result.Generation.EvidenceResourceIDs, []protocol.ResourceID{phase2SharedTerminalID}; !reflect.DeepEqual(got, want) {
-			acceptanceFatalf(t, invariant, "generation evidence=%v, want %v", got, want)
+		if got, want := resourceIDs(result.Evidence.Items), []protocol.ResourceID{phase2SharedTerminalID}; !reflect.DeepEqual(got, want) {
+			acceptanceFatalf(t, invariant, "evidence=%v, want %v", got, want)
 		}
 		if result.Traversal == nil || result.Traversal.SelectedPathCount != 2 ||
 			result.Traversal.CompletePathCount != 1 || result.Traversal.AuthorizedPathCompleteness != 0.5 ||
@@ -359,8 +357,8 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 			result.Traversal.FinalFilterDroppedCount != 1 {
 			acceptanceFatalf(t, invariant, "all-required denial report=%+v", result.Traversal)
 		}
-		if strings.Contains(result.Generation.Answer, "deep authorized terminal") {
-			acceptanceFatalf(t, invariant, "all-required terminal reached generation after one required support was denied")
+		if strings.Contains(fmt.Sprintf("%+v", result.Evidence), "deep authorized terminal") {
+			acceptanceFatalf(t, invariant, "all-required terminal reached evidence after one required support was denied")
 		}
 	})
 
@@ -368,7 +366,7 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 		graph := newPhase2PermissionedGraphFixture()
 		oracle := graph.newPolicyOracle(t, invariant)
 		service := graph.newService(t, invariant, oracle, nil, phase2TraversalConfig(1))
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "depth one", Authorization: fixture.Authorization(fixture.Alice, "session-phase2-depth"),
 		})
 		if err != nil {
@@ -376,33 +374,31 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 		}
 		stats := graph.backend.graphStats()
 		wantPath := []protocol.ResourceID{phase2StartID, phase2BridgeClaimID, phase2MiddleID}
-		if got := result.Generation.EvidenceResourceIDs; !reflect.DeepEqual(got, []protocol.ResourceID{phase2MiddleID}) {
+		if got := resourceIDs(result.Evidence.Items); !reflect.DeepEqual(got, []protocol.ResourceID{phase2MiddleID}) {
 			acceptanceFatalf(t, invariant, "depth-bounded evidence=%v", got)
 		}
-		if len(stats.generateRequests) != 1 || len(stats.generateRequests[0].Paths) != 1 ||
-			!reflect.DeepEqual(phase2PathResourceIDs(stats.generateRequests[0].Paths[0]), wantPath) {
-			acceptanceFatalf(t, invariant, "depth-bounded generated paths=%v", stats.generateRequests)
+		if len(result.Paths) != 1 || !reflect.DeepEqual(phase2PathResourceIDs(result.Paths[0]), wantPath) {
+			acceptanceFatalf(t, invariant, "depth-bounded paths=%v", result.Paths)
 		}
 		if len(stats.expands) != 2 || result.Traversal == nil || result.Traversal.AuthorizedPathCompleteness != 1 {
 			acceptanceFatalf(t, invariant, "depth-bounded expansion/report=%d/%+v", len(stats.expands), result.Traversal)
 		}
 	})
 
-	t.Run("fanout budget stops before load and generation", func(t *testing.T) {
+	t.Run("fanout budget stops before load", func(t *testing.T) {
 		graph := newPhase2PermissionedGraphFixture()
 		oracle := graph.newPolicyOracle(t, invariant)
 		config := phase2TraversalConfig(3)
 		config.Limits.MaxCandidatesPerHop = 2
 		service := graph.newService(t, invariant, oracle, nil, config)
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "fanout limit", Authorization: fixture.Authorization(fixture.Alice, "session-phase2-fanout-limit"),
 		})
 		if err == nil {
 			acceptanceFatalf(t, invariant, "fanout-limited query succeeded")
 		}
-		stats := graph.backend.graphStats()
-		if len(graph.loader.recordedCalls()) != 0 || len(stats.generateRequests) != 0 {
-			acceptanceFatalf(t, invariant, "fanout limit crossed load/generate boundary")
+		if len(graph.loader.recordedCalls()) != 0 {
+			acceptanceFatalf(t, invariant, "fanout limit crossed load boundary")
 		}
 		wantLast := authorized.TraversalHopDrop{
 			Hop: 2, Phase: authorized.TraversalPhaseClaim, CandidateCount: 4, AllowedCount: 3, DroppedCount: 1,
@@ -423,15 +419,14 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 		config := phase2TraversalConfig(3)
 		config.Limits.MaxWallClockMillis = 5
 		service := graph.newService(t, invariant, oracle, nil, config)
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "blocked expansion", Authorization: fixture.Authorization(fixture.Alice, "session-phase2-time-budget"),
 		})
 		if err == nil {
 			acceptanceFatalf(t, invariant, "wall-clock-limited query succeeded")
 		}
-		if result.Traversal == nil || len(graph.loader.recordedCalls()) != 0 ||
-			len(graph.backend.graphStats().generateRequests) != 0 {
-			acceptanceFatalf(t, invariant, "wall-clock limit crossed load/generate boundary")
+		if result.Traversal == nil || len(graph.loader.recordedCalls()) != 0 {
+			acceptanceFatalf(t, invariant, "wall-clock limit crossed load boundary")
 		}
 	})
 
@@ -441,7 +436,7 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 		service := graph.newService(t, invariant, oracle, nil, phase2TraversalConfig(3))
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		result, err := service.Query(ctx, protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(ctx, protocol.QueryRequest{
 			Question: "cancelled graph", Authorization: fixture.Authorization(fixture.Alice, "session-phase2-cancel"),
 		})
 		if !errors.Is(err, context.Canceled) {
@@ -449,12 +444,12 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 		}
 		stats := graph.backend.graphStats()
 		if result.Traversal == nil || stats.discoverCalls != 0 || len(stats.retrieveRequests) != 0 ||
-			len(stats.expands) != 0 || len(stats.generateRequests) != 0 {
+			len(stats.expands) != 0 {
 			acceptanceFatalf(t, invariant, "cancelled query reached graph backend: %+v", stats)
 		}
 	})
 
-	t.Run("partial final authorization response cannot generate", func(t *testing.T) {
+	t.Run("partial final authorization response fails closed", func(t *testing.T) {
 		graph := newPhase2PermissionedGraphFixture()
 		oracle := graph.newPolicyOracle(t, invariant)
 		oracle.setHook(func(
@@ -469,15 +464,14 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 			return decisions, err
 		})
 		service := graph.newService(t, invariant, oracle, nil, phase2TraversalConfig(3))
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "partial final authorization", Authorization: fixture.Authorization(fixture.Alice, "session-phase2-partial-auth"),
 		})
 		if err == nil {
 			acceptanceFatalf(t, invariant, "partial authorization response succeeded")
 		}
-		stats := graph.backend.graphStats()
-		if result.Traversal == nil || len(stats.generateRequests) != 0 {
-			acceptanceFatalf(t, invariant, "partial authorization reached generation")
+		if result.Traversal == nil || len(result.Evidence.Items) != 0 {
+			acceptanceFatalf(t, invariant, "partial authorization returned evidence")
 		}
 		if len(graph.loader.recordedCalls()) != 1 {
 			acceptanceFatalf(t, invariant, "partial final authorization loader calls=%d, want 1",
@@ -486,8 +480,8 @@ func TestPhase2PermissionedGraphDerivationBudgetsAndFailures(t *testing.T) {
 	})
 }
 
-func TestPhase2PermissionedGraphCacheCitationRevocationAndSessionReplay(t *testing.T) {
-	const invariant = "Phase 2 cached paths, citations, and replay reauthorize every selected graph resource"
+func TestPhase2PermissionedGraphCacheCitationAndRevocation(t *testing.T) {
+	const invariant = "Phase 2 cached paths and citations reauthorize every selected graph resource"
 	graph := newPhase2PermissionedGraphFixture()
 	oracle := graph.newPolicyOracle(t, invariant)
 	cache, err := authorized.NewQueryCache(8)
@@ -500,32 +494,25 @@ func TestPhase2PermissionedGraphCacheCitationRevocationAndSessionReplay(t *testi
 	request := protocol.QueryRequest{
 		Question: "cache the authorized Phase 2 paths", Authorization: firstAuthorization,
 	}
-	first, err := service.Query(context.Background(), request)
+	first, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		acceptanceFatalf(t, invariant, "prime query: %v", err)
 	}
 	request.Authorization = fixture.Authorization(fixture.Alice, sessionID)
-	second, err := service.Query(context.Background(), request)
+	second, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		acceptanceFatalf(t, invariant, "cache query: %v", err)
 	}
 	stats := graph.backend.graphStats()
-	if len(stats.generateRequests) != 1 {
-		acceptanceFatalf(t, invariant, "cache replay generated %d times, want 1", len(stats.generateRequests))
+	if stats.discoverCalls != 1 || len(stats.retrieveRequests) != 1 {
+		acceptanceFatalf(t, invariant, "cache hit re-executed discover=%d retrieve=%d, want 1/1", stats.discoverCalls, len(stats.retrieveRequests))
 	}
 	if second.Traversal == nil || second.Traversal.AuthorizedPathCompleteness != 1 ||
-		!reflect.DeepEqual(second.Generation.EvidenceResourceIDs, first.Generation.EvidenceResourceIDs) {
-		acceptanceFatalf(t, invariant, "cache replay result=%+v", second)
+		!reflect.DeepEqual(resourceIDs(second.Evidence.Items), resourceIDs(first.Evidence.Items)) {
+		acceptanceFatalf(t, invariant, "cache hit result=%+v", second)
 	}
 
-	binding, err := protocol.NewProtectedContentBinding(firstAuthorization, first.Evidence)
-	if err != nil {
-		acceptanceFatalf(t, invariant, "create protected binding: %v", err)
-	}
 	current := fixture.Authorization(fixture.Alice, sessionID)
-	if report, err := service.AuthorizeProtectedContent(context.Background(), current, binding); err != nil || !report.Allowed() {
-		acceptanceFatalf(t, invariant, "same-session replay report=%+v error=%v", report, err)
-	}
 	citationHandle := first.Evidence.Items[0].Citation.Handle
 	opened, err := service.OpenCitation(context.Background(), current, first.Evidence, citationHandle)
 	if err != nil {
@@ -535,9 +522,6 @@ func TestPhase2PermissionedGraphCacheCitationRevocationAndSessionReplay(t *testi
 		acceptanceFatalf(t, invariant, "opened any-support branches=%#v, want %#v", got, want)
 	}
 	otherSession := fixture.Authorization(fixture.Alice, "session-phase2-other")
-	if _, err := service.AuthorizeProtectedContent(context.Background(), otherSession, binding); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
-		acceptanceFatalf(t, invariant, "cross-session replay error=%v", err)
-	}
 	if _, err := service.OpenCitation(context.Background(), otherSession, first.Evidence, citationHandle); !errors.Is(err, authorized.ErrCitationUnavailable) {
 		acceptanceFatalf(t, invariant, "cross-session citation error=%v", err)
 	}
@@ -545,27 +529,14 @@ func TestPhase2PermissionedGraphCacheCitationRevocationAndSessionReplay(t *testi
 	if err := oracle.removeViewer(fixture.Alice, graph.alternateClaim); err != nil {
 		acceptanceFatalf(t, invariant, "remove alternate Claim viewer: %v", err)
 	}
-	coordinator, err := authorized.NewRevocationCoordinator(service)
-	if err != nil {
-		acceptanceFatalf(t, invariant, "create revocation coordinator: %v", err)
-	}
 	revokedAt := time.Now().UTC()
-	revocation, err := coordinator.Apply(context.Background(), authorized.RevocationRequest{
-		Authorization: current,
-		Binding:       binding,
-		ResourceIDs:   []protocol.ResourceID{graph.alternateClaim.ResourceID},
-		RevokedAt:     revokedAt,
-	})
+	revocation, err := cache.InvalidateResource(graph.alternateClaim.ResourceID, revokedAt)
 	if err != nil {
 		acceptanceFatalf(t, invariant, "apply alternate Claim revocation: %v", err)
 	}
-	if revocation.InvalidatedResourceCount != 1 || revocation.RemovedEntryCount != 1 ||
-		revocation.DeniedCount != 1 || revocation.ObservedAt.Before(revokedAt) ||
+	if revocation.RemovedEntries != 1 || revocation.ObservedAt.Before(revokedAt) ||
 		revocation.PropagationLatency != revocation.ObservedAt.Sub(revokedAt) {
 		acceptanceFatalf(t, invariant, "revocation report=%+v", revocation)
-	}
-	if _, err := service.AuthorizeProtectedContent(context.Background(), current, binding); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
-		acceptanceFatalf(t, invariant, "revoked session replay error=%v", err)
 	}
 	loaderCalls := len(graph.loader.recordedCalls())
 	if _, err := service.OpenCitation(context.Background(), current, first.Evidence, citationHandle); !errors.Is(err, authorized.ErrCitationUnavailable) {
@@ -576,29 +547,23 @@ func TestPhase2PermissionedGraphCacheCitationRevocationAndSessionReplay(t *testi
 	}
 
 	request.Authorization = fixture.Authorization(fixture.Alice, sessionID)
-	after, err := service.Query(context.Background(), request)
+	after, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		acceptanceFatalf(t, invariant, "post-revocation query: %v", err)
 	}
-	if got, want := after.Generation.EvidenceResourceIDs, []protocol.ResourceID{phase2DeepTerminalID}; !reflect.DeepEqual(got, want) {
-		acceptanceFatalf(t, invariant, "post-revocation generation=%v, want %v", got, want)
+	if got, want := resourceIDs(after.Evidence.Items), []protocol.ResourceID{phase2DeepTerminalID}; !reflect.DeepEqual(got, want) {
+		acceptanceFatalf(t, invariant, "post-revocation evidence=%v, want %v", got, want)
 	}
-	stats = graph.backend.graphStats()
-	if len(stats.generateRequests) != 2 {
-		acceptanceFatalf(t, invariant, "post-revocation generation calls=%d, want 2", len(stats.generateRequests))
-	}
-	for _, request := range stats.generateRequests[1:] {
-		for _, path := range request.Paths {
-			for _, resource := range path.Resources {
-				if resource.ResourceID == graph.alternateClaim.ResourceID {
-					acceptanceFatalf(t, invariant, "revoked alternate Claim participated in generation")
-				}
+	for _, path := range after.Paths {
+		for _, resource := range path.Resources {
+			if resource.ResourceID == graph.alternateClaim.ResourceID {
+				acceptanceFatalf(t, invariant, "revoked alternate Claim participated in returned paths")
 			}
 		}
 	}
 	t.Logf(
-		"projection=%s authz_model=%s cache_generation_calls=1 replay_allowed=1 cross_session_denied=1 citation_allowed=1 revoked_entries=%d revocation_latency=%s post_revocation_false_allow=0 post_revocation_generator_participation=0",
-		acceptanceProjectionVersion, fixture.AuthorizationModelID, revocation.RemovedEntryCount, revocation.PropagationLatency,
+		"projection=%s authz_model=%s cross_session_denied=1 citation_allowed=1 revoked_entries=%d revocation_latency=%s post_revocation_false_allow=0",
+		acceptanceProjectionVersion, fixture.AuthorizationModelID, revocation.RemovedEntries, revocation.PropagationLatency,
 	)
 }
 
@@ -620,37 +585,31 @@ func TestPhase2PermissionedGraphRevocationLatencyBudget(t *testing.T) {
 		service := graph.newService(t, invariant, oracle, cache, phase2TraversalConfig(3))
 		sessionID := fmt.Sprintf("session-phase2-revocation-latency-%02d", sample)
 		authorization := fixture.Authorization(fixture.Alice, sessionID)
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question: "measure Phase 2 graph revocation", Authorization: authorization,
 		})
 		if err != nil {
 			acceptanceFatalf(t, invariant, "sample %d prime query: %v", sample, err)
 		}
-		binding, err := protocol.NewProtectedContentBinding(authorization, result.Evidence)
-		if err != nil {
-			acceptanceFatalf(t, invariant, "sample %d create binding: %v", sample, err)
-		}
 		if err := oracle.removeViewer(fixture.Alice, graph.alternateClaim); err != nil {
 			acceptanceFatalf(t, invariant, "sample %d remove viewer: %v", sample, err)
 		}
-		coordinator, err := authorized.NewRevocationCoordinator(service)
-		if err != nil {
-			acceptanceFatalf(t, invariant, "sample %d create coordinator: %v", sample, err)
-		}
 		revokedAt := time.Now().UTC()
-		report, err := coordinator.Apply(context.Background(), authorized.RevocationRequest{
-			Authorization: fixture.Authorization(fixture.Alice, sessionID),
-			Binding:       binding,
-			ResourceIDs:   []protocol.ResourceID{graph.alternateClaim.ResourceID},
-			RevokedAt:     revokedAt,
-		})
+		report, err := cache.InvalidateResource(graph.alternateClaim.ResourceID, revokedAt)
 		if err != nil {
 			acceptanceFatalf(t, invariant, "sample %d apply revocation: %v", sample, err)
 		}
-		if report.RemovedEntryCount != 1 || report.DeniedCount != 1 ||
-			report.ObservedAt.Before(revokedAt) ||
+		if report.RemovedEntries != 1 || report.ObservedAt.Before(revokedAt) ||
 			report.PropagationLatency != report.ObservedAt.Sub(revokedAt) {
 			acceptanceFatalf(t, invariant, "sample %d report=%+v", sample, report)
+		}
+		if _, err := service.OpenCitation(
+			context.Background(),
+			fixture.Authorization(fixture.Alice, sessionID),
+			result.Evidence,
+			result.Evidence.Items[0].Citation.Handle,
+		); !errors.Is(err, authorized.ErrCitationUnavailable) {
+			acceptanceFatalf(t, invariant, "sample %d revoked citation remained openable: %v", sample, err)
 		}
 		latencies = append(latencies, report.PropagationLatency)
 	}
@@ -677,7 +636,7 @@ type phase2CohortFingerprint struct {
 }
 
 func phase2Fingerprint(
-	result authorized.QueryResult,
+	result authorized.EvidenceResult,
 	stats phase2GraphBackendStats,
 ) phase2CohortFingerprint {
 	fingerprint := phase2CohortFingerprint{
@@ -689,8 +648,8 @@ func phase2Fingerprint(
 		fingerprint.batchLatency = result.Traversal.BatchCheckLatency
 		fingerprint.queryLatency = result.Traversal.QueryLatency
 	}
-	if len(stats.generateRequests) > 0 {
-		fingerprint.paths = phase2GeneratePathIDs(stats.generateRequests[len(stats.generateRequests)-1].Paths)
+	if len(result.Paths) > 0 {
+		fingerprint.paths = phase2GeneratePathIDs(result.Paths)
 	}
 	for _, observation := range stats.expands {
 		fingerprint.expandPhases = append(fingerprint.expandPhases, observation.phase)
@@ -714,11 +673,10 @@ func phase2GeneratePathIDs(paths []primitive.GeneratePath) [][]protocol.Resource
 func phase2AssertProtectedCanariesAbsent(
 	t testing.TB,
 	invariant string,
-	result authorized.QueryResult,
-	generate primitive.GenerateRequest,
+	result authorized.EvidenceResult,
 ) {
 	t.Helper()
-	encoded := fmt.Sprintf("%+v %+v", result, generate)
+	encoded := fmt.Sprintf("%+v", result)
 	for _, canary := range []string{
 		phase2HiddenClaimCanary,
 		phase2DeniedClaimCanary,
@@ -728,7 +686,7 @@ func phase2AssertProtectedCanariesAbsent(
 		string(phase2HiddenSupportID),
 	} {
 		if strings.Contains(encoded, canary) {
-			acceptanceFatalf(t, invariant, "protected canary %q reached evidence or generation", canary)
+			acceptanceFatalf(t, invariant, "protected canary %q reached evidence output", canary)
 		}
 	}
 }
@@ -737,7 +695,7 @@ func phase2AssertDynamicSupports(
 	t testing.TB,
 	invariant string,
 	graph *phase2PermissionedGraphFixture,
-	result authorized.QueryResult,
+	result authorized.EvidenceResult,
 ) {
 	t.Helper()
 	if len(result.Evidence.Items) == 0 {

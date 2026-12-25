@@ -59,17 +59,3 @@ type Summary struct {
 	Text             string   `json:"text"`
 	EvidenceChunkIDs []string `json:"evidence_chunk_ids"`
 }
-
-type BuildResult struct {
-	Manifest       protocolManifestAlias  `json:"manifest"`
-	BundleManifest ArtifactBundleManifest `json:"bundle_manifest,omitempty"`
-	Report         string                 `json:"report"`
-}
-
-type protocolManifestAlias = ArtifactManifest
-
-type QueryResult struct {
-	Answer      string   `json:"answer"`
-	Evidence    []string `json:"evidence"`
-	Uncertainty string   `json:"uncertainty,omitempty"`
-}

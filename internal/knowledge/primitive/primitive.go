@@ -17,7 +17,7 @@ const (
 	ErrorCodeInvalidPrimitiveResponse = "invalid_primitive_response"
 
 	// MaxPrimitiveItems is the per-page / per-frontier scan limit enforced on
-	// Discover, Expand, and Generate contracts.
+	// Discover and Expand contracts.
 	MaxPrimitiveItems = 100
 
 	// MaxRetrieveAllowedResources bounds the pre-authorized resource slice sent
@@ -56,7 +56,6 @@ type Backend interface {
 	Discover(context.Context, DiscoverRequest) (DiscoverResult, error)
 	Retrieve(context.Context, RetrieveRequest) (RetrieveResult, error)
 	Expand(context.Context, ExpandRequest) (ExpandResult, error)
-	Generate(context.Context, GenerateRequest) (GenerateResult, error)
 }
 
 type CandidateHandle struct {
@@ -449,33 +448,8 @@ func (r ExpandResult) ValidateFor(req ExpandRequest) error {
 	return nil
 }
 
-type AuthorizedEvidence struct {
-	Resource       protocol.ResourceHandle `json:"resource"`
-	Content        string                  `json:"content"`
-	CitationHandle string                  `json:"citation_handle"`
-}
-
-func (e AuthorizedEvidence) Validate() error {
-	if err := e.Resource.Validate(); err != nil {
-		return err
-	}
-	if strings.TrimSpace(e.Content) == "" {
-		return fmt.Errorf("authorized evidence content is required")
-	}
-	if len(e.Content) > maxPrimitiveTextBytes {
-		return fmt.Errorf("authorized evidence content exceeds the primitive text limit")
-	}
-	if protocol.NewContentDigest(e.Content) != e.Resource.ContentDigest {
-		return fmt.Errorf("authorized evidence content does not match the resource handle")
-	}
-	if strings.TrimSpace(e.CitationHandle) == "" {
-		return fmt.Errorf("citation_handle is required")
-	}
-	return nil
-}
-
 // GeneratePathClaimBinding binds one entity -> Claim -> entity segment in a
-// body-free generator path.
+// body-free traversal path.
 type GeneratePathClaimBinding struct {
 	ParentResourceID protocol.ResourceID        `json:"parent_resource_id"`
 	ClaimResourceID  protocol.ResourceID        `json:"claim_resource_id"`
@@ -592,191 +566,6 @@ func (p GeneratePath) Clone() GeneratePath {
 	return clone
 }
 
-type GenerateRequest struct {
-	Authorization protocol.AuthorizationContext `json:"authorization"`
-	Question      string                        `json:"question"`
-	Evidence      []AuthorizedEvidence          `json:"evidence"`
-	Paths         []GeneratePath                `json:"paths,omitempty"`
-}
-
-func (r GenerateRequest) Validate() error {
-	if err := r.Authorization.Validate(); err != nil {
-		return fmt.Errorf("authorization: %w", err)
-	}
-	if strings.TrimSpace(r.Question) == "" {
-		return fmt.Errorf("question is required")
-	}
-	if len(r.Question) > maxPrimitiveTextBytes {
-		return fmt.Errorf("question exceeds the primitive text limit")
-	}
-	if len(r.Evidence) == 0 {
-		return fmt.Errorf("authorized evidence is required")
-	}
-	if len(r.Evidence) > MaxPrimitiveItems {
-		return fmt.Errorf("authorized evidence exceeds the primitive item limit")
-	}
-	seen := make(map[protocol.ResourceID]struct{}, len(r.Evidence))
-	seenCitations := make(map[string]struct{}, len(r.Evidence))
-	projection := ""
-	for index, evidence := range r.Evidence {
-		if err := evidence.Validate(); err != nil {
-			return fmt.Errorf("evidence %d: %w", index, err)
-		}
-		if err := validateResourceForAuthorization(evidence.Resource, r.Authorization); err != nil {
-			return fmt.Errorf("evidence %d: %w", index, err)
-		}
-		if projection == "" {
-			projection = evidence.Resource.Versions.Projection
-		} else if evidence.Resource.Versions.Projection != projection {
-			return fmt.Errorf("evidence %d projection %q does not match request projection %q", index, evidence.Resource.Versions.Projection, projection)
-		}
-		if _, duplicate := seen[evidence.Resource.ResourceID]; duplicate {
-			return fmt.Errorf("duplicate evidence resource %s", evidence.Resource.ResourceID)
-		}
-		seen[evidence.Resource.ResourceID] = struct{}{}
-		if _, duplicate := seenCitations[evidence.CitationHandle]; duplicate {
-			return fmt.Errorf("duplicate citation_handle %q", evidence.CitationHandle)
-		}
-		seenCitations[evidence.CitationHandle] = struct{}{}
-	}
-	if r.Paths == nil {
-		return nil
-	}
-	if len(r.Paths) != len(r.Evidence) {
-		return fmt.Errorf("paths must contain exactly one complete path per evidence item")
-	}
-	seenPaths := make(map[string]struct{}, len(r.Paths))
-	for index, path := range r.Paths {
-		if err := path.validateFor(r.Authorization, r.Evidence[index]); err != nil {
-			return fmt.Errorf("path %d: %w", index, err)
-		}
-		key := generatePathKey(path)
-		if _, duplicate := seenPaths[key]; duplicate {
-			return fmt.Errorf("duplicate path %d", index)
-		}
-		seenPaths[key] = struct{}{}
-	}
-	return nil
-}
-
-func (r GenerateRequest) Clone() GenerateRequest {
-	clone := r
-	if r.Evidence != nil {
-		clone.Evidence = append([]AuthorizedEvidence(nil), r.Evidence...)
-	}
-	if r.Paths != nil {
-		clone.Paths = make([]GeneratePath, len(r.Paths))
-		for index, path := range r.Paths {
-			clone.Paths[index] = path.Clone()
-		}
-	}
-	return clone
-}
-
-func (p GeneratePath) validateFor(
-	authorization protocol.AuthorizationContext,
-	evidence AuthorizedEvidence,
-) error {
-	if err := p.Validate(); err != nil {
-		return err
-	}
-	projection := evidence.Resource.Versions.Projection
-	for index, resource := range p.Resources {
-		if err := validateResourceForAuthorization(resource, authorization); err != nil {
-			return fmt.Errorf("resource %d: %w", index, err)
-		}
-		if resource.Versions.Projection != projection {
-			return fmt.Errorf("resource %d does not match the evidence projection", index)
-		}
-	}
-	if p.Resources[len(p.Resources)-1] != evidence.Resource {
-		return fmt.Errorf("terminal resource does not exactly match the paired evidence")
-	}
-	return nil
-}
-
-func generatePathKey(path GeneratePath) string {
-	parts := make([]string, 0, len(path.Resources)+len(path.ClaimBindings))
-	for _, resource := range path.Resources {
-		parts = append(parts, string(resource.ResourceID))
-	}
-	for _, binding := range path.ClaimBindings {
-		parts = append(parts, strings.Join([]string{
-			string(binding.ParentResourceID),
-			string(binding.ClaimResourceID),
-			string(binding.ObjectResourceID),
-			string(binding.PredicateKey),
-		}, "\x01"))
-	}
-	return strings.Join(parts, "\x00")
-}
-
-type CitationHandle struct {
-	Handle     string              `json:"handle"`
-	ResourceID protocol.ResourceID `json:"resource_id"`
-}
-
-type GenerationTrace struct {
-	ResourceIDs []protocol.ResourceID `json:"resource_ids"`
-	Count       int                   `json:"count"`
-}
-
-type GenerateResult struct {
-	Mode                string                `json:"mode"`
-	Answer              string                `json:"answer"`
-	Citations           []CitationHandle      `json:"citations"`
-	EvidenceResourceIDs []protocol.ResourceID `json:"evidence_resource_ids"`
-	Trace               GenerationTrace       `json:"trace"`
-}
-
-func (r GenerateResult) ValidateFor(req GenerateRequest) error {
-	if err := req.Validate(); err != nil {
-		return fmt.Errorf("generate request: %w", err)
-	}
-	if err := validatePrimitiveMode(r.Mode); err != nil {
-		return fmt.Errorf("generate mode: %w", err)
-	}
-	if strings.TrimSpace(r.Answer) == "" {
-		return fmt.Errorf("generated answer is required")
-	}
-	if len(r.Answer) > maxPrimitiveTextBytes {
-		return fmt.Errorf("generated answer exceeds the primitive text limit")
-	}
-	allowed := make(map[protocol.ResourceID]AuthorizedEvidence, len(req.Evidence))
-	for _, evidence := range req.Evidence {
-		allowed[evidence.Resource.ResourceID] = evidence
-	}
-	cited := make(map[protocol.ResourceID]struct{}, len(r.Citations))
-	for index, citation := range r.Citations {
-		evidence, ok := allowed[citation.ResourceID]
-		if !ok {
-			return fmt.Errorf("citation %d references evidence outside the request", index)
-		}
-		if citation.Handle != evidence.CitationHandle {
-			return fmt.Errorf("citation %d handle does not match the requested evidence", index)
-		}
-		if _, duplicate := cited[citation.ResourceID]; duplicate {
-			return fmt.Errorf("duplicate citation for resource %s", citation.ResourceID)
-		}
-		cited[citation.ResourceID] = struct{}{}
-	}
-	used, err := validatedResourceIDSet("evidence_resource_ids", r.EvidenceResourceIDs, allowed)
-	if err != nil {
-		return err
-	}
-	traced, err := validatedResourceIDSet("trace.resource_ids", r.Trace.ResourceIDs, allowed)
-	if err != nil {
-		return err
-	}
-	if r.Trace.Count != len(r.Trace.ResourceIDs) {
-		return fmt.Errorf("trace count does not match resource_ids")
-	}
-	if len(used) == 0 || !sameResourceIDSet(used, traced) || !sameResourceIDSet(used, cited) {
-		return fmt.Errorf("generation evidence, citations, and trace must reference the same authorized resources")
-	}
-	return nil
-}
-
 func validateCandidates(candidates []CandidateHandle, limit int) error {
 	if len(candidates) > limit {
 		return fmt.Errorf("candidate count exceeds requested limit")
@@ -891,39 +680,6 @@ func containsResourceType(types []protocol.ResourceType, target protocol.Resourc
 		}
 	}
 	return false
-}
-
-func validatedResourceIDSet(
-	name string,
-	resourceIDs []protocol.ResourceID,
-	allowed map[protocol.ResourceID]AuthorizedEvidence,
-) (map[protocol.ResourceID]struct{}, error) {
-	result := make(map[protocol.ResourceID]struct{}, len(resourceIDs))
-	for index, resourceID := range resourceIDs {
-		if err := resourceID.Validate(); err != nil {
-			return nil, fmt.Errorf("%s[%d]: %w", name, index, err)
-		}
-		if _, ok := allowed[resourceID]; !ok {
-			return nil, fmt.Errorf("%s[%d] is outside the authorized request evidence", name, index)
-		}
-		if _, duplicate := result[resourceID]; duplicate {
-			return nil, fmt.Errorf("%s contains duplicate resource %s", name, resourceID)
-		}
-		result[resourceID] = struct{}{}
-	}
-	return result, nil
-}
-
-func sameResourceIDSet(left, right map[protocol.ResourceID]struct{}) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for resourceID := range left {
-		if _, ok := right[resourceID]; !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func validatePrimitiveLimit(limit int) error {

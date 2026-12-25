@@ -22,25 +22,20 @@ const (
 type Event string
 
 const (
-	EventPermissionedQuery          Event = "permissioned_query"
-	EventPermissionedReplay         Event = "permissioned_replay"
-	EventPermissionedReconciliation Event = "permissioned_reconciliation"
-	EventPermissionedRevocation     Event = "permissioned_revocation"
+	EventPermissionedQuery      Event = "permissioned_query"
+	EventPermissionedRevocation Event = "permissioned_revocation"
 )
 
 type Stage string
 
 const (
-	StageAuthorization  Stage = "authorization"
-	StageDiscover       Stage = "discover"
-	StageRetrieve       Stage = "retrieve"
-	StageTraversal      Stage = "traversal"
-	StageFinalFilter    Stage = "final_filter"
-	StageEvidenceLoad   Stage = "evidence_load"
-	StageGenerate       Stage = "generate"
-	StageReplay         Stage = "replay"
-	StageReconciliation Stage = "reconciliation"
-	StageComplete       Stage = "complete"
+	StageAuthorization Stage = "authorization"
+	StageDiscover      Stage = "discover"
+	StageRetrieve      Stage = "retrieve"
+	StageTraversal     Stage = "traversal"
+	StageFinalFilter   Stage = "final_filter"
+	StageEvidenceLoad  Stage = "evidence_load"
+	StageComplete      Stage = "complete"
 )
 
 type Outcome string
@@ -53,8 +48,6 @@ const (
 	OutcomeProviderUnavailable Outcome = "provider_unavailable"
 	OutcomeBackendUnavailable  Outcome = "backend_unavailable"
 	OutcomeBudgetExceeded      Outcome = "budget_exceeded"
-	OutcomeCompensated         Outcome = "compensated"
-	OutcomePendingRecovery     Outcome = "pending_recovery"
 	OutcomeFailed              Outcome = "failed"
 )
 
@@ -93,11 +86,9 @@ type Counts struct {
 	UnauthorizedGenerators  uint64 `json:"unauthorized_generator_count"`
 	BatchChecks             uint64 `json:"batch_check_count"`
 	BatchCheckRPCs          uint64 `json:"batch_check_rpc_count"`
-	FinalFilterCandidates   uint64 `json:"final_filter_candidate_count"`
-	FinalFilterAllowed      uint64 `json:"final_filter_allowed_count"`
-	FinalFilterDropped      uint64 `json:"final_filter_dropped_count"`
-	ReconciliationAdditions uint64 `json:"reconciliation_add_count"`
-	ReconciliationRemovals  uint64 `json:"reconciliation_remove_count"`
+	FinalFilterCandidates uint64 `json:"final_filter_candidate_count"`
+	FinalFilterAllowed    uint64 `json:"final_filter_allowed_count"`
+	FinalFilterDropped    uint64 `json:"final_filter_dropped_count"`
 }
 
 type Rates struct {
@@ -171,7 +162,7 @@ func hasCohortOnlyMeasurement(r Record) bool {
 
 func validEvent(v Event) bool {
 	switch v {
-	case EventPermissionedQuery, EventPermissionedReplay, EventPermissionedReconciliation, EventPermissionedRevocation:
+	case EventPermissionedQuery, EventPermissionedRevocation:
 		return true
 	default:
 		return false
@@ -181,7 +172,7 @@ func validEvent(v Event) bool {
 func validStage(v Stage) bool {
 	switch v {
 	case StageAuthorization, StageDiscover, StageRetrieve, StageTraversal, StageFinalFilter,
-		StageEvidenceLoad, StageGenerate, StageReplay, StageReconciliation, StageComplete:
+		StageEvidenceLoad, StageComplete:
 		return true
 	default:
 		return false
@@ -191,7 +182,7 @@ func validStage(v Stage) bool {
 func validOutcome(v Outcome) bool {
 	switch v {
 	case OutcomeOK, OutcomeAllowed, OutcomeDenied, OutcomeNotFound, OutcomeProviderUnavailable,
-		OutcomeBackendUnavailable, OutcomeBudgetExceeded, OutcomeCompensated, OutcomePendingRecovery, OutcomeFailed:
+		OutcomeBackendUnavailable, OutcomeBudgetExceeded, OutcomeFailed:
 		return true
 	default:
 		return false

@@ -169,7 +169,6 @@ func TestEnginePreloadedBundleEmbeddingsSkipDocumentReembeddingAndCheckModel(t *
 	versionedSvc := versioned.New(versioned.Options{
 		Workspace: workspace,
 		Repo:      store,
-		Versions:  store,
 		Mode:      versioned.ModeNative,
 		Embedder:  embedder,
 	})

@@ -86,24 +86,6 @@ func resourceAllowed(resource protocol.ResourceHandle, checks map[string]objectC
 	return ok && checked.allowed
 }
 
-func selectBoundEvidenceItems(
-	items []protocol.EvidenceItem,
-	bound map[protocol.ResourceID]protocol.ProtectedResourceBinding,
-) ([]protocol.EvidenceItem, bool) {
-	selected := make([]protocol.EvidenceItem, len(items))
-	for index, item := range items {
-		selectedItem, ok := selectEvidenceItem(item, func(resource protocol.ResourceHandle) bool {
-			binding, exists := bound[resource.ResourceID]
-			return exists && binding.Resource == resource
-		})
-		if !ok {
-			return nil, false
-		}
-		selected[index] = selectedItem
-	}
-	return selected, true
-}
-
 func reloadSelectedEvidenceItems(
 	loaded []protocol.EvidenceItem,
 	selected []protocol.EvidenceItem,

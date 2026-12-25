@@ -35,7 +35,7 @@ func TestServiceIsolatesFakeRetrieveEvidenceByPrincipal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	alice, err := service.Query(context.Background(), protocol.QueryRequest{
+	alice, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question:      "What is knote?",
 		Authorization: Authorization(Alice, "session-alice"),
 	})
@@ -43,11 +43,13 @@ func TestServiceIsolatesFakeRetrieveEvidenceByPrincipal(t *testing.T) {
 		t.Fatalf("Alice query failed: %v", err)
 	}
 	assertResourceIDs(t, alice.Evidence.Items, []protocol.ResourceID{introResourceID, overviewResourceID})
-	if strings.Contains(alice.Generation.Answer, deniedCanaryContent) {
-		t.Fatal("Alice generation contains the denied canary")
+	for _, item := range alice.Evidence.Items {
+		if strings.Contains(item.Content, deniedCanaryContent) {
+			t.Fatal("Alice evidence contains the denied canary")
+		}
 	}
 
-	bob, err := service.Query(context.Background(), protocol.QueryRequest{
+	bob, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question:      "What is knote?",
 		Authorization: Authorization(Bob, "session-bob"),
 	})
@@ -55,8 +57,10 @@ func TestServiceIsolatesFakeRetrieveEvidenceByPrincipal(t *testing.T) {
 		t.Fatalf("Bob query failed: %v", err)
 	}
 	assertResourceIDs(t, bob.Evidence.Items, []protocol.ResourceID{overviewResourceID})
-	if strings.Contains(bob.Generation.Answer, deniedCanaryContent) {
-		t.Fatal("Bob generation contains the denied canary")
+	for _, item := range bob.Evidence.Items {
+		if strings.Contains(item.Content, deniedCanaryContent) {
+			t.Fatal("Bob evidence contains the denied canary")
+		}
 	}
 	if backend.expandCalls != 0 {
 		t.Fatalf("fixture enabled expansion: got %d calls", backend.expandCalls)
@@ -76,15 +80,12 @@ func TestServiceFailsClosedForUnknownPrincipal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = service.Query(context.Background(), protocol.QueryRequest{
+	_, err = service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question:      "What is knote?",
 		Authorization: Authorization("mallory", "session-mallory"),
 	})
 	if err == nil {
 		t.Fatal("unknown principal query succeeded")
-	}
-	if len(backend.generateRequests) != 0 {
-		t.Fatalf("unknown principal reached generation %d time(s)", len(backend.generateRequests))
 	}
 	if backend.expandCalls != 0 {
 		t.Fatalf("unknown principal reached expansion %d time(s)", backend.expandCalls)
@@ -106,15 +107,12 @@ func TestServiceRejectsChangedFakeRetrieveHandle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = service.Query(context.Background(), protocol.QueryRequest{
+	_, err = service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question:      "What is knote?",
 		Authorization: Authorization(Alice, "session-changed-handle"),
 	})
 	if err == nil || !strings.Contains(err.Error(), "outside the exact authorized retrieval scope") {
 		t.Fatalf("changed handle error = %v", err)
-	}
-	if len(backend.generateRequests) != 0 {
-		t.Fatal("changed handle reached generation")
 	}
 }
 
@@ -125,55 +123,44 @@ func TestApplicationRevocationHidesRevokedEvidenceWithoutPoisoningUnrelatedResou
 		t.Fatal(err)
 	}
 	application, err := NewApplication(backend, ApplicationOptions{
-		Cache: cache, RetrieverVersion: "fixture-retriever-v1", PromptVersion: "fixture-prompt-v1",
+		Cache: cache, RetrieverVersion: "fixture-retriever-v1",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	authorization := Authorization(Alice, "session-revocation")
-	result, err := application.Service.Query(context.Background(), protocol.QueryRequest{
+	result, err := application.Service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "What is knote?", Authorization: authorization,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := protocol.NewProtectedContentBinding(authorization, result.Evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := application.AuthorizeProtectedContent(context.Background(), authorization, binding); err != nil {
-		t.Fatalf("protected content was denied before revocation: %v", err)
+	if _, err := application.Service.OpenCitation(context.Background(), authorization, result.Evidence, "cite_intro"); err != nil {
+		t.Fatalf("intro citation was denied before revocation: %v", err)
 	}
 	if err := application.RemoveTuple(authz.Tuple{
 		User: "user:" + Alice, Relation: authz.RelationMember, Object: fakePrivateReaders,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	report, err := application.Apply(context.Background(), authorized.RevocationRequest{
-		Authorization: authorization,
-		Binding:       binding,
-		ResourceIDs:   []protocol.ResourceID{introResourceID},
-		RevokedAt:     time.Now().Add(-time.Second),
-	})
-	if err != nil {
+	if _, err := application.Cache.InvalidateResource(introResourceID, time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if report.InvalidatedResourceCount != 1 || report.DeniedCount != 1 || report.AllowedCount != 1 {
-		t.Fatalf("fixture revocation report = %#v", report)
-	}
-	if err := application.AuthorizeProtectedContent(context.Background(), authorization, binding); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
-		t.Fatalf("revoked protected block remained visible: %v", err)
+	if _, err := application.Service.OpenCitation(context.Background(), authorization, result.Evidence, "cite_intro"); !errors.Is(err, authorized.ErrCitationUnavailable) {
+		t.Fatalf("revoked citation remained openable: %v", err)
 	}
 
-	after, err := application.Service.Query(context.Background(), protocol.QueryRequest{
+	after, err := application.Service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "What is knote?", Authorization: authorization,
 	})
 	if err != nil {
 		t.Fatalf("unrelated authorized evidence was poisoned by revocation: %v", err)
 	}
 	assertResourceIDs(t, after.Evidence.Items, []protocol.ResourceID{overviewResourceID})
-	if strings.Contains(after.Generation.Answer, introContent) || strings.Contains(after.Generation.Answer, deniedCanaryContent) {
-		t.Fatalf("post-revocation answer leaked hidden content: %q", after.Generation.Answer)
+	for _, item := range after.Evidence.Items {
+		if strings.Contains(item.Content, introContent) || strings.Contains(item.Content, deniedCanaryContent) {
+			t.Fatalf("post-revocation evidence leaked hidden content: %q", item.Content)
+		}
 	}
 }
 
@@ -182,7 +169,6 @@ type fakePrimitiveBackend struct {
 	retrieveResult      *primitive.RetrieveResult
 	bypassRetrieveScope bool
 	retrieveRequests    []primitive.RetrieveRequest
-	generateRequests    []primitive.GenerateRequest
 	expandCalls         int
 }
 
@@ -236,30 +222,12 @@ func (b *fakePrimitiveBackend) Expand(context.Context, primitive.ExpandRequest) 
 	return primitive.ExpandResult{}, errors.New("fixture expansion must be disabled")
 }
 
-func (b *fakePrimitiveBackend) Generate(_ context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
-	b.generateRequests = append(b.generateRequests, request.Clone())
-	result := primitive.GenerateResult{Mode: "fake"}
-	contents := make([]string, len(request.Evidence))
-	for index, evidence := range request.Evidence {
-		contents[index] = evidence.Content
-		result.Citations = append(result.Citations, primitive.CitationHandle{
-			Handle:     evidence.CitationHandle,
-			ResourceID: evidence.Resource.ResourceID,
-		})
-		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
-		result.Trace.ResourceIDs = append(result.Trace.ResourceIDs, evidence.Resource.ResourceID)
-	}
-	result.Answer = strings.Join(contents, " ")
-	result.Trace.Count = len(result.Trace.ResourceIDs)
-	return result, nil
-}
-
 func TestNewFakeBackendIsolatesEvidenceByPrincipal(t *testing.T) {
 	service, err := New(NewFakeBackend())
 	if err != nil {
 		t.Fatal(err)
 	}
-	alice, err := service.Query(context.Background(), protocol.QueryRequest{
+	alice, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question:      "What is knote?",
 		Authorization: Authorization(Alice, "session-alice-native"),
 	})
@@ -267,10 +235,12 @@ func TestNewFakeBackendIsolatesEvidenceByPrincipal(t *testing.T) {
 		t.Fatalf("Alice query failed: %v", err)
 	}
 	assertResourceIDs(t, alice.Evidence.Items, []protocol.ResourceID{introResourceID, overviewResourceID})
-	if strings.Contains(alice.Generation.Answer, deniedCanaryContent) {
-		t.Fatal("Alice generation leaked denied canary")
+	for _, item := range alice.Evidence.Items {
+		if strings.Contains(item.Content, deniedCanaryContent) {
+			t.Fatal("Alice evidence leaked denied canary")
+		}
 	}
-	bob, err := service.Query(context.Background(), protocol.QueryRequest{
+	bob, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question:      "What is knote?",
 		Authorization: Authorization(Bob, "session-bob-native"),
 	})
@@ -278,8 +248,10 @@ func TestNewFakeBackendIsolatesEvidenceByPrincipal(t *testing.T) {
 		t.Fatalf("Bob query failed: %v", err)
 	}
 	assertResourceIDs(t, bob.Evidence.Items, []protocol.ResourceID{overviewResourceID})
-	if strings.Contains(bob.Generation.Answer, deniedCanaryContent) || strings.Contains(bob.Generation.Answer, introContent) {
-		t.Fatalf("Bob generation leaked unauthorized content: %q", bob.Generation.Answer)
+	for _, item := range bob.Evidence.Items {
+		if strings.Contains(item.Content, deniedCanaryContent) || strings.Contains(item.Content, introContent) {
+			t.Fatalf("Bob evidence leaked unauthorized content: %q", item.Content)
+		}
 	}
 }
 

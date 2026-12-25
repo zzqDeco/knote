@@ -93,7 +93,7 @@ func TestReadCurrentArtifactManifestValidatesExactRegularBundleContents(t *testi
 			workspace := t.TempDir()
 			store := New(workspace)
 			set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-			if err := store.WriteArtifacts(context.Background(), set); err != nil {
+			if err := writeTestBundle(context.Background(), store, set); err != nil {
 				t.Fatal(err)
 			}
 			bundleDir := filepath.Join(workspace, "artifacts", "bundles", set.BundleManifest.ProjectionID)
@@ -122,7 +122,7 @@ func TestReadCurrentArtifactManifestRejectsDigestValidGraphProjectionMismatch(t 
 	workspace := t.TempDir()
 	store := New(workspace)
 	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "first")
-	if err := store.WriteArtifacts(context.Background(), set); err != nil {
+	if err := writeTestBundle(context.Background(), store, set); err != nil {
 		t.Fatal(err)
 	}
 	bundleDir := filepath.Join(workspace, "artifacts", "bundles", set.BundleManifest.ProjectionID)
@@ -185,7 +185,7 @@ func TestReadCurrentArtifactBundleReturnsVerifiedIndependentSnapshot(t *testing.
 	workspace := t.TempDir()
 	store := New(workspace)
 	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
+	if err := writeTestBundle(ctx, store, set); err != nil {
 		t.Fatal(err)
 	}
 
@@ -215,7 +215,7 @@ func TestReadCurrentArtifactMetadataDoesNotReadEvidencePayloads(t *testing.T) {
 	workspace := t.TempDir()
 	store := New(workspace)
 	set := testBundleArtifactSet(t, "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected")
-	if err := store.WriteArtifacts(ctx, set); err != nil {
+	if err := writeTestBundle(ctx, store, set); err != nil {
 		t.Fatal(err)
 	}
 	bundleDir := filepath.Join(workspace, "artifacts", "bundles", set.BundleManifest.ProjectionID)

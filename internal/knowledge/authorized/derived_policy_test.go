@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -31,7 +30,7 @@ func TestQueryAnySupportPrunesDeniedBranchesBeforeProtectedOutputs(t *testing.T)
 	service := queryTestService(t, backend, authorizer, loader, 0, 1)
 	authorization := queryTestAuthorization("alice", "request-any-support-prune")
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: authorization,
 	})
 	if err != nil {
@@ -49,10 +48,7 @@ func TestQueryAnySupportPrunesDeniedBranchesBeforeProtectedOutputs(t *testing.T)
 	if got := evidenceDecisionResourceIDs(result.Evidence); !reflect.DeepEqual(got, []protocol.ResourceID{artifact.ResourceID, visible.ResourceID}) {
 		t.Fatalf("evidence decisions = %v", got)
 	}
-	encoded, err := json.Marshal(struct {
-		Result   QueryResult
-		Generate primitive.GenerateRequest
-	}{Result: result, Generate: backend.lastGenerate})
+	encoded, err := json.Marshal(result)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,13 +77,13 @@ func TestQueryAnySupportCacheReplacesDeniedBranchAndReplaysSelectedSubset(t *tes
 	}}
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{artifact.ResourceID: item}}
 	service := cacheTestService(
-		t, backend, authorizer, loader, mustQueryCache(t, 4), "retriever-v1", "prompt-v1",
+		t, backend, authorizer, loader, mustQueryCache(t, 4), "retriever-v1",
 	)
 	request := protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-any-cache-prime"),
 	}
 
-	first, err := service.Query(context.Background(), request)
+	first, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,31 +93,31 @@ func TestQueryAnySupportCacheReplacesDeniedBranchAndReplaysSelectedSubset(t *tes
 
 	denyHidden = true
 	request.Authorization.RequestID = "request-any-cache-replace"
-	second, err := service.Query(context.Background(), request)
+	second, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, want := second.Evidence.Items[0].Supports, []protocol.ProvenanceSupport{item.Supports[1]}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("replacement supports = %#v, want %#v", got, want)
 	}
-	if backend.retrieveCalls != 2 || backend.generateCalls != 2 {
-		t.Fatalf("stale branch did not rebuild exactly once: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+	if backend.retrieveCalls != 2 {
+		t.Fatalf("stale branch did not rebuild exactly once: retrieve=%d", backend.retrieveCalls)
 	}
 
 	request.Authorization.RequestID = "request-any-cache-hit"
-	third, err := service.Query(context.Background(), request)
+	third, err := service.RetrieveEvidence(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, want := third.Evidence.Items[0].Supports, []protocol.ProvenanceSupport{item.Supports[1]}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("replayed supports = %#v, want %#v", got, want)
 	}
-	if backend.retrieveCalls != 2 || backend.generateCalls != 2 {
-		t.Fatalf("selected subset was not cacheable: retrieve=%d generate=%d", backend.retrieveCalls, backend.generateCalls)
+	if backend.retrieveCalls != 2 {
+		t.Fatalf("selected subset was not cacheable: retrieve=%d", backend.retrieveCalls)
 	}
 }
 
-func TestAnySupportProtectedReplayAndCitationIgnoreUnboundAlternatives(t *testing.T) {
+func TestAnySupportCitationIgnoresUnboundAlternatives(t *testing.T) {
 	artifact := queryTestDerivedArtifact(queryTestModelID, "content", "projection-v1")
 	visible := queryTestDocument(queryTestOtherID, "a", "projection-v1")
 	hidden := queryTestDocument(queryTestThirdID, "b", "projection-v1")
@@ -138,21 +134,14 @@ func TestAnySupportProtectedReplayAndCitationIgnoreUnboundAlternatives(t *testin
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{artifact.ResourceID: item}}
 	service := queryTestService(t, backend, authorizer, loader, 0, 1)
 	authorization := queryTestAuthorization("alice", "request-any-protected")
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: authorization,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := protocol.NewProtectedContentBinding(authorization, result.Evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
 	current := authorization
 	current.RequestID = "request-any-protected-current"
-	if report, err := service.AuthorizeProtectedContent(context.Background(), current, binding); err != nil || !report.Allowed() {
-		t.Fatalf("protected replay = %#v, %v", report, err)
-	}
 	opened, err := service.OpenCitation(context.Background(), current, result.Evidence, item.Citation.Handle)
 	if err != nil {
 		t.Fatal(err)
@@ -171,8 +160,8 @@ func TestAnySupportProtectedReplayAndCitationIgnoreUnboundAlternatives(t *testin
 	drifted := cloneEvidenceItems([]protocol.EvidenceItem{item})[0]
 	drifted.Supports = []protocol.ProvenanceSupport{drifted.Supports[0]}
 	loader.items[artifact.ResourceID] = drifted
-	if _, err := service.AuthorizeProtectedContent(context.Background(), current, binding); !errors.Is(err, ErrProtectedContentUnavailable) {
-		t.Fatalf("protected replay accepted a missing selected branch: %v", err)
+	if _, err := service.OpenCitation(context.Background(), current, result.Evidence, item.Citation.Handle); !errors.Is(err, ErrCitationUnavailable) {
+		t.Fatalf("citation accepted a missing selected branch: %v", err)
 	}
 }
 
@@ -220,20 +209,17 @@ func TestQueryDerivedPolicyRejectsWithoutACompleteAuthorizedSupportSet(t *testin
 			loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{artifact.ResourceID: item}}
 			service := queryTestService(t, backend, authorizer, loader, 0, 1)
 
-			_, err := service.Query(context.Background(), protocol.QueryRequest{
+			_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 				Question: "q", Authorization: queryTestAuthorization("alice", "request-"+strings.ReplaceAll(test.name, " ", "-")),
 			})
 			if !errors.Is(err, errNoEvidence) {
 				t.Fatalf("error = %v, want no authorized evidence", err)
 			}
-			if backend.generateCalls != 0 {
-				t.Fatal("derived artifact without an authorized complete support set reached generation")
-			}
 		})
 	}
 }
 
-func TestTraversalAnySupportPrunesDeniedBranchesBeforeGeneration(t *testing.T) {
+func TestTraversalAnySupportPrunesDeniedBranchesBeforeEvidenceReturn(t *testing.T) {
 	terminal := traversalTestResource(1, protocol.ResourceEntity, "a")
 	visible := traversalTestResource(90, protocol.ResourceDocument, "parent")
 	hidden := traversalTestResource(91, protocol.ResourceDocument, "parent")
@@ -252,7 +238,7 @@ func TestTraversalAnySupportPrunesDeniedBranchesBeforeGeneration(t *testing.T) {
 	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{terminal.ResourceID: item}}
 	service := traversalTestService(t, backend, authorizer, loader, traversalTestConfig(0))
 
-	result, err := service.Query(context.Background(), protocol.QueryRequest{
+	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 		Question: "q", Authorization: queryTestAuthorization("alice", "request-traversal-any-support"),
 	})
 	if err != nil {
@@ -264,10 +250,7 @@ func TestTraversalAnySupportPrunesDeniedBranchesBeforeGeneration(t *testing.T) {
 	if got := traversalDecisionResourceIDs(result.Evidence); !reflect.DeepEqual(got, []protocol.ResourceID{terminal.ResourceID, visible.ResourceID}) {
 		t.Fatalf("traversal evidence decisions = %v", got)
 	}
-	encoded, err := json.Marshal(struct {
-		Result   QueryResult
-		Generate primitive.GenerateRequest
-	}{Result: result, Generate: backend.lastGenerate})
+	encoded, err := json.Marshal(result)
 	if err != nil {
 		t.Fatal(err)
 	}

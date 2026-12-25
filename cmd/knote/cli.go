@@ -65,7 +65,6 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 	svc := versioned.New(versioned.Options{
 		Workspace: workspace,
 		Repo:      store,
-		Versions:  store,
 		Mode:      versioned.ModeNative,
 		Embedder:  embedder,
 	})
@@ -137,7 +136,6 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 		app, err := fixture.NewApplication(fixture.NewFakeBackend(), fixture.ApplicationOptions{
 			Cache:            cache,
 			RetrieverVersion: permissionedRetrieverVersion,
-			PromptVersion:    permissionedPromptVersion,
 		})
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -201,7 +199,6 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			Loader:           loader,
 			Cache:            cache,
 			RetrieverVersion: permissionedRetrieverVersion,
-			PromptVersion:    permissionedPromptVersion,
 			RetrieveLimit:    20,
 			EvidenceLimit:    8,
 			Traversal:        productionTraversalConfig(),

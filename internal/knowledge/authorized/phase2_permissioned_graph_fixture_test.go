@@ -48,7 +48,6 @@ const (
 	phase2RetrieveDuration   = 3 * time.Millisecond
 	phase2ExpandDuration     = 4 * time.Millisecond
 	phase2LoadDuration       = 2 * time.Millisecond
-	phase2GenerateDuration   = 5 * time.Millisecond
 	phase2BatchCheckDuration = 2 * time.Millisecond
 )
 
@@ -259,8 +258,8 @@ func (f *phase2PermissionedGraphFixture) newServiceWithTelemetry(
 	t.Helper()
 	options := authorized.Options{
 		Backend: f.backend, Authorizer: oracle, Loader: f.loader, Cache: cache,
-		RetrieverVersion: "phase2_retriever_v1", PromptVersion: "phase2_prompt_v1",
-		RetrieveLimit: 1, EvidenceLimit: 4, Traversal: config, Now: f.clock.Now, Telemetry: sink,
+		RetrieverVersion: "phase2_retriever_v1",
+		RetrieveLimit:    1, EvidenceLimit: 4, Traversal: config, Now: f.clock.Now, Telemetry: sink,
 	}
 	service, err := authorized.New(options)
 	if err != nil {
@@ -533,17 +532,6 @@ func (b *phase2GraphBackend) Expand(
 		return left.PredicateKey < right.PredicateKey
 	})
 	return primitive.ExpandResult{Mode: "phase2-fixture", Candidates: orderedCandidates, Expansions: expansions}, nil
-}
-
-func (b *phase2GraphBackend) Generate(
-	ctx context.Context,
-	request primitive.GenerateRequest,
-) (primitive.GenerateResult, error) {
-	if err := ctx.Err(); err != nil {
-		return primitive.GenerateResult{}, err
-	}
-	b.clock.Advance(phase2GenerateDuration)
-	return b.acceptanceBackend.Generate(ctx, request)
 }
 
 func (b *phase2GraphBackend) setExpandHook(hook phase2ExpandHook) {

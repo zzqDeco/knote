@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -17,7 +16,7 @@ import (
 	"github.com/zzqDeco/knote/internal/repository"
 )
 
-func TestServiceBuildQueryAndEvalNative(t *testing.T) {
+func TestServiceBuildNative(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	repo.sources["sources/intro.md"] = "# Intro\n\nknote is a pure-Go permissioned knowledge foundation.\n"
@@ -41,41 +40,6 @@ func TestServiceBuildQueryAndEvalNative(t *testing.T) {
 	}
 	if got := build.BuildData["mode"]; got != string(ModeNative) {
 		t.Fatalf("build_data.mode = %v, want %q", got, ModeNative)
-	}
-
-	answer, err := svc.Query(ctx, "what is knote?")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if answer.Mode != string(ModeNative) || !strings.Contains(answer.Answer, "Built 1 documents and 1 chunks.") {
-		t.Fatalf("unexpected answer: %+v", answer)
-	}
-
-	report, err := svc.Eval(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Total != 1 || report.AdapterErrors != 0 || report.KnowledgeHash != repo.hash {
-		t.Fatalf("unexpected eval report: %+v", report)
-	}
-	if len(repo.eval.Results) != 1 || repo.eval.Results[0].KnowledgeHash != repo.hash {
-		t.Fatalf("eval results were not persisted with current hash: %+v", repo.eval.Results)
-	}
-}
-
-func TestServiceQueryWithoutArtifactsReportsGuidance(t *testing.T) {
-	ctx := context.Background()
-	repo := newMemoryRepo()
-	svc := New(Options{
-		Workspace: repo.config.Workspace,
-		Repo:      repo,
-	})
-	answer, err := svc.Query(ctx, "what is here?")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if answer.Mode != string(ModeNative) || answer.Uncertainty == "" {
-		t.Fatalf("expected native guidance answer, got %+v", answer)
 	}
 }
 
@@ -231,15 +195,6 @@ func TestServiceBuildUsesProjectionIsolatedNamespaceAndMetadata(t *testing.T) {
 	if first.BundleManifest.ProjectionVersion != first.BundleManifest.ProjectionID ||
 		first.BundleManifest.AuthorizationVersion == "" {
 		t.Fatalf("projection/authz metadata is inconsistent: %+v", first.BundleManifest)
-	}
-	answer, err := svc.Query(ctx, "what is here?")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if answer.ProjectionVersion != first.BundleManifest.ProjectionVersion || answer.Namespace != first.BundleManifest.Namespace ||
-		answer.AuthorizationObject != first.BundleManifest.AuthorizationObject ||
-		answer.AuthorizationVersion != first.BundleManifest.AuthorizationVersion {
-		t.Fatalf("retrieval metadata does not match serving build: answer=%+v manifest=%+v", answer, first.BundleManifest)
 	}
 
 	repo.sources["sources/intro.md"] = "second\n"
@@ -517,47 +472,6 @@ func TestServiceBuildUsesUTF8SafeChunksAndClaims(t *testing.T) {
 	}
 }
 
-func TestVersionedServiceDelegatesVersionOperations(t *testing.T) {
-	ctx := context.Background()
-	repo := newMemoryRepo()
-	repo.status = repository.Status{Branch: "main", Raw: "clean"}
-	repo.diff = "diff output"
-	repo.versions = []repository.Version{{Hash: "abcdef", ShortHash: "abcdef", Subject: "initial", Current: true}}
-	repo.commitResult = repository.CommitResult{Hash: "123456", Summary: "committed"}
-	svc := New(Options{
-		Workspace: repo.config.Workspace,
-		Repo:      repo,
-		Versions:  repo,
-		Mode:      ModeNative,
-	})
-
-	status, err := svc.Status(ctx)
-	if err != nil || status.Branch != "main" {
-		t.Fatalf("unexpected status: status=%+v err=%v", status, err)
-	}
-	diff, err := svc.Diff(ctx, "HEAD~1")
-	if err != nil || diff != "diff output" || repo.diffRef != "HEAD~1" {
-		t.Fatalf("unexpected diff: diff=%q ref=%q err=%v", diff, repo.diffRef, err)
-	}
-	versions, err := svc.Versions(ctx, 20)
-	if err != nil || len(versions) != 1 || versions[0].ShortHash != "abcdef" {
-		t.Fatalf("unexpected versions: versions=%+v err=%v", versions, err)
-	}
-	commit, err := svc.Commit(ctx, "knowledge update")
-	if err != nil || commit.Hash != "123456" || repo.commitMessage != "knowledge update" {
-		t.Fatalf("unexpected commit: commit=%+v message=%q err=%v", commit, repo.commitMessage, err)
-	}
-	if err := svc.Release(ctx, "v0.1.1"); err != nil || repo.tagged != "v0.1.1" {
-		t.Fatalf("unexpected release: tag=%q err=%v", repo.tagged, err)
-	}
-	if err := svc.Checkout(ctx, "main", repository.CheckoutOptions{AllowDirty: true}); err != nil {
-		t.Fatalf("checkout failed: %v", err)
-	}
-	if repo.checkoutRef != "main" || !repo.checkoutOpts.AllowDirty {
-		t.Fatalf("unexpected checkout call: ref=%q opts=%+v", repo.checkoutRef, repo.checkoutOpts)
-	}
-}
-
 func TestVersionedPackageImportBoundary(t *testing.T) {
 	out, err := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", ".").Output()
 	if err != nil {
@@ -584,41 +498,18 @@ type memoryRepo struct {
 	writeArtifactsCalls int
 	stageErr            error
 	publishErr          error
-	eval                repository.EvalReport
-	hash                string
-	status              repository.Status
-	diff                string
-	diffRef             string
-	versions            []repository.Version
-	commitResult        repository.CommitResult
-	commitMessage       string
-	tagged              string
-	checkoutRef         string
-	checkoutOpts        repository.CheckoutOptions
-	projectionRoot      string
 }
 
 func newMemoryRepo() *memoryRepo {
-	projectionRoot, err := os.MkdirTemp("", "knote-versioned-projections-")
-	if err != nil {
-		panic(err)
-	}
 	return &memoryRepo{
 		config:         repository.Config{Workspace: "/memory"},
 		sources:        map[string]string{},
 		sourceModTimes: map[string]time.Time{},
-		hash:           "current-knowledge-hash",
-		projectionRoot: projectionRoot,
 	}
 }
 
 func (r *memoryRepo) Config(context.Context) (repository.Config, error) {
 	return r.config, nil
-}
-
-func (r *memoryRepo) SaveConfig(_ context.Context, cfg repository.Config) error {
-	r.config = cfg
-	return nil
 }
 
 func (r *memoryRepo) ListSources(context.Context) ([]repository.Source, error) {
@@ -639,12 +530,6 @@ func (r *memoryRepo) ListSources(context.Context) ([]repository.Source, error) {
 
 func (r *memoryRepo) ReadSource(_ context.Context, path string) ([]byte, error) {
 	return []byte(r.sources[path]), nil
-}
-
-func (r *memoryRepo) WriteArtifacts(_ context.Context, set repository.ArtifactSet) error {
-	r.writeArtifactsCalls++
-	r.artifacts = set
-	return nil
 }
 
 func (r *memoryRepo) StageArtifacts(_ context.Context, set repository.ArtifactSet) error {
@@ -675,63 +560,9 @@ func (r *memoryRepo) ReadCurrentProjection(context.Context) ([]byte, error) {
 	return append([]byte(nil), r.artifacts.ProjectionJSON...), nil
 }
 
-func (r *memoryRepo) ReadManifest(context.Context) (protocol.ArtifactManifest, error) {
-	return r.artifacts.Manifest, nil
-}
-
 func (r *memoryRepo) ReadCurrentArtifactManifest(context.Context) (protocol.ArtifactBundleManifest, error) {
 	if r.artifacts.BundleManifest.Version == 0 {
 		return protocol.ArtifactBundleManifest{}, repository.ErrArtifactCurrentNotFound
 	}
 	return r.artifacts.BundleManifest, nil
-}
-
-func (r *memoryRepo) ReadSummaries(context.Context) ([]protocol.Summary, error) {
-	return r.artifacts.Summaries, nil
-}
-
-func (r *memoryRepo) LoadQuestions(context.Context) ([]repository.EvalQuestion, error) {
-	return []repository.EvalQuestion{{ID: "smoke", Question: "What does this knowledge base contain?"}}, nil
-}
-
-func (r *memoryRepo) WriteEval(_ context.Context, report repository.EvalReport) error {
-	r.eval = report
-	return nil
-}
-
-func (r *memoryRepo) EvalGate(context.Context) error {
-	return nil
-}
-
-func (r *memoryRepo) KnowledgeHash(context.Context) (string, error) {
-	return r.hash, nil
-}
-
-func (r *memoryRepo) Status(context.Context) (repository.Status, error) {
-	return r.status, nil
-}
-
-func (r *memoryRepo) Diff(_ context.Context, ref string) (string, error) {
-	r.diffRef = ref
-	return r.diff, nil
-}
-
-func (r *memoryRepo) Versions(context.Context, int) ([]repository.Version, error) {
-	return append([]repository.Version(nil), r.versions...), nil
-}
-
-func (r *memoryRepo) Commit(_ context.Context, message string) (repository.CommitResult, error) {
-	r.commitMessage = message
-	return r.commitResult, nil
-}
-
-func (r *memoryRepo) Tag(_ context.Context, tag string) error {
-	r.tagged = tag
-	return nil
-}
-
-func (r *memoryRepo) Checkout(_ context.Context, ref string, opts repository.CheckoutOptions) error {
-	r.checkoutRef = ref
-	r.checkoutOpts = opts
-	return nil
 }

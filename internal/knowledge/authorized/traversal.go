@@ -355,7 +355,7 @@ func (b *traversalBudget) report() TraversalReport {
 	}
 }
 
-func traversalTelemetryRecord(report TraversalReport, result QueryResult, queryErr error) telemetry.Record {
+func traversalTelemetryRecord(report TraversalReport, evidence protocol.EvidencePackage, queryErr error) telemetry.Record {
 	var hopCandidates, hopAllowed, hopDropped int
 	for _, drop := range report.HopDrops {
 		hopCandidates += drop.CandidateCount
@@ -394,7 +394,7 @@ func traversalTelemetryRecord(report TraversalReport, result QueryResult, queryE
 		},
 		Counts: telemetry.Counts{
 			Samples: 1, Candidates: uint64(hopCandidates), Allowed: uint64(hopAllowed), Dropped: uint64(hopDropped),
-			EvidenceItems: uint64(len(result.Evidence.Items)), SelectedPaths: uint64(report.SelectedPathCount),
+			EvidenceItems: uint64(len(evidence.Items)), SelectedPaths: uint64(report.SelectedPathCount),
 			CompletePaths: uint64(report.CompletePathCount), BatchCheckRPCs: uint64(report.BatchCheckRPCCount),
 			FinalFilterCandidates: uint64(report.FinalFilterCandidateCount),
 			FinalFilterAllowed:    uint64(report.FinalFilterAllowedCount),
@@ -596,33 +596,6 @@ func (result traversalResult) resourceIDs() []protocol.ResourceID {
 	}
 	sort.Slice(resourceIDs, func(i, j int) bool { return resourceIDs[i] < resourceIDs[j] })
 	return resourceIDs
-}
-
-func digestTraversalPaths(paths []traversalPath) (traversalPlanDigest, error) {
-	if len(paths) == 0 {
-		return traversalPlanDigest{}, errInvalidTraversalResponse
-	}
-	type cachePath struct {
-		Resources []protocol.ResourceHandle `json:"resources"`
-		Claims    []traversalClaimBinding   `json:"claims"`
-		Score     float64                   `json:"score"`
-	}
-	canonical := make([]cachePath, len(paths))
-	for index, path := range paths {
-		if len(path.resources) == 0 {
-			return traversalPlanDigest{}, errInvalidTraversalResponse
-		}
-		canonical[index] = cachePath{
-			Resources: append([]protocol.ResourceHandle(nil), path.resources...),
-			Claims:    append([]traversalClaimBinding(nil), path.claims...),
-			Score:     path.score,
-		}
-	}
-	encoded, err := json.Marshal(canonical)
-	if err != nil {
-		return traversalPlanDigest{}, err
-	}
-	return traversalPlanDigest(sha256.Sum256(encoded)), nil
 }
 
 func traversalGroupCandidates(groups []traversalTerminalGroup) []primitive.CandidateHandle {

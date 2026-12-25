@@ -840,13 +840,6 @@ func TestEvidencePackageSupportingEvidenceValidation(t *testing.T) {
 	if err := pkg.ValidateFor(auth); err != nil {
 		t.Fatalf("valid supporting evidence package: %v", err)
 	}
-	binding, err := NewProtectedContentBinding(auth, pkg)
-	if err != nil {
-		t.Fatalf("protected content binding with supporting chunk: %v", err)
-	}
-	if len(binding.EvidenceRoots) != 2 {
-		t.Fatalf("expected 2 evidence roots (item + supporting chunk), got %d", len(binding.EvidenceRoots))
-	}
 
 	t.Run("rejects unreferenced chunk", func(t *testing.T) {
 		p := basePkg()

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -138,7 +137,6 @@ type acceptanceBackend struct {
 	retrieveRequests  []primitive.RetrieveRequest
 	retrieveLatencies []time.Duration
 	expandCalls       int
-	generateRequests  []primitive.GenerateRequest
 }
 
 func newAcceptanceBackend(candidates ...primitive.CandidateHandle) *acceptanceBackend {
@@ -199,50 +197,20 @@ func (b *acceptanceBackend) Expand(context.Context, primitive.ExpandRequest) (pr
 	return primitive.ExpandResult{}, fmt.Errorf("acceptance fixture expansion is disabled")
 }
 
-func (b *acceptanceBackend) Generate(_ context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
-	b.mu.Lock()
-	b.generateRequests = append(b.generateRequests, cloneGenerateRequest(request))
-	b.mu.Unlock()
-
-	contents := make([]string, len(request.Evidence))
-	result := primitive.GenerateResult{Mode: "acceptance-fixture"}
-	for index, evidence := range request.Evidence {
-		contents[index] = evidence.Content
-		result.Citations = append(result.Citations, primitive.CitationHandle{
-			Handle: evidence.CitationHandle, ResourceID: evidence.Resource.ResourceID,
-		})
-		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
-		result.Trace.ResourceIDs = append(result.Trace.ResourceIDs, evidence.Resource.ResourceID)
-	}
-	result.Answer = strings.Join(contents, " ")
-	result.Trace.Count = len(result.Trace.ResourceIDs)
-	return result, nil
-}
-
 type acceptanceBackendStats struct {
 	retrieveRequests  []primitive.RetrieveRequest
 	retrieveLatencies []time.Duration
 	expandCalls       int
-	generateRequests  []primitive.GenerateRequest
 }
 
 func (b *acceptanceBackend) stats() acceptanceBackendStats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	stats := acceptanceBackendStats{
+	return acceptanceBackendStats{
 		retrieveRequests:  append([]primitive.RetrieveRequest(nil), b.retrieveRequests...),
 		retrieveLatencies: append([]time.Duration(nil), b.retrieveLatencies...),
 		expandCalls:       b.expandCalls,
-		generateRequests:  make([]primitive.GenerateRequest, len(b.generateRequests)),
 	}
-	for index, request := range b.generateRequests {
-		stats.generateRequests[index] = cloneGenerateRequest(request)
-	}
-	return stats
-}
-
-func cloneGenerateRequest(request primitive.GenerateRequest) primitive.GenerateRequest {
-	return request.Clone()
 }
 
 type acceptanceLoader struct {
@@ -420,14 +388,6 @@ func acceptanceDecisions(request authz.BatchCheckRequest, allowed bool) []authz.
 func resourceIDs(items []protocol.EvidenceItem) []protocol.ResourceID {
 	ids := make([]protocol.ResourceID, len(items))
 	for index, item := range items {
-		ids[index] = item.Resource.ResourceID
-	}
-	return ids
-}
-
-func evidenceIDs(evidence []primitive.AuthorizedEvidence) []protocol.ResourceID {
-	ids := make([]protocol.ResourceID, len(evidence))
-	for index, item := range evidence {
 		ids[index] = item.Resource.ResourceID
 	}
 	return ids

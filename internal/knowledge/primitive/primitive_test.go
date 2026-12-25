@@ -172,37 +172,21 @@ func TestExpandAndGeneratePathValidation(t *testing.T) {
 		t.Fatalf("expected valid expand result, got %v", err)
 	}
 
-	genReq := primitive.GenerateRequest{
-		Authorization: auth,
-		Question:      "What connects entity to object?",
-		Evidence: []primitive.AuthorizedEvidence{{
-			Resource:       objH,
-			Content:        objBody,
-			CitationHandle: "cit_1",
-		}},
-		Paths: []primitive.GeneratePath{{
-			Resources: []protocol.ResourceHandle{entityH, claimH, objH},
-			ClaimBindings: []primitive.GeneratePathClaimBinding{{
-				ParentResourceID: testEntityID,
-				ClaimResourceID:  testClaimID,
-				ObjectResourceID: testObjectID,
-				PredicateKey:     predKey,
-			}},
+	path := primitive.GeneratePath{
+		Resources: []protocol.ResourceHandle{entityH, claimH, objH},
+		ClaimBindings: []primitive.GeneratePathClaimBinding{{
+			ParentResourceID: testEntityID,
+			ClaimResourceID:  testClaimID,
+			ObjectResourceID: testObjectID,
+			PredicateKey:     predKey,
 		}},
 	}
-	cloned := genReq.Clone()
-	cloned.Paths[0].Resources[0].ResourceID = testObjectID
-	if err := genReq.Validate(); err != nil {
-		t.Fatalf("expected valid generate request after clone mutation, got %v", err)
+	cloned := path.Clone()
+	cloned.Resources[0].ResourceID = testObjectID
+	if err := path.Validate(); err != nil {
+		t.Fatalf("expected valid path after clone mutation, got %v", err)
 	}
-	genRes := primitive.GenerateResult{
-		Mode:                "hybrid",
-		Answer:              "Verified answer.",
-		Citations:           []primitive.CitationHandle{{Handle: "cit_1", ResourceID: testObjectID}},
-		EvidenceResourceIDs: []protocol.ResourceID{testObjectID},
-		Trace:               primitive.GenerationTrace{ResourceIDs: []protocol.ResourceID{testObjectID}, Count: 1},
-	}
-	if err := genRes.ValidateFor(genReq); err != nil {
-		t.Fatalf("expected valid generate result, got %v", err)
+	if err := cloned.Validate(); err == nil {
+		t.Fatal("expected mutated clone path with duplicate resource ID to fail validation")
 	}
 }

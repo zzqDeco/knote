@@ -3,7 +3,6 @@ package fixture
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -41,16 +40,15 @@ var requestSequence atomic.Uint64
 type ApplicationOptions struct {
 	Cache            *authorized.QueryCache
 	RetrieverVersion string
-	PromptVersion    string
 	Telemetry        telemetry.Sink
 }
 
-// Application exposes the fake permissioned service and its revocation path as
-// one wiring unit. Tuple mutation stands in for the future revocation transport.
+// Application exposes the fake permissioned service, query cache, and tuple
+// mutator as one wiring unit for offline permissioned tests.
 type Application struct {
-	Service     *authorized.Service
-	coordinator *authorized.RevocationCoordinator
-	authorizer  *authz.LocalAuthorizer
+	Service    *authorized.Service
+	Cache      *authorized.QueryCache
+	authorizer *authz.LocalAuthorizer
 }
 
 // NewFakeBackend returns a deterministic pure-Go primitive.Backend backed by
@@ -148,32 +146,6 @@ func (fakeBackend) Expand(ctx context.Context, _ primitive.ExpandRequest) (primi
 	return primitive.ExpandResult{}, primitive.ErrUnsupportedPrimitive
 }
 
-func (fakeBackend) Generate(ctx context.Context, request primitive.GenerateRequest) (primitive.GenerateResult, error) {
-	if ctx == nil {
-		return primitive.GenerateResult{}, fmt.Errorf("fixture generate requires a context")
-	}
-	if err := ctx.Err(); err != nil {
-		return primitive.GenerateResult{}, err
-	}
-	if err := request.Validate(); err != nil {
-		return primitive.GenerateResult{}, err
-	}
-	result := primitive.GenerateResult{Mode: "fake"}
-	contents := make([]string, len(request.Evidence))
-	for index, evidence := range request.Evidence {
-		contents[index] = evidence.Content
-		result.Citations = append(result.Citations, primitive.CitationHandle{
-			Handle:     evidence.CitationHandle,
-			ResourceID: evidence.Resource.ResourceID,
-		})
-		result.EvidenceResourceIDs = append(result.EvidenceResourceIDs, evidence.Resource.ResourceID)
-		result.Trace.ResourceIDs = append(result.Trace.ResourceIDs, evidence.Resource.ResourceID)
-	}
-	result.Answer = "Fake authorized answer: " + strings.Join(contents, " ")
-	result.Trace.Count = len(result.Trace.ResourceIDs)
-	return result, nil
-}
-
 // New returns a deterministic service for the fake retrieve projection.
 // Graph expansion stays disabled so this fixture continues to exercise the
 // non-traversal permissioned query path.
@@ -190,33 +162,7 @@ func NewApplication(backend primitive.Backend, options ApplicationOptions) (*App
 	if err != nil {
 		return nil, err
 	}
-	coordinator, err := authorized.NewRevocationCoordinator(service)
-	if err != nil {
-		return nil, fmt.Errorf("create fixture revocation coordinator: %w", err)
-	}
-	return &Application{Service: service, coordinator: coordinator, authorizer: authorizer}, nil
-}
-
-func (a *Application) AuthorizeProtectedContent(
-	ctx context.Context,
-	current protocol.AuthorizationContext,
-	binding protocol.ProtectedContentBinding,
-) error {
-	if a == nil || a.coordinator == nil {
-		return authorized.ErrProtectedContentUnavailable
-	}
-	_, err := a.coordinator.AuthorizeProtectedContent(ctx, current, binding)
-	return err
-}
-
-func (a *Application) Apply(
-	ctx context.Context,
-	request authorized.RevocationRequest,
-) (authorized.RevocationReport, error) {
-	if a == nil || a.coordinator == nil {
-		return authorized.RevocationReport{}, authorized.ErrRevocationUnavailable
-	}
-	return a.coordinator.Apply(ctx, request)
+	return &Application{Service: service, Cache: options.Cache, authorizer: authorizer}, nil
 }
 
 func (a *Application) RemoveTuple(tuple authz.Tuple) error {
@@ -241,7 +187,6 @@ func newService(
 		Loader:           loader,
 		Cache:            options.Cache,
 		RetrieverVersion: options.RetrieverVersion,
-		PromptVersion:    options.PromptVersion,
 		RetrieveLimit:    3,
 		EvidenceLimit:    3,
 		ExpandLimit:      0,

@@ -4,10 +4,9 @@
 
 ## Tests
 
-- [ ] `KNOTE_KAG_FAKE=1 go test ./...`
+- [ ] `go test -race ./...`
+- [ ] `GOOS=windows GOARCH=amd64 go test -c ./internal/catalog ./internal/repository/local ./internal/gateway`
 - [ ] `GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml`
-- [ ] `python3 -m unittest discover -s adapters/kag -p '*test*.py'`
-- [ ] `python3 tests/smoke/permissioned_graph_real_smoke.py --self-test`
 - [ ] `CGO_ENABLED=0 go build -o /tmp/knote-pr ./cmd/knote && scripts/smoke_permissioned_binary.sh --bin /tmp/knote-pr --timeout 180`
 
 ## Notes

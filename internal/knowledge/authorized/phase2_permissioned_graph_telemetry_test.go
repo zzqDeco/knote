@@ -22,14 +22,14 @@ func TestPhase2TraversalTelemetryIsContentFreeAndNonAuthoritative(t *testing.T) 
 		service := graph.newServiceWithTelemetry(
 			t, invariant, graph.newPolicyOracle(t, invariant), nil, phase2TraversalConfig(3), sink,
 		)
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question:      "authorized telemetry query",
 			Authorization: fixture.Authorization(fixture.Alice, "session-phase2-telemetry-allow"),
 		})
 		if err != nil {
 			acceptanceFatalf(t, invariant, "allowed query inherited sink failure: %v", err)
 		}
-		if len(result.Evidence.Items) != 2 || len(result.Generation.EvidenceResourceIDs) != 2 {
+		if len(result.Evidence.Items) != 2 || len(result.Paths) != 2 {
 			acceptanceFatalf(t, invariant, "allowed result changed after sink failure")
 		}
 		record := sink.only(t)
@@ -46,7 +46,7 @@ func TestPhase2TraversalTelemetryIsContentFreeAndNonAuthoritative(t *testing.T) 
 		service := graph.newServiceWithTelemetry(
 			t, invariant, graph.newPolicyOracle(t, invariant), nil, phase2TraversalConfig(3), sink,
 		)
-		result, err := service.Query(context.Background(), protocol.QueryRequest{
+		result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
 			Question:      "denied telemetry query",
 			Authorization: fixture.Authorization(phase2UnknownPrincipal, "session-phase2-telemetry-deny"),
 		})
