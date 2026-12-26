@@ -93,7 +93,9 @@ func runBuildCommand(args []string, stdout, stderr io.Writer) int {
 func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("retrieve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	workspaceFlag := fs.String("workspace", ".", "workspace path")
+	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv(remoteEndpointEnv)), "remote knote server base URL (default KNOTE_ENDPOINT)")
+	token := fs.String("token", strings.TrimSpace(os.Getenv(remoteTokenEnv)), "bearer JWT token for remote --endpoint (default KNOTE_TOKEN)")
+	workspaceFlag := fs.String("workspace", ".", "legacy local workspace path")
 	query := fs.String("query", "", "retrieval query")
 	fakeFlag := fs.Bool("fake", false, "run against built-in deterministic fake fixture")
 	includePaths := fs.Bool("include-paths", false, "include graph traversal paths")
@@ -120,6 +122,52 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+
+	fake := *fakeFlag || os.Getenv(permissionedFakeEnv) == "1"
+	if strings.TrimSpace(*endpoint) != "" && !fake {
+		client, err := newRemoteClient(*endpoint, *token, defaultRemoteTimeout, true)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		toolArgs := map[string]any{
+			"query": *query,
+		}
+		if *includePaths {
+			toolArgs["include_paths"] = true
+		}
+		if *topK > 0 {
+			toolArgs["top_k"] = *topK
+		}
+		if strings.TrimSpace(*pathPrefix) != "" {
+			toolArgs["path_prefix"] = strings.TrimSpace(*pathPrefix)
+		}
+		var payload struct {
+			Mode                  string                   `json:"mode"`
+			ProjectionVersion     string                   `json:"projection_version"`
+			VisibilityFingerprint string                   `json:"visibility_fingerprint"`
+			EvidencePackage       protocol.EvidencePackage `json:"evidence_package"`
+			Paths                 []primitive.GeneratePath `json:"paths,omitempty"`
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
+		defer cancel()
+		if err := client.callMCPTool(ctx, "knote_retrieve_evidence", toolArgs, &payload); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if *jsonOut {
+			return writeCLIJSON(stdout, stderr, payload)
+		}
+		fmt.Fprintf(stdout, "projection=%s items=%d\n", payload.ProjectionVersion, len(payload.EvidencePackage.Items))
+		for _, item := range payload.EvidencePackage.Items {
+			fmt.Fprintf(stdout, "[%s]%s (%s) %s\n", item.Citation.Handle, formatEvidenceSourceTag(item.Metadata), item.Resource.ResourceID, item.Content)
+		}
+		for _, item := range payload.EvidencePackage.SupportingEvidence {
+			fmt.Fprintf(stdout, "supporting [%s]%s (%s) %s\n", item.Citation.Handle, formatEvidenceSourceTag(item.Metadata), item.Resource.ResourceID, item.Content)
+		}
+		return 0
+	}
+
 	workspace, err := filepath.Abs(*workspaceFlag)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -127,7 +175,6 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	fake := *fakeFlag || os.Getenv(permissionedFakeEnv) == "1"
 	store := local.New(workspace)
 
 	var (
@@ -578,7 +625,9 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	workspaceFlag := fs.String("workspace", ".", "workspace path")
+	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv(remoteEndpointEnv)), "remote knote server base URL (default KNOTE_ENDPOINT)")
+	token := fs.String("token", strings.TrimSpace(os.Getenv(remoteTokenEnv)), "optional bearer JWT token for remote scope details (default KNOTE_TOKEN)")
+	workspaceFlag := fs.String("workspace", ".", "legacy local workspace path")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -586,6 +635,71 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+
+	if strings.TrimSpace(*endpoint) != "" {
+		client, err := newRemoteClient(*endpoint, *token, defaultRemoteTimeout, false)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
+		defer cancel()
+		_, rawHealth, err := client.do(ctx, http.MethodGet, "/healthz", nil, "", nil, nil)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		var health struct {
+			Status          string `json:"status"`
+			Backend         string `json:"backend"`
+			ProjectionReady bool   `json:"projection_ready"`
+		}
+		if err := json.Unmarshal(rawHealth, &health); err != nil {
+			fmt.Fprintf(stderr, "decode healthz: %v\n", err)
+			return 1
+		}
+		report := struct {
+			Endpoint          string `json:"endpoint"`
+			Status            string `json:"status"`
+			Backend           string `json:"backend"`
+			ProjectionReady   bool   `json:"projection_ready"`
+			TenantID          string `json:"tenant_id,omitempty"`
+			KnowledgeBaseID   string `json:"knowledge_base_id,omitempty"`
+			ProjectionVersion string `json:"projection_version,omitempty"`
+			RevisionEpoch     uint64 `json:"revision_epoch,omitempty"`
+			CacheEpoch        uint64 `json:"cache_epoch,omitempty"`
+		}{
+			Endpoint:        client.baseURL,
+			Status:          health.Status,
+			Backend:         health.Backend,
+			ProjectionReady: health.ProjectionReady,
+		}
+		if client.token != "" {
+			var scopeStatus struct {
+				TenantID          string `json:"tenant_id"`
+				KnowledgeBaseID   string `json:"knowledge_base_id"`
+				ProjectionVersion string `json:"projection_version"`
+				RevisionEpoch     uint64 `json:"revision_epoch"`
+				CacheEpoch        uint64 `json:"cache_epoch"`
+			}
+			if err := client.callMCPTool(ctx, "knote_scope_status", map[string]any{}, &scopeStatus); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			report.TenantID = scopeStatus.TenantID
+			report.KnowledgeBaseID = scopeStatus.KnowledgeBaseID
+			report.ProjectionVersion = scopeStatus.ProjectionVersion
+			report.RevisionEpoch = scopeStatus.RevisionEpoch
+			report.CacheEpoch = scopeStatus.CacheEpoch
+		}
+		if *jsonOut {
+			return writeCLIJSON(stdout, stderr, report)
+		}
+		fmt.Fprintf(stdout, "endpoint=%s status=%s backend=%s projection_ready=%t kb=%s projection=%s\n",
+			report.Endpoint, report.Status, report.Backend, report.ProjectionReady, report.KnowledgeBaseID, report.ProjectionVersion)
+		return 0
+	}
+
 	workspace, err := filepath.Abs(*workspaceFlag)
 	if err != nil {
 		fmt.Fprintln(stderr, err)

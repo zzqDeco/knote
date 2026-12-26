@@ -404,6 +404,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		evidenceLoader   authorized.EvidenceLoader
 		scopeProvider    gateway.ScopeProvider
 		docMgr           *authorized.DocumentManager
+		permMgr          *authorized.PermissionManager
 		ctrlStore        controlstore.Store
 		outboxCancel     context.CancelFunc
 		outboxDone       chan struct{}
@@ -505,6 +506,18 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		if err != nil {
 			return nil, fmt.Errorf("initialize document manager: %w", err)
 		}
+		permMgr, err = authorized.NewPermissionManager(authorized.PermissionManagerOptions{
+			Control:              ctrlStore,
+			Authorizer:           authorizer,
+			TupleWriter:          authorizer,
+			Scope:                scope,
+			StoreID:              openFGA.StoreID,
+			AuthorizationModelID: openFGA.AuthorizationModelID,
+			ReadOnly:             opts.ReadOnly,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("initialize permission manager: %w", err)
+		}
 
 		primitiveBackend = catalogEngine
 		evidenceLoader = catalogLoader
@@ -577,10 +590,14 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if docMgr != nil {
 		mcpHandler.SetDocumentManager(docMgr, opts.ReadOnly)
 	}
+	if permMgr != nil {
+		mcpHandler.SetPermissionManager(permMgr, opts.ReadOnly)
+	}
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
 		Service:               service,
 		Scope:                 scopeMgr,
 		Documents:             docMgr,
+		Permissions:           permMgr,
 		ReadOnly:              opts.ReadOnly,
 		Authenticator:         authBackend,
 		AdminToken:            adminToken,

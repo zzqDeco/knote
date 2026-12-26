@@ -57,16 +57,17 @@ type DocumentManagerOptions struct {
 // DocumentSummary is the authorized catalog metadata returned for each visible
 // document in ListDocuments.
 type DocumentSummary struct {
-	Path       string    `json:"path"`
-	SourceKey  string    `json:"source_key"`
-	DocID      string    `json:"doc_id"`
-	Title      string    `json:"title"`
-	FolderPath string    `json:"folder_path,omitempty"`
-	ETag       string    `json:"etag"`
-	SizeBytes  int64     `json:"size_bytes"`
-	ChunkCount int       `json:"chunk_count"`
-	UpdatedBy  string    `json:"updated_by,omitempty"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	Path          string    `json:"path"`
+	SourceKey     string    `json:"source_key"`
+	DocID         string    `json:"doc_id"`
+	Title         string    `json:"title"`
+	FolderPath    string    `json:"folder_path,omitempty"`
+	ETag          string    `json:"etag"`
+	ContentDigest string    `json:"content_digest"`
+	SizeBytes     int64     `json:"size_bytes"`
+	ChunkCount    int       `json:"chunk_count"`
+	UpdatedBy     string    `json:"updated_by,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // FolderSummary is an authorized directory visible to the calling principal.
@@ -304,16 +305,17 @@ func (m *DocumentManager) ListDocuments(
 	docSummaries := make([]DocumentSummary, 0, len(allowedDocs))
 	for _, doc := range allowedDocs {
 		docSummaries = append(docSummaries, DocumentSummary{
-			Path:       doc.DisplayPath,
-			SourceKey:  doc.SourceKey,
-			DocID:      string(doc.DocID),
-			Title:      doc.Title,
-			FolderPath: doc.FolderPath,
-			ETag:       doc.ETag,
-			SizeBytes:  doc.SizeBytes,
-			ChunkCount: len(doc.Chunks),
-			UpdatedBy:  doc.UpdatedBy,
-			UpdatedAt:  doc.UpdatedAt,
+			Path:          doc.DisplayPath,
+			SourceKey:     doc.SourceKey,
+			DocID:         string(doc.DocID),
+			Title:         doc.Title,
+			FolderPath:    doc.FolderPath,
+			ETag:          doc.ETag,
+			ContentDigest: string(doc.ContentDigest),
+			SizeBytes:     doc.SizeBytes,
+			ChunkCount:    len(doc.Chunks),
+			UpdatedBy:     doc.UpdatedBy,
+			UpdatedAt:     doc.UpdatedAt,
 		})
 	}
 	sort.Slice(docSummaries, func(i, j int) bool { return docSummaries[i].Path < docSummaries[j].Path })

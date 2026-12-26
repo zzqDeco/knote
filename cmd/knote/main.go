@@ -30,6 +30,12 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		return runServeCommand(args[1:], stdin, stdout, stderr)
+	case "doc":
+		return runDocCommand(args[1:], stdin, stdout, stderr)
+	case "perm":
+		return runPermCommand(args[1:], stdout, stderr)
+	case "sync":
+		return runSyncCommand(args[1:], stdout, stderr)
 	case "build":
 		return runBuildCommand(args[1:], stdout, stderr)
 	case "retrieve":
@@ -83,13 +89,16 @@ func runRootFlags(args []string, stdout, stderr io.Writer) int {
 
 func printCLIUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  knote serve [flags]              Run online Streamable HTTP / stdio MCP gateway
-  knote build [flags]              Build immutable knowledge bundle
-  knote retrieve [flags]           Retrieve pre-authorized evidence without inner LLM
-  knote reconcile [flags]          Project and reconcile structural OpenFGA tuples
-  knote acl [flags]                Compile and sync declarative .knote/acl.yaml grants
+  knote serve [flags]              Run online Streamable HTTP / stdio MCP gateway (Linux/macOS)
+  knote doc <cmd> [flags]          Manage remote documents (list, get, put, rm, mv)
+  knote perm <cmd> [flags]         Manage remote ReBAC permissions (get, grant, revoke, restrict, unrestrict)
+  knote sync [flags] <dir>         Synchronize a local Markdown directory to remote knote server
+  knote retrieve [flags]           Retrieve pre-authorized evidence (remote --endpoint or local)
+  knote status [flags]             Show remote server health/scope status or local workspace status
   knote revoke [flags]             Revoke resources or refresh bundle on running server
-  knote status [flags]             Show workspace bundle and git status
+  knote build [flags]              Build legacy offline immutable knowledge bundle
+  knote reconcile [flags]          Project and reconcile legacy structural OpenFGA tuples
+  knote acl [flags]                Compile and sync legacy .knote/acl.yaml grants
   knote version                    Print version metadata
 `)
 }

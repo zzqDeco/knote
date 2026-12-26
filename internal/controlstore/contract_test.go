@@ -359,4 +359,93 @@ func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scop
 	if len(docsList) != 9 { // payment-rfc.md + 8 concurrent docs
 		t.Fatalf("ListDocuments(eng) count = %d, want 9", len(docsList))
 	}
+
+	// 8. Direct document ACL grants migrate cleanly across MoveDocument and are
+	//    purged on DeleteDocument so re-creating at the same path never inherits zombie grants.
+	secretBody := "# Direct ACL Doc\n\nSecret content.\n"
+	aclDocRes, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "eng/direct-acl.md",
+		RawMarkdown: secretBody,
+		UpdatedBy:   "alice",
+	})
+	if err != nil {
+		t.Fatalf("UpsertDocument direct-acl: %v", err)
+	}
+	drain(t)
+	if _, _, err := store.ApplyACLMutation(ctx, ACLMutationRequest{
+		Scope: scope,
+		Actor: "root",
+		Writes: []ACLGrant{
+			{ObjectRef: aclDocRes.Document.AuthzObject, Relation: authz.RelationRestricted, SubjectRef: "user:*"},
+			{ObjectRef: aclDocRes.Document.AuthzObject, Relation: authz.RelationViewer, SubjectRef: "user:carol"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatalf("ApplyACLMutation direct doc grants: %v", err)
+	}
+	drain(t)
+
+	// Move direct-acl.md -> eng/direct-acl-moved.md: restricted + carol viewer must follow!
+	movedACLRes, err := store.MoveDocument(
+		ctx, scope, "eng/direct-acl.md", "eng/direct-acl-moved.md",
+		secretBody, aclDocRes.Document.ContentDigest, aclDocRes.Document.ETag, "alice",
+	)
+	if err != nil {
+		t.Fatalf("MoveDocument direct-acl: %v", err)
+	}
+	drain(t)
+
+	oldGrants, err := store.ListACLGrants(ctx, scope.TenantID, scope.KnowledgeBaseID, aclDocRes.Document.AuthzObject)
+	if err != nil || len(oldGrants) != 0 {
+		t.Fatalf("expected 0 remaining ACL grants on old doc path after move, got %+v err=%v", oldGrants, err)
+	}
+	newGrants, err := store.ListACLGrants(ctx, scope.TenantID, scope.KnowledgeBaseID, movedACLRes.Document.AuthzObject)
+	if err != nil || len(newGrants) != 2 {
+		t.Fatalf("expected 2 migrated ACL grants on moved doc, got %+v err=%v", newGrants, err)
+	}
+	decAliceRestricted, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:alice", Relation: authz.RelationCanView, Object: movedACLRes.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || decAliceRestricted.Allowed {
+		t.Fatalf("expected alice denied on moved restricted doc: allowed=%v err=%v", decAliceRestricted.Allowed, err)
+	}
+	decCarolMovedDirect, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:carol", Relation: authz.RelationCanView, Object: movedACLRes.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || !decCarolMovedDirect.Allowed {
+		t.Fatalf("expected carol allowed on moved restricted doc: allowed=%v err=%v", decCarolMovedDirect.Allowed, err)
+	}
+
+	// Delete moved doc and re-create at the exact same path -> carol's old direct grant must be gone!
+	if _, err := store.DeleteDocument(ctx, scope, "eng/direct-acl-moved.md", movedACLRes.Document.ETag, "alice"); err != nil {
+		t.Fatalf("DeleteDocument direct-acl-moved: %v", err)
+	}
+	drain(t)
+	afterDelGrants, err := store.ListACLGrants(ctx, scope.TenantID, scope.KnowledgeBaseID, movedACLRes.Document.AuthzObject)
+	if err != nil || len(afterDelGrants) != 0 {
+		t.Fatalf("expected 0 ACL grants after delete, got %+v err=%v", afterDelGrants, err)
+	}
+	rebornRes, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "eng/direct-acl-moved.md",
+		RawMarkdown: "# Reborn Clean Doc\n\nPublic eng doc.\n",
+		UpdatedBy:   "alice",
+	})
+	if err != nil {
+		t.Fatalf("UpsertDocument reborn direct-acl-moved: %v", err)
+	}
+	drain(t)
+	decAliceReborn, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:alice", Relation: authz.RelationCanView, Object: rebornRes.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || !decAliceReborn.Allowed {
+		t.Fatalf("expected alice allowed on clean reborn doc (no zombie restricted): allowed=%v err=%v", decAliceReborn.Allowed, err)
+	}
+	decCarolReborn, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:carol", Relation: authz.RelationCanView, Object: rebornRes.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || decCarolReborn.Allowed {
+		t.Fatalf("expected carol denied on clean reborn doc (no zombie direct viewer): allowed=%v err=%v", decCarolReborn.Allowed, err)
+	}
 }

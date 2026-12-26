@@ -359,30 +359,30 @@ ORDER BY source_doc_id, chunk_ordinal, predicate, raw_target
 			return nil, fmt.Errorf("controlstore: iterate links: %w", err)
 		}
 		lRows.Close()
-	} else {
-		aRows, err := tx.Query(ctx, `
+	}
+
+	aRows, err := tx.Query(ctx, `
 SELECT object_ref, relation, subject_ref, granted_by, granted_at
 FROM knote_acl_grants
 WHERE tenant_id = $1 AND kb_id = $2
 `, tenantID, kbID)
-		if err != nil {
-			return nil, fmt.Errorf("controlstore: query acl grants: %w", err)
-		}
-		for aRows.Next() {
-			var g ACLGrant
-			if err := aRows.Scan(&g.ObjectRef, &g.Relation, &g.SubjectRef, &g.GrantedBy, &g.GrantedAt); err != nil {
-				aRows.Close()
-				return nil, fmt.Errorf("controlstore: scan acl grant: %w", err)
-			}
-			g.GrantedAt = g.GrantedAt.UTC()
-			st.ACLGrants[aclGrantMapKey(g.ObjectRef, g.Relation, g.SubjectRef)] = g
-		}
-		if err := aRows.Err(); err != nil {
-			aRows.Close()
-			return nil, fmt.Errorf("controlstore: iterate acl grants: %w", err)
-		}
-		aRows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: query acl grants: %w", err)
 	}
+	for aRows.Next() {
+		var g ACLGrant
+		if err := aRows.Scan(&g.ObjectRef, &g.Relation, &g.SubjectRef, &g.GrantedBy, &g.GrantedAt); err != nil {
+			aRows.Close()
+			return nil, fmt.Errorf("controlstore: scan acl grant: %w", err)
+		}
+		g.GrantedAt = g.GrantedAt.UTC()
+		st.ACLGrants[aclGrantMapKey(g.ObjectRef, g.Relation, g.SubjectRef)] = g
+	}
+	if err := aRows.Err(); err != nil {
+		aRows.Close()
+		return nil, fmt.Errorf("controlstore: iterate acl grants: %w", err)
+	}
+	aRows.Close()
 
 	return st, nil
 }
