@@ -9,8 +9,10 @@ import (
 )
 
 const (
+	relationInheritedManager  = "inherited_manager"
 	relationInheritedReader   = "inherited_reader"
 	relationInheritedEditor   = "inherited_editor"
+	relationUnscopedManager   = "unscoped_manager"
 	relationUnscopedReader    = "unscoped_reader"
 	relationUnscopedEditor    = "unscoped_editor"
 	relationSourceReader      = "source_reader"
@@ -70,7 +72,7 @@ func (t Tuple) Validate() error {
 					return invalidTuple(t)
 				}
 			}
-		case RelationViewer, RelationEditor:
+		case RelationViewer, RelationEditor, RelationManager:
 			if !(isDirectUser(subject) || isGroupMemberset(subject)) {
 				return invalidTuple(t)
 			}
@@ -86,11 +88,11 @@ func (t Tuple) Validate() error {
 
 	switch object.typeName {
 	case TypeGroup:
-		if t.Relation != RelationMember || !isDirectUser(subject) {
+		if (t.Relation != RelationMember && t.Relation != RelationManager) || !isDirectUser(subject) {
 			return invalidTuple(t)
 		}
 	case TypeOrganization:
-		if t.Relation != RelationMember || !(isDirectUser(subject) || isGroupMemberset(subject)) {
+		if (t.Relation != RelationMember && t.Relation != RelationAdmin) || !(isDirectUser(subject) || isGroupMemberset(subject)) {
 			return invalidTuple(t)
 		}
 	case TypeKnowledgeBase:
@@ -99,7 +101,7 @@ func (t Tuple) Validate() error {
 			if !isDirectType(subject, TypeOrganization) {
 				return invalidTuple(t)
 			}
-		case RelationViewer, RelationEditor:
+		case RelationViewer, RelationEditor, RelationManager:
 			if !(isDirectUser(subject) || isGroupMemberset(subject)) {
 				return invalidTuple(t)
 			}
@@ -116,7 +118,7 @@ func (t Tuple) Validate() error {
 			if !(isDirectType(subject, TypeKnowledgeBase) || isDirectFolderSubject(subject)) {
 				return invalidTuple(t)
 			}
-		case RelationViewer, RelationEditor:
+		case RelationViewer, RelationEditor, RelationManager:
 			if !(isDirectUser(subject) || isGroupMemberset(subject)) {
 				return invalidTuple(t)
 			}
@@ -581,15 +583,9 @@ func (a *LocalAuthorizer) evaluateLocked(user, relation, object string, state *e
 	}
 	switch objectRef.typeName {
 	case TypeGroup:
-		if relation != RelationMember {
-			return false, unsupportedRelation(objectRef.typeName, relation)
-		}
-		return a.directLocked(user, relation, object, state)
+		return a.evaluateGroupLocked(user, relation, object, state)
 	case TypeOrganization:
-		if relation != RelationMember {
-			return false, unsupportedRelation(objectRef.typeName, relation)
-		}
-		return a.directLocked(user, relation, object, state)
+		return a.evaluateOrganizationLocked(user, relation, object, state)
 	case TypeKnowledgeBase:
 		return a.evaluateKnowledgeBaseLocked(user, relation, object, state)
 	case TypeDocument:
@@ -603,68 +599,83 @@ func (a *LocalAuthorizer) evaluateLocked(user, relation, object string, state *e
 	}
 }
 
+func (a *LocalAuthorizer) evaluateGroupLocked(user, relation, object string, state *evaluationState) (bool, error) {
+	switch relation {
+	case RelationMember, RelationManager:
+		return a.directLocked(user, relation, object, state)
+	case RelationCanManage:
+		return a.directLocked(user, RelationManager, object, state)
+	default:
+		return false, unsupportedRelation(TypeGroup, relation)
+	}
+}
+
+func (a *LocalAuthorizer) evaluateOrganizationLocked(user, relation, object string, state *evaluationState) (bool, error) {
+	switch relation {
+	case RelationAdmin:
+		return a.directLocked(user, RelationAdmin, object, state)
+	case RelationMember:
+		direct, err := a.directLocked(user, RelationMember, object, state)
+		if err != nil || direct {
+			return direct, err
+		}
+		return a.directLocked(user, RelationAdmin, object, state)
+	case RelationCanManage:
+		return a.directLocked(user, RelationAdmin, object, state)
+	default:
+		return false, unsupportedRelation(TypeOrganization, relation)
+	}
+}
+
 func (a *LocalAuthorizer) evaluateKnowledgeBaseLocked(user, relation, object string, state *evaluationState) (bool, error) {
 	switch relation {
-	case RelationOrganization, RelationViewer, RelationEditor:
+	case RelationOrganization, RelationViewer, RelationEditor, RelationManager:
 		return a.directLocked(user, relation, object, state)
+	case relationInheritedManager:
+		return a.memberOfRelatedObjectsLocked(user, RelationOrganization, RelationCanManage, object, state)
+	case relationUnscopedManager:
+		manager, err := a.directLocked(user, RelationManager, object, state)
+		if err != nil || manager {
+			return manager, err
+		}
+		return a.evaluateLocked(user, relationInheritedManager, object, state)
+	case relationUnscopedEditor:
+		editor, err := a.directLocked(user, RelationEditor, object, state)
+		if err != nil || editor {
+			return editor, err
+		}
+		return a.evaluateLocked(user, relationUnscopedManager, object, state)
 	case relationUnscopedReader:
 		viewer, err := a.directLocked(user, RelationViewer, object, state)
 		if err != nil || viewer {
 			return viewer, err
 		}
-		return a.directLocked(user, RelationEditor, object, state)
+		return a.evaluateLocked(user, relationUnscopedEditor, object, state)
+	case RelationCanManage:
+		return a.intersectOrganizationLocked(user, relationUnscopedManager, object, state)
+	case RelationCanEdit:
+		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
 	case RelationCanView:
 		return a.intersectOrganizationLocked(user, relationUnscopedReader, object, state)
-	case RelationCanEdit:
-		return a.intersectOrganizationLocked(user, RelationEditor, object, state)
 	default:
 		return false, unsupportedRelation(TypeKnowledgeBase, relation)
 	}
 }
 
 func (a *LocalAuthorizer) evaluateFolderLocked(user, relation, object, folderType string, state *evaluationState) (bool, error) {
-	switch relation {
-	case RelationOrganization, RelationParent, RelationViewer, RelationEditor, RelationRestricted:
-		return a.directLocked(user, relation, object, state)
-	case relationInheritedReader, relationInheritedEditor:
-		restricted, err := a.directLocked(user, RelationRestricted, object, state)
-		if err != nil || restricted {
-			return false, err
-		}
-		parentRelation := RelationCanView
-		if relation == relationInheritedEditor {
-			parentRelation = RelationCanEdit
-		}
-		return a.memberOfRelatedObjectsLocked(user, RelationParent, parentRelation, object, state)
-	case relationUnscopedReader:
-		viewer, err := a.directLocked(user, RelationViewer, object, state)
-		if err != nil || viewer {
-			return viewer, err
-		}
-		editor, err := a.directLocked(user, RelationEditor, object, state)
-		if err != nil || editor {
-			return editor, err
-		}
-		return a.evaluateLocked(user, relationInheritedReader, object, state)
-	case relationUnscopedEditor:
-		editor, err := a.directLocked(user, RelationEditor, object, state)
-		if err != nil || editor {
-			return editor, err
-		}
-		return a.evaluateLocked(user, relationInheritedEditor, object, state)
-	case RelationCanView:
-		return a.intersectOrganizationLocked(user, relationUnscopedReader, object, state)
-	case RelationCanEdit:
-		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
-	default:
-		return false, unsupportedRelation(folderType, relation)
-	}
+	return a.evaluateScopedContainerLocked(user, relation, object, folderType, state)
 }
 
 func (a *LocalAuthorizer) evaluateDocumentLocked(user, relation, object string, state *evaluationState) (bool, error) {
+	return a.evaluateScopedContainerLocked(user, relation, object, TypeDocument, state)
+}
+
+func (a *LocalAuthorizer) evaluateScopedContainerLocked(user, relation, object, objectType string, state *evaluationState) (bool, error) {
 	switch relation {
-	case RelationOrganization, RelationParent, RelationViewer, RelationEditor, RelationRestricted:
+	case RelationOrganization, RelationParent, RelationViewer, RelationEditor, RelationManager, RelationRestricted:
 		return a.directLocked(user, relation, object, state)
+	case relationInheritedManager:
+		return a.memberOfRelatedObjectsLocked(user, RelationParent, RelationCanManage, object, state)
 	case relationInheritedReader, relationInheritedEditor:
 		restricted, err := a.directLocked(user, RelationRestricted, object, state)
 		if err != nil || restricted {
@@ -675,28 +686,40 @@ func (a *LocalAuthorizer) evaluateDocumentLocked(user, relation, object string, 
 			parentRelation = RelationCanEdit
 		}
 		return a.memberOfRelatedObjectsLocked(user, RelationParent, parentRelation, object, state)
-	case relationUnscopedReader:
-		viewer, err := a.directLocked(user, RelationViewer, object, state)
-		if err != nil || viewer {
-			return viewer, err
+	case relationUnscopedManager:
+		manager, err := a.directLocked(user, RelationManager, object, state)
+		if err != nil || manager {
+			return manager, err
 		}
-		editor, err := a.directLocked(user, RelationEditor, object, state)
-		if err != nil || editor {
-			return editor, err
-		}
-		return a.evaluateLocked(user, relationInheritedReader, object, state)
+		return a.evaluateLocked(user, relationInheritedManager, object, state)
 	case relationUnscopedEditor:
 		editor, err := a.directLocked(user, RelationEditor, object, state)
 		if err != nil || editor {
 			return editor, err
 		}
+		manager, err := a.evaluateLocked(user, relationUnscopedManager, object, state)
+		if err != nil || manager {
+			return manager, err
+		}
 		return a.evaluateLocked(user, relationInheritedEditor, object, state)
-	case RelationCanView:
-		return a.intersectOrganizationLocked(user, relationUnscopedReader, object, state)
+	case relationUnscopedReader:
+		viewer, err := a.directLocked(user, RelationViewer, object, state)
+		if err != nil || viewer {
+			return viewer, err
+		}
+		editor, err := a.evaluateLocked(user, relationUnscopedEditor, object, state)
+		if err != nil || editor {
+			return editor, err
+		}
+		return a.evaluateLocked(user, relationInheritedReader, object, state)
+	case RelationCanManage:
+		return a.intersectOrganizationLocked(user, relationUnscopedManager, object, state)
 	case RelationCanEdit:
 		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
+	case RelationCanView:
+		return a.intersectOrganizationLocked(user, relationUnscopedReader, object, state)
 	default:
-		return false, unsupportedRelation(TypeDocument, relation)
+		return false, unsupportedRelation(objectType, relation)
 	}
 }
 

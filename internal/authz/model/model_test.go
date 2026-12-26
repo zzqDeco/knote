@@ -50,14 +50,18 @@ func TestAuthorizationModelTruthTable(t *testing.T) {
 	}
 
 	required := map[string]bool{
-		"cross-tenant-direct-share":                false,
-		"group-membership-add":                     false,
-		"group-membership-remove":                  false,
-		"inherited-read-and-edit":                  false,
-		"restricted-child-blocks-only-inheritance": false,
-		"direct-share":                             false,
-		"direct-share-revoke":                      false,
-		"entity-claim-policy-oracle":               false,
+		"cross-tenant-direct-share":                                    false,
+		"group-membership-add":                                         false,
+		"group-membership-remove":                                      false,
+		"inherited-read-and-edit":                                      false,
+		"restricted-child-blocks-only-inheritance":                     false,
+		"direct-share":                                                 false,
+		"direct-share-revoke":                                          false,
+		"entity-claim-policy-oracle":                                   false,
+		"org-admin-global-manage-and-implicit-membership":              false,
+		"delegated-folder-manager-subtree-autonomy":                    false,
+		"restricted-folder-blocks-editor-but-preserves-parent-manager": false,
+		"group-manager-delegation":                                     false,
 	}
 	for _, testCase := range suite.Tests {
 		testCase := testCase

@@ -294,3 +294,63 @@ func TestOpenFGAAuthorizerListObjectsTruncationAndFailureModes(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalAuthorizerListObjectsDelegatedManagerRelations(t *testing.T) {
+	const modelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	tuples := []Tuple{
+		{User: "user:root", Relation: RelationAdmin, Object: "organization:acme"},
+		{User: "user:lead", Relation: RelationMember, Object: "organization:acme"},
+		{User: "user:lead", Relation: RelationManager, Object: "group:eng"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "knowledge_base:kb1"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "folder:kb1/eng"},
+		{User: "knowledge_base:kb1", Relation: RelationParent, Object: "folder:kb1/eng"},
+		{User: "user:lead", Relation: RelationManager, Object: "folder:kb1/eng"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "folder_d2:kb1/eng/secret"},
+		{User: "folder:kb1/eng", Relation: RelationParent, Object: "folder_d2:kb1/eng/secret"},
+		{User: "user:*", Relation: RelationRestricted, Object: "folder_d2:kb1/eng/secret"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "folder:kb1/hr"},
+		{User: "knowledge_base:kb1", Relation: RelationParent, Object: "folder:kb1/hr"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "document:eng-secret"},
+		{User: "folder_d2:kb1/eng/secret", Relation: RelationParent, Object: "document:eng-secret"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "document:hr-policy"},
+		{User: "folder:kb1/hr", Relation: RelationParent, Object: "document:hr-policy"},
+	}
+
+	authorizer, err := NewLocalAuthorizer(modelID, tuples)
+	if err != nil {
+		t.Fatalf("NewLocalAuthorizer: %v", err)
+	}
+
+	cases := []struct {
+		user     string
+		relation string
+		objType  string
+		want     []string
+	}{
+		{"user:root", RelationCanManage, TypeOrganization, []string{"organization:acme"}},
+		{"user:root", RelationCanManage, TypeKnowledgeBase, []string{"knowledge_base:kb1"}},
+		{"user:root", RelationCanManage, TypeDocument, []string{"document:eng-secret", "document:hr-policy"}},
+		{"user:lead", RelationCanManage, TypeGroup, []string{"group:eng"}},
+		{"user:lead", RelationCanManage, TypeKnowledgeBase, []string{}},
+		{"user:lead", RelationCanManage, TypeFolder, []string{"folder:kb1/eng"}},
+		{"user:lead", RelationCanManage, TypeFolderD2, []string{"folder_d2:kb1/eng/secret"}},
+		{"user:lead", RelationCanManage, TypeDocument, []string{"document:eng-secret"}},
+		{"user:lead", RelationCanEdit, TypeDocument, []string{"document:eng-secret"}},
+		{"user:lead", RelationCanView, TypeDocument, []string{"document:eng-secret"}},
+	}
+	for _, tc := range cases {
+		res, err := authorizer.ListObjects(context.Background(), ListObjectsRequest{
+			User:                 tc.user,
+			Relation:             tc.relation,
+			Type:                 tc.objType,
+			AuthorizationModelID: modelID,
+			Consistency:          ConsistencyHigherConsistency,
+		})
+		if err != nil {
+			t.Fatalf("ListObjects(%s, %s, %s): %v", tc.user, tc.relation, tc.objType, err)
+		}
+		if !reflect.DeepEqual(res.Objects, tc.want) {
+			t.Fatalf("ListObjects(%s, %s, %s) = %v, want %v", tc.user, tc.relation, tc.objType, res.Objects, tc.want)
+		}
+	}
+}

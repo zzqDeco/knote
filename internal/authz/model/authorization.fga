@@ -5,20 +5,29 @@ type user
 
 type group
   relations
+    define manager: [user]
     define member: [user]
+    define can_manage: manager
 
 type organization
   relations
-    define member: [user, group#member]
+    define admin: [user, group#member]
+    define member: [user, group#member] or admin
+    define can_manage: admin
 
 type knowledge_base
   relations
     define organization: [organization]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
-    define unscoped_reader: viewer or editor
+    define viewer: [user, group#member]
+    define inherited_manager: can_manage from organization
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager
+    define unscoped_reader: viewer or unscoped_editor
+    define can_manage: member from organization and unscoped_manager
+    define can_edit: member from organization and unscoped_editor
     define can_view: member from organization and unscoped_reader
-    define can_edit: member from organization and editor
 
 # Folder levels (depth 1..8) are stratified into a strictly acyclic DAG
 # (knowledge_base -> folder -> folder_d2 -> ... -> folder_d8 -> document) so
@@ -28,127 +37,163 @@ type folder
   relations
     define organization: [organization]
     define parent: [knowledge_base]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type folder_d2
   relations
     define organization: [organization]
     define parent: [folder]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type folder_d3
   relations
     define organization: [organization]
     define parent: [folder_d2]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type folder_d4
   relations
     define organization: [organization]
     define parent: [folder_d3]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type folder_d5
   relations
     define organization: [organization]
     define parent: [folder_d4]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type folder_d6
   relations
     define organization: [organization]
     define parent: [folder_d5]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type folder_d7
   relations
     define organization: [organization]
     define parent: [folder_d6]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type folder_d8
   relations
     define organization: [organization]
     define parent: [folder_d7]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type document
   relations
     define organization: [organization]
     define parent: [knowledge_base, folder, folder_d2, folder_d3, folder_d4, folder_d5, folder_d6, folder_d7, folder_d8]
-    define viewer: [user, group#member]
+    define manager: [user, group#member]
     define editor: [user, group#member]
+    define viewer: [user, group#member]
     define restricted: [user:*]
-    define inherited_reader: can_view from parent but not restricted
+    define inherited_manager: can_manage from parent
     define inherited_editor: can_edit from parent but not restricted
-    define unscoped_reader: viewer or editor or inherited_reader
-    define unscoped_editor: editor or inherited_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_reader: can_view from parent but not restricted
+    define unscoped_manager: manager or inherited_manager
+    define unscoped_editor: editor or unscoped_manager or inherited_editor
+    define unscoped_reader: viewer or unscoped_editor or inherited_reader
+    define can_manage: member from organization and unscoped_manager
     define can_edit: member from organization and unscoped_editor
+    define can_view: member from organization and unscoped_reader
 
 type entity
   relations

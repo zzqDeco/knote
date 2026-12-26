@@ -96,18 +96,18 @@ documents:
 	}
 
 	wantTuples := map[Tuple]struct{}{
-		{User: "user:alice", Relation: RelationMember, Object: "group:eng"}:                            {},
-		{User: "user:carol", Relation: RelationMember, Object: "group:eng"}:                            {},
-		{User: "user:alice", Relation: RelationMember, Object: "organization:acme"}:                    {},
-		{User: "user:bob", Relation: RelationMember, Object: "organization:acme"}:                      {},
-		{User: "group:eng#member", Relation: RelationMember, Object: "organization:acme"}:              {},
-		{User: "user:alice", Relation: RelationEditor, Object: "knowledge_base:KnoteKB"}:               {},
-		{User: "group:eng#member", Relation: RelationViewer, Object: "folder:KnoteKB/eng"}:             {},
-		{User: "user:*", Relation: RelationRestricted, Object: "folder_d2:KnoteKB/eng/restricted"}:        {},
-		{User: "user:bob", Relation: RelationViewer, Object: "folder_d2:KnoteKB/eng/restricted"}:          {},
-		{User: "user:carol", Relation: RelationEditor, Object: "document:design"}:                      {},
-		{User: "user:*", Relation: RelationRestricted, Object: "document:hr"}:                          {},
-		{User: "user:bob", Relation: RelationViewer, Object: "document:hr"}:                            {},
+		{User: "user:alice", Relation: RelationMember, Object: "group:eng"}:                        {},
+		{User: "user:carol", Relation: RelationMember, Object: "group:eng"}:                        {},
+		{User: "user:alice", Relation: RelationMember, Object: "organization:acme"}:                {},
+		{User: "user:bob", Relation: RelationMember, Object: "organization:acme"}:                  {},
+		{User: "group:eng#member", Relation: RelationMember, Object: "organization:acme"}:          {},
+		{User: "user:alice", Relation: RelationEditor, Object: "knowledge_base:KnoteKB"}:           {},
+		{User: "group:eng#member", Relation: RelationViewer, Object: "folder:KnoteKB/eng"}:         {},
+		{User: "user:*", Relation: RelationRestricted, Object: "folder_d2:KnoteKB/eng/restricted"}: {},
+		{User: "user:bob", Relation: RelationViewer, Object: "folder_d2:KnoteKB/eng/restricted"}:   {},
+		{User: "user:carol", Relation: RelationEditor, Object: "document:design"}:                  {},
+		{User: "user:*", Relation: RelationRestricted, Object: "document:hr"}:                      {},
+		{User: "user:bob", Relation: RelationViewer, Object: "document:hr"}:                        {},
 	}
 	for _, tuple := range compiled.Tuples {
 		if isStructuralRelation(tuple.Relation) {
@@ -159,7 +159,7 @@ documents:
 	// Remove bob from eng/restricted and verify exact delete delta.
 	updatedPolicy := policy
 	updatedPolicy.Folders = map[string]ACLScopedGrantBlock{
-		"eng":                   {Viewers: []string{"group:eng#member"}},
+		"eng":                    {Viewers: []string{"group:eng#member"}},
 		"sources/eng/restricted": {Restricted: true},
 	}
 	updated, err := CompileACLPolicyTuples(updatedPolicy, proj)
@@ -235,5 +235,73 @@ func TestACLPolicyFailClosedRejections(t *testing.T) {
 		if _, err := LoadACLPolicyFile(linkFile); !errors.Is(err, ErrInvalidRequest) {
 			t.Fatalf("symlink ACL file error = %v, want ErrInvalidRequest", err)
 		}
+	}
+}
+
+func TestACLPolicyAdminsGroupManagersAndManagersDelta(t *testing.T) {
+	proj := testNestedACLProjection(t)
+	rawYAML := `
+version: 1
+organization: acme
+admins:
+  - root
+  - group:admins
+members:
+  - lead
+groups:
+  admins: [root]
+  eng: [alice]
+group_managers:
+  eng: [lead]
+knowledge_base:
+  managers: [user:kb_owner]
+folders:
+  eng:
+    managers: [lead]
+documents:
+  eng/rfcs/design.md:
+    managers: [user:doc_owner]
+`
+	policy, err := ParseACLPolicy([]byte(rawYAML))
+	if err != nil {
+		t.Fatalf("ParseACLPolicy: %v", err)
+	}
+	compiled, err := CompileACLPolicyTuples(policy, proj)
+	if err != nil {
+		t.Fatalf("CompileACLPolicyTuples: %v", err)
+	}
+
+	want := map[Tuple]struct{}{
+		{User: "user:root", Relation: RelationAdmin, Object: "organization:acme"}:            {},
+		{User: "group:admins#member", Relation: RelationAdmin, Object: "organization:acme"}:  {},
+		{User: "user:lead", Relation: RelationManager, Object: "group:eng"}:                  {},
+		{User: "user:kb_owner", Relation: RelationManager, Object: "knowledge_base:KnoteKB"}: {},
+		{User: "user:lead", Relation: RelationManager, Object: "folder:KnoteKB/eng"}:         {},
+		{User: "user:doc_owner", Relation: RelationManager, Object: "document:design"}:       {},
+	}
+	for _, tuple := range compiled.Tuples {
+		if isStructuralRelation(tuple.Relation) {
+			t.Fatalf("ACL compilation emitted structural relation: %+v", tuple)
+		}
+		delete(want, tuple)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing delegated ACL tuples: %#v", want)
+	}
+
+	// Revoking lead from group_managers and folder managers generates exact deletes.
+	updatedPolicy := policy
+	updatedPolicy.GroupManagers = nil
+	updatedPolicy.Folders = map[string]ACLScopedGrantBlock{"eng": {}}
+	updated, err := CompileACLPolicyTuples(updatedPolicy, proj)
+	if err != nil {
+		t.Fatalf("updated CompileACLPolicyTuples: %v", err)
+	}
+	delta, err := PlanACLTupleDelta(openFGATestStoreID, openFGATestModelID, compiled, updated)
+	if err != nil {
+		t.Fatalf("PlanACLTupleDelta: %v", err)
+	}
+	if len(delta.Writes) != 0 || len(delta.Deletes) != 2 {
+		t.Fatalf("unexpected manager revocation delta: writes=%+v deletes=%+v", delta.Writes, delta.Deletes)
 	}
 }

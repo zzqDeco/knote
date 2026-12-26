@@ -516,3 +516,288 @@ tests:
         assertions:
           can_view: false
           can_edit: false
+
+  - name: org-admin-global-manage-and-implicit-membership
+    tuples:
+      - user: user:root
+        relation: admin
+        object: organization:acme
+      - user: user:mallory
+        relation: admin
+        object: organization:other
+      - user: organization:acme
+        relation: organization
+        object: knowledge_base:kb
+      - user: organization:acme
+        relation: organization
+        object: folder:kb/eng
+      - user: knowledge_base:kb
+        relation: parent
+        object: folder:kb/eng
+      - user: organization:acme
+        relation: organization
+        object: folder_d2:kb/eng/secret
+      - user: folder:kb/eng
+        relation: parent
+        object: folder_d2:kb/eng/secret
+      - user: user:*
+        relation: restricted
+        object: folder_d2:kb/eng/secret
+      - user: organization:acme
+        relation: organization
+        object: folder_d3:kb/eng/secret/deep
+      - user: folder_d2:kb/eng/secret
+        relation: parent
+        object: folder_d3:kb/eng/secret/deep
+      - user: organization:acme
+        relation: organization
+        object: document:secret-doc
+      - user: folder_d3:kb/eng/secret/deep
+        relation: parent
+        object: document:secret-doc
+      - user: organization:acme
+        relation: organization
+        object: entity:ent-a
+      - user: document:secret-doc
+        relation: source_document
+        object: entity:ent-a
+      - user: organization:acme
+        relation: organization
+        object: entity:ent-b
+      - user: document:secret-doc
+        relation: source_document
+        object: entity:ent-b
+      - user: organization:acme
+        relation: organization
+        object: claim:clm-1
+      - user: document:secret-doc
+        relation: source_document
+        object: claim:clm-1
+      - user: entity:ent-a
+        relation: subject
+        object: claim:clm-1
+      - user: entity:ent-b
+        relation: object
+        object: claim:clm-1
+      - user: user:mallory
+        relation: manager
+        object: knowledge_base:kb
+    check:
+      - user: user:root
+        object: organization:acme
+        assertions:
+          member: true
+          can_manage: true
+      - user: user:root
+        object: knowledge_base:kb
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+      - user: user:root
+        object: folder_d3:kb/eng/secret/deep
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+      - user: user:root
+        object: document:secret-doc
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+      - user: user:root
+        object: entity:ent-a
+        assertions:
+          can_edit: true
+          can_view: true
+      - user: user:root
+        object: claim:clm-1
+        assertions:
+          can_edit: true
+          can_view: true
+      - user: user:mallory
+        object: knowledge_base:kb
+        assertions:
+          can_manage: false
+          can_edit: false
+          can_view: false
+      - user: user:mallory
+        object: document:secret-doc
+        assertions:
+          can_manage: false
+          can_edit: false
+          can_view: false
+
+  - name: delegated-folder-manager-subtree-autonomy
+    tuples:
+      - user: user:lead
+        relation: member
+        object: organization:acme
+      - user: organization:acme
+        relation: organization
+        object: knowledge_base:handbook
+      - user: organization:acme
+        relation: organization
+        object: folder:handbook/eng
+      - user: knowledge_base:handbook
+        relation: parent
+        object: folder:handbook/eng
+      - user: user:lead
+        relation: manager
+        object: folder:handbook/eng
+      - user: organization:acme
+        relation: organization
+        object: folder_d2:handbook/eng/payments
+      - user: folder:handbook/eng
+        relation: parent
+        object: folder_d2:handbook/eng/payments
+      - user: organization:acme
+        relation: organization
+        object: folder:handbook/hr
+      - user: knowledge_base:handbook
+        relation: parent
+        object: folder:handbook/hr
+      - user: organization:acme
+        relation: organization
+        object: document:payment-rfc
+      - user: folder_d2:handbook/eng/payments
+        relation: parent
+        object: document:payment-rfc
+      - user: organization:acme
+        relation: organization
+        object: document:hr-band
+      - user: folder:handbook/hr
+        relation: parent
+        object: document:hr-band
+    check:
+      - user: user:lead
+        object: organization:acme
+        assertions:
+          can_manage: false
+      - user: user:lead
+        object: knowledge_base:handbook
+        assertions:
+          can_manage: false
+          can_edit: false
+          can_view: false
+      - user: user:lead
+        object: folder:handbook/eng
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+      - user: user:lead
+        object: folder_d2:handbook/eng/payments
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+      - user: user:lead
+        object: document:payment-rfc
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+      - user: user:lead
+        object: folder:handbook/hr
+        assertions:
+          can_manage: false
+          can_edit: false
+          can_view: false
+      - user: user:lead
+        object: document:hr-band
+        assertions:
+          can_manage: false
+          can_edit: false
+          can_view: false
+
+  - name: restricted-folder-blocks-editor-but-preserves-parent-manager
+    tuples:
+      - user: user:dev_editor
+        relation: member
+        object: organization:acme
+      - user: user:eng_mgr
+        relation: member
+        object: organization:acme
+      - user: organization:acme
+        relation: organization
+        object: knowledge_base:kb
+      - user: organization:acme
+        relation: organization
+        object: folder:kb/eng
+      - user: knowledge_base:kb
+        relation: parent
+        object: folder:kb/eng
+      - user: user:dev_editor
+        relation: editor
+        object: folder:kb/eng
+      - user: user:eng_mgr
+        relation: manager
+        object: folder:kb/eng
+      - user: organization:acme
+        relation: organization
+        object: folder_d2:kb/eng/secret
+      - user: folder:kb/eng
+        relation: parent
+        object: folder_d2:kb/eng/secret
+      - user: user:*
+        relation: restricted
+        object: folder_d2:kb/eng/secret
+      - user: organization:acme
+        relation: organization
+        object: document:secret-rfc
+      - user: folder_d2:kb/eng/secret
+        relation: parent
+        object: document:secret-rfc
+    check:
+      - user: user:dev_editor
+        object: folder:kb/eng
+        assertions:
+          can_manage: false
+          can_edit: true
+          can_view: true
+      - user: user:dev_editor
+        object: folder_d2:kb/eng/secret
+        assertions:
+          can_manage: false
+          can_edit: false
+          can_view: false
+      - user: user:dev_editor
+        object: document:secret-rfc
+        assertions:
+          can_manage: false
+          can_edit: false
+          can_view: false
+      - user: user:eng_mgr
+        object: folder_d2:kb/eng/secret
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+      - user: user:eng_mgr
+        object: document:secret-rfc
+        assertions:
+          can_manage: true
+          can_edit: true
+          can_view: true
+
+  - name: group-manager-delegation
+    tuples:
+      - user: user:lead
+        relation: manager
+        object: group:eng
+      - user: user:alice
+        relation: member
+        object: group:eng
+    check:
+      - user: user:lead
+        object: group:eng
+        assertions:
+          can_manage: true
+          member: false
+      - user: user:alice
+        object: group:eng
+        assertions:
+          can_manage: false
+          member: true

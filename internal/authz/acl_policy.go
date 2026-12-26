@@ -19,33 +19,37 @@ import (
 )
 
 const (
-	ACLPolicyVersion        = 1
+	ACLPolicyVersion         = 1
 	ACLReconcileStateVersion = 1
 )
 
 // ACLPolicy is the declarative workspace ACL file format (.knote/acl.yaml)
 // managing human/IdP OpenFGA grants separately from structural tuples.
 type ACLPolicy struct {
-	Version       int                             `yaml:"version"`
-	Organization  string                          `yaml:"organization"`
-	Members       []string                        `yaml:"members,omitempty"`
-	Groups        map[string][]string             `yaml:"groups,omitempty"`
-	KnowledgeBase ACLGrantBlock                   `yaml:"knowledge_base,omitempty"`
-	Folders       map[string]ACLScopedGrantBlock  `yaml:"folders,omitempty"`
-	Documents     map[string]ACLScopedGrantBlock  `yaml:"documents,omitempty"`
+	Version       int                            `yaml:"version"`
+	Organization  string                         `yaml:"organization"`
+	Admins        []string                       `yaml:"admins,omitempty"`
+	Members       []string                       `yaml:"members,omitempty"`
+	Groups        map[string][]string            `yaml:"groups,omitempty"`
+	GroupManagers map[string][]string            `yaml:"group_managers,omitempty"`
+	KnowledgeBase ACLGrantBlock                  `yaml:"knowledge_base,omitempty"`
+	Folders       map[string]ACLScopedGrantBlock `yaml:"folders,omitempty"`
+	Documents     map[string]ACLScopedGrantBlock `yaml:"documents,omitempty"`
 }
 
-// ACLGrantBlock defines direct viewer and editor principals on a knowledge base.
+// ACLGrantBlock defines direct viewer, editor, and manager principals on a knowledge base.
 type ACLGrantBlock struct {
-	Viewers []string `yaml:"viewers,omitempty"`
-	Editors []string `yaml:"editors,omitempty"`
+	Viewers  []string `yaml:"viewers,omitempty"`
+	Editors  []string `yaml:"editors,omitempty"`
+	Managers []string `yaml:"managers,omitempty"`
 }
 
-// ACLScopedGrantBlock defines viewer, editor, and inheritance-restriction rules
-// on a folder or document.
+// ACLScopedGrantBlock defines viewer, editor, manager, and inheritance-restriction
+// rules on a folder or document.
 type ACLScopedGrantBlock struct {
 	Viewers    []string `yaml:"viewers,omitempty"`
 	Editors    []string `yaml:"editors,omitempty"`
+	Managers   []string `yaml:"managers,omitempty"`
 	Restricted bool     `yaml:"restricted,omitempty"`
 }
 
@@ -248,6 +252,42 @@ func CompileACLPolicyTuples(
 		}
 	}
 
+	// Group managers: group:<id>#manager@user:<uid>
+	groupManagerNames := make([]string, 0, len(policy.GroupManagers))
+	for groupName := range policy.GroupManagers {
+		groupManagerNames = append(groupManagerNames, groupName)
+	}
+	sort.Strings(groupManagerNames)
+	for _, groupName := range groupManagerNames {
+		if err := validateToken("group", groupName); err != nil {
+			return ACLTupleProjection{}, err
+		}
+		groupObj := TypeGroup + ":" + groupName
+		if err := validateObject("group_object", groupObj); err != nil {
+			return ACLTupleProjection{}, err
+		}
+		for _, rawManager := range policy.GroupManagers[groupName] {
+			userSubject, err := normalizeDirectUserSubject(rawManager)
+			if err != nil {
+				return ACLTupleProjection{}, fmt.Errorf("group %q manager %q: %w", groupName, rawManager, err)
+			}
+			if err := addTuple(Tuple{User: userSubject, Relation: RelationManager, Object: groupObj}); err != nil {
+				return ACLTupleProjection{}, err
+			}
+		}
+	}
+
+	// Organization admins: organization:<org>#admin@(user:<id>|group:<id>#member)
+	for _, rawAdmin := range policy.Admins {
+		subject, err := normalizeGrantSubject(rawAdmin)
+		if err != nil {
+			return ACLTupleProjection{}, fmt.Errorf("organization admin %q: %w", rawAdmin, err)
+		}
+		if err := addTuple(Tuple{User: subject, Relation: RelationAdmin, Object: orgObject}); err != nil {
+			return ACLTupleProjection{}, err
+		}
+	}
+
 	// Organization members: organization:<org>#member@(user:<id>|group:<id>#member)
 	for _, rawMember := range policy.Members {
 		subject, err := normalizeGrantSubject(rawMember)
@@ -259,7 +299,7 @@ func CompileACLPolicyTuples(
 		}
 	}
 
-	// Knowledge base viewer/editor grants.
+	// Knowledge base viewer/editor/manager grants.
 	for _, rawViewer := range policy.KnowledgeBase.Viewers {
 		subject, err := normalizeGrantSubject(rawViewer)
 		if err != nil {
@@ -275,6 +315,15 @@ func CompileACLPolicyTuples(
 			return ACLTupleProjection{}, fmt.Errorf("knowledge_base editor %q: %w", rawEditor, err)
 		}
 		if err := addTuple(Tuple{User: subject, Relation: RelationEditor, Object: kbObject}); err != nil {
+			return ACLTupleProjection{}, err
+		}
+	}
+	for _, rawManager := range policy.KnowledgeBase.Managers {
+		subject, err := normalizeGrantSubject(rawManager)
+		if err != nil {
+			return ACLTupleProjection{}, fmt.Errorf("knowledge_base manager %q: %w", rawManager, err)
+		}
+		if err := addTuple(Tuple{User: subject, Relation: RelationManager, Object: kbObject}); err != nil {
 			return ACLTupleProjection{}, err
 		}
 	}
@@ -375,6 +424,15 @@ func applyScopedACLBlock(
 			return fmt.Errorf("%s editor %q: %w", label, rawEditor, err)
 		}
 		if err := addTuple(Tuple{User: subject, Relation: RelationEditor, Object: object}); err != nil {
+			return err
+		}
+	}
+	for _, rawManager := range block.Managers {
+		subject, err := normalizeGrantSubject(rawManager)
+		if err != nil {
+			return fmt.Errorf("%s manager %q: %w", label, rawManager, err)
+		}
+		if err := addTuple(Tuple{User: subject, Relation: RelationManager, Object: object}); err != nil {
 			return err
 		}
 	}
