@@ -1,0 +1,618 @@
+package authorized
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/zzqDeco/knote/internal/controlstore"
+	"github.com/zzqDeco/knote/internal/objectstore"
+	"github.com/zzqDeco/knote/internal/protocol"
+)
+
+// CatalogEvidenceLoaderOptions configures a tamper-verified EvidenceLoader
+// backed by a transactional controlstore.Store and content-addressed
+// objectstore.Store.
+type CatalogEvidenceLoaderOptions struct {
+	Control         controlstore.Store
+	Objects         objectstore.Store
+	TenantID        string
+	KnowledgeBaseID string
+}
+
+// CatalogEvidenceLoader materializes evidence items from controlstore metadata
+// while cryptographically verifying every protected byte range against the
+// immutable SHA-256 blob in objectstore.Store.
+type CatalogEvidenceLoader struct {
+	control  controlstore.Store
+	objects  objectstore.Store
+	tenantID string
+	kbID     string
+
+	mu      sync.RWMutex
+	current *catalogLoaderSnapshot
+}
+
+var (
+	_ EvidenceLoader      = (*CatalogEvidenceLoader)(nil)
+	_ ResourcePathMatcher = (*CatalogEvidenceLoader)(nil)
+)
+
+type catalogResourceBinding struct {
+	handle        protocol.ResourceHandle // stamped with source/content versions; projection/ACL overridden per request
+	docID         protocol.ResourceID
+	sourceKey     string
+	chunkOrdinal  int // >= 0 for chunk, statement entity, part_of claim, or cross claim
+	isDocEntity   bool
+	isPartOfClaim bool
+	crossClaimIdx int // >= 0 for cross claim
+}
+
+type catalogLoaderSnapshot struct {
+	watermark controlstore.Watermark
+	docs      map[protocol.ResourceID]controlstore.DocumentRecord
+	resources map[protocol.ResourceID]catalogResourceBinding
+}
+
+// NewCatalogEvidenceLoader constructs a CatalogEvidenceLoader.
+func NewCatalogEvidenceLoader(opts CatalogEvidenceLoaderOptions) (*CatalogEvidenceLoader, error) {
+	if opts.Control == nil {
+		return nil, fmt.Errorf("catalog evidence loader requires controlstore.Store")
+	}
+	if opts.Objects == nil {
+		return nil, fmt.Errorf("catalog evidence loader requires objectstore.Store")
+	}
+	if strings.TrimSpace(opts.TenantID) == "" || strings.TrimSpace(opts.KnowledgeBaseID) == "" {
+		return nil, fmt.Errorf("catalog evidence loader requires tenant_id and knowledge_base_id")
+	}
+	return &CatalogEvidenceLoader{
+		control:  opts.Control,
+		objects:  opts.Objects,
+		tenantID: opts.TenantID,
+		kbID:     opts.KnowledgeBaseID,
+	}, nil
+}
+
+// CurrentAuthorizationScope returns the active authorization scope bound to the
+// current controlstore watermark.
+func (l *CatalogEvidenceLoader) CurrentAuthorizationScope(ctx context.Context) (ArtifactAuthorizationScope, error) {
+	if l == nil || l.control == nil || ctx == nil {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("catalog evidence loader is unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return ArtifactAuthorizationScope{}, err
+	}
+	wm, err := l.control.CurrentWatermark(ctx, l.tenantID, l.kbID)
+	if err != nil {
+		return ArtifactAuthorizationScope{}, fmt.Errorf("read catalog watermark: %w", err)
+	}
+	return ArtifactAuthorizationScope{
+		TenantID:          wm.Scope.TenantID,
+		KnowledgeBaseID:   wm.Scope.KnowledgeBaseID,
+		ACLWatermark:      wm.ACLWatermark(),
+		ProjectionVersion: wm.ProjectionVersion(),
+	}, nil
+}
+
+// Load materializes and cryptographically verifies each requested handle
+// against objectstore.Store.
+func (l *CatalogEvidenceLoader) Load(ctx context.Context, handles []protocol.ResourceHandle) ([]protocol.EvidenceItem, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("catalog evidence load requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(handles) == 0 {
+		return nil, fmt.Errorf("catalog evidence load requires resources")
+	}
+	snap, err := l.syncSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	items := make([]protocol.EvidenceItem, len(handles))
+	for i, requested := range handles {
+		if requested.Versions.ACL != snap.watermark.ACLWatermark() {
+			return nil, fmt.Errorf("resource %s ACL watermark %q does not match current %q",
+				requested.ResourceID, requested.Versions.ACL, snap.watermark.ACLWatermark())
+		}
+		binding, ok := snap.resources[requested.ResourceID]
+		if !ok || !bindingMatchesRequested(binding.handle, requested) {
+			return nil, fmt.Errorf("resource %s does not match active catalog handle", requested.ResourceID)
+		}
+		item, err := l.materializeItem(ctx, snap, binding, requested)
+		if err != nil {
+			return nil, err
+		}
+		if protocol.NewContentDigest(item.Content) != requested.ContentDigest {
+			return nil, fmt.Errorf("resource %s content digest mismatch", requested.ResourceID)
+		}
+		items[i] = item
+	}
+	return items, nil
+}
+
+// FilterHandlesByPathPrefix filters an already-authorized slice of resource
+// handles to those belonging to documents matching normalizedPrefix.
+func (l *CatalogEvidenceLoader) FilterHandlesByPathPrefix(
+	ctx context.Context,
+	handles []protocol.ResourceHandle,
+	normalizedPrefix string,
+) ([]protocol.ResourceHandle, error) {
+	if normalizedPrefix == "" {
+		return handles, nil
+	}
+	snap, err := l.syncSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]protocol.ResourceHandle, 0, len(handles))
+	for _, h := range handles {
+		binding, ok := snap.resources[h.ResourceID]
+		if !ok || !bindingMatchesRequested(binding.handle, h) {
+			return nil, fmt.Errorf("resource %s does not match active catalog handle", h.ResourceID)
+		}
+		if protocol.MatchesQueryPathPrefix(binding.sourceKey, normalizedPrefix) {
+			filtered = append(filtered, h)
+		}
+	}
+	return filtered, nil
+}
+
+// ResolveRevocationTargets expands source file paths or folder prefixes into
+// the complete sorted set of active resource IDs (including incoming cross-doc
+// claims targeting matched documents). Fails closed if any path matches zero
+// active documents.
+func (l *CatalogEvidenceLoader) ResolveRevocationTargets(
+	ctx context.Context,
+	sourcePaths []string,
+) ([]protocol.ResourceID, error) {
+	if len(sourcePaths) == 0 {
+		return nil, fmt.Errorf("at least one source path is required")
+	}
+	prefixes := make([]string, len(sourcePaths))
+	for i, raw := range sourcePaths {
+		if strings.TrimSpace(raw) == "" {
+			return nil, fmt.Errorf("source path cannot be empty")
+		}
+		normalized, err := protocol.NormalizeQueryPathPrefix(raw)
+		if err != nil {
+			return nil, fmt.Errorf("source path %q: %w", raw, err)
+		}
+		prefixes[i] = normalized
+	}
+	snap, err := l.syncSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	matchedDocIDs := make(map[protocol.ResourceID]struct{})
+	for i, prefix := range prefixes {
+		count := 0
+		for docID, doc := range snap.docs {
+			if doc.State != controlstore.DocumentStateActive {
+				continue
+			}
+			if protocol.MatchesQueryPathPrefix(doc.SourceKey, prefix) {
+				matchedDocIDs[docID] = struct{}{}
+				count++
+			}
+		}
+		if count == 0 {
+			return nil, fmt.Errorf("no serving document matches source path %q", sourcePaths[i])
+		}
+	}
+
+	targetSet := make(map[protocol.ResourceID]struct{})
+	for resID, binding := range snap.resources {
+		if _, matched := matchedDocIDs[binding.docID]; matched {
+			targetSet[resID] = struct{}{}
+		}
+	}
+	// Include incoming cross-document claims targeting any matched document.
+	for _, doc := range snap.docs {
+		for _, cc := range doc.CrossClaims {
+			if _, matched := matchedDocIDs[cc.TargetDocID]; matched {
+				targetSet[cc.ClaimID] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]protocol.ResourceID, 0, len(targetSet))
+	for id := range targetSet {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no serving resources matched revocation targets")
+	}
+	return out, nil
+}
+
+func (l *CatalogEvidenceLoader) materializeItem(
+	ctx context.Context,
+	snap *catalogLoaderSnapshot,
+	binding catalogResourceBinding,
+	requested protocol.ResourceHandle,
+) (protocol.EvidenceItem, error) {
+	doc, ok := snap.docs[binding.docID]
+	if !ok || doc.State != controlstore.DocumentStateActive {
+		return protocol.EvidenceItem{}, fmt.Errorf("owning document %s is not active", binding.docID)
+	}
+	projVer := requested.Versions.Projection
+	aclVer := requested.Versions.ACL
+
+	stamp := func(resID protocol.ResourceID) (protocol.ResourceHandle, error) {
+		b, exists := snap.resources[resID]
+		if !exists {
+			return protocol.ResourceHandle{}, fmt.Errorf("supporting resource %s is not active", resID)
+		}
+		h := b.handle
+		h.Versions.Projection = projVer
+		h.Versions.Index = projVer
+		h.Versions.Graph = projVer
+		h.Versions.ACL = aclVer
+		return h, nil
+	}
+
+	docHandle, err := stamp(doc.DocID)
+	if err != nil {
+		return protocol.EvidenceItem{}, err
+	}
+
+	verifyChunkSlice := func(ch controlstore.ChunkRecord) (string, error) {
+		slice, err := objectstore.SliceVerifiedBlob(
+			ctx, l.objects, objectstore.NamespaceBlobs, doc.ContentDigest,
+			int64(ch.Span[0]), int64(ch.Span[1]-ch.Span[0]),
+		)
+		if err != nil {
+			return "", fmt.Errorf("verify chunk %s from objectstore: %w", ch.ChunkID, err)
+		}
+		if objectstore.DigestBytes(slice) != ch.ChunkDigest {
+			return "", fmt.Errorf("chunk %s objectstore slice digest mismatch", ch.ChunkID)
+		}
+		return string(slice), nil
+	}
+
+	var (
+		content  string
+		supports []protocol.ProvenanceSupport
+		meta     protocol.EvidenceMetadata
+	)
+	meta.SourcePath = doc.SourceKey
+	meta.Title = doc.Title
+
+	switch requested.Type {
+	case protocol.ResourceDocument:
+		raw, err := l.objects.GetBlob(ctx, objectstore.NamespaceBlobs, doc.ContentDigest)
+		if err != nil {
+			return protocol.EvidenceItem{}, fmt.Errorf("verify document %s from objectstore: %w", doc.DocID, err)
+		}
+		content = string(raw)
+		supports = []protocol.ProvenanceSupport{{
+			SupportID: "document-" + string(doc.DocID),
+			Resource:  docHandle,
+			Evidence:  []protocol.ResourceHandle{docHandle},
+			Complete:  true,
+		}}
+
+	case protocol.ResourceChunk:
+		ch := doc.Chunks[binding.chunkOrdinal]
+		verifiedText, err := verifyChunkSlice(ch)
+		if err != nil {
+			return protocol.EvidenceItem{}, err
+		}
+		content = verifiedText
+		supports = []protocol.ProvenanceSupport{{
+			SupportID: "chunk-" + string(doc.DocID),
+			Resource:  docHandle,
+			Evidence:  []protocol.ResourceHandle{docHandle},
+			Complete:  true,
+		}}
+		meta.HeadingPath = ch.HeadingPath
+		meta.Span = ch.Span
+		meta.LineSpan = ch.LineSpan
+
+	case protocol.ResourceEntity:
+		if binding.isDocEntity {
+			// Verify the backing document blob is intact in objectstore.
+			if _, err := l.objects.GetBlob(ctx, objectstore.NamespaceBlobs, doc.ContentDigest); err != nil {
+				return protocol.EvidenceItem{}, fmt.Errorf("verify document entity %s blob: %w", doc.DocID, err)
+			}
+			title := strings.TrimSpace(doc.Title)
+			if title == "" {
+				title = doc.SourceKey
+			}
+			content = title
+			chunkOrder := make([]controlstore.ChunkRecord, len(doc.Chunks))
+			copy(chunkOrder, doc.Chunks)
+			sort.Slice(chunkOrder, func(i, j int) bool { return chunkOrder[i].ChunkID < chunkOrder[j].ChunkID })
+			supports = make([]protocol.ProvenanceSupport, len(chunkOrder))
+			for i, ch := range chunkOrder {
+				chHandle, err := stamp(ch.ChunkID)
+				if err != nil {
+					return protocol.EvidenceItem{}, err
+				}
+				supports[i] = protocol.ProvenanceSupport{
+					SupportID: "entity-" + string(ch.ChunkID),
+					Resource:  docHandle,
+					Evidence:  []protocol.ResourceHandle{chHandle},
+					Complete:  true,
+				}
+			}
+		} else {
+			ch := doc.Chunks[binding.chunkOrdinal]
+			verifiedText, err := verifyChunkSlice(ch)
+			if err != nil {
+				return protocol.EvidenceItem{}, err
+			}
+			chHandle, err := stamp(ch.ChunkID)
+			if err != nil {
+				return protocol.EvidenceItem{}, err
+			}
+			content = verifiedText
+			supports = []protocol.ProvenanceSupport{{
+				SupportID: "entity-" + string(ch.ChunkID),
+				Resource:  docHandle,
+				Evidence:  []protocol.ResourceHandle{chHandle},
+				Complete:  true,
+			}}
+			meta.HeadingPath = ch.HeadingPath
+			meta.Span = ch.Span
+			meta.LineSpan = ch.LineSpan
+		}
+
+	case protocol.ResourceClaim:
+		ch := doc.Chunks[binding.chunkOrdinal]
+		if _, err := verifyChunkSlice(ch); err != nil {
+			return protocol.EvidenceItem{}, err
+		}
+		chHandle, err := stamp(ch.ChunkID)
+		if err != nil {
+			return protocol.EvidenceItem{}, err
+		}
+		if binding.isPartOfClaim {
+			content = ch.PartOfClaimText
+		} else {
+			cc := doc.CrossClaims[binding.crossClaimIdx]
+			if _, ok := snap.docs[cc.TargetDocID]; !ok {
+				return protocol.EvidenceItem{}, fmt.Errorf("cross-claim %s target document %s is no longer active", cc.ClaimID, cc.TargetDocID)
+			}
+			content = cc.Text
+		}
+		supports = []protocol.ProvenanceSupport{{
+			SupportID: "support-" + string(ch.ChunkID),
+			Resource:  docHandle,
+			Evidence:  []protocol.ResourceHandle{chHandle},
+			Complete:  true,
+		}}
+		meta.HeadingPath = ch.HeadingPath
+		meta.Span = ch.Span
+		meta.LineSpan = ch.LineSpan
+
+	default:
+		return protocol.EvidenceItem{}, fmt.Errorf("resource %s type %q is unsupported by catalog loader", requested.ResourceID, requested.Type)
+	}
+
+	item := protocol.EvidenceItem{
+		Resource:   requested,
+		Content:    content,
+		Derivation: protocol.DerivationAnySupport,
+		Supports:   supports,
+		Citation:   protocol.Citation{Handle: "artifact-" + string(requested.ResourceID), Resource: requested},
+		Metadata:   meta,
+	}
+	if err := protocol.ValidateProvenance(item.Derivation, item.Supports); err != nil {
+		return protocol.EvidenceItem{}, fmt.Errorf("resource %s provenance: %w", requested.ResourceID, err)
+	}
+	return item, nil
+}
+
+func (l *CatalogEvidenceLoader) syncSnapshot(ctx context.Context) (*catalogLoaderSnapshot, error) {
+	wm, err := l.control.CurrentWatermark(ctx, l.tenantID, l.kbID)
+	if err != nil {
+		return nil, fmt.Errorf("read catalog watermark: %w", err)
+	}
+
+	l.mu.RLock()
+	cur := l.current
+	l.mu.RUnlock()
+	if cur != nil && cur.watermark.CatalogRevision == wm.CatalogRevision {
+		if cur.watermark.AuthzEpoch == wm.AuthzEpoch {
+			return cur, nil
+		}
+		l.mu.Lock()
+		if l.current != nil && l.current.watermark.CatalogRevision == wm.CatalogRevision {
+			next := *l.current
+			next.watermark = wm
+			l.current = &next
+			l.mu.Unlock()
+			return &next, nil
+		}
+		l.mu.Unlock()
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current != nil && l.current.watermark.CatalogRevision == wm.CatalogRevision {
+		if l.current.watermark.AuthzEpoch != wm.AuthzEpoch {
+			next := *l.current
+			next.watermark = wm
+			l.current = &next
+		}
+		return l.current, nil
+	}
+
+	if l.current == nil || wm.CatalogRevision < l.current.watermark.CatalogRevision {
+		snapWM, docs, err := l.control.LoadCatalogSnapshot(ctx, l.tenantID, l.kbID)
+		if err != nil {
+			return nil, fmt.Errorf("load catalog snapshot: %w", err)
+		}
+		built := buildCatalogLoaderSnapshot(snapWM, docs)
+		l.current = built
+		return built, nil
+	}
+
+	delta, err := l.control.LoadCatalogDelta(ctx, l.tenantID, l.kbID, l.current.watermark.CatalogRevision)
+	if err != nil {
+		return nil, fmt.Errorf("load catalog delta: %w", err)
+	}
+	if delta.FullReset {
+		built := buildCatalogLoaderSnapshot(delta.Watermark, delta.UpsertedDocs)
+		l.current = built
+		return built, nil
+	}
+
+	nextDocs := make(map[protocol.ResourceID]controlstore.DocumentRecord, len(l.current.docs)+len(delta.UpsertedDocs))
+	for k, v := range l.current.docs {
+		nextDocs[k] = v
+	}
+	for _, id := range delta.RemovedDocIDs {
+		delete(nextDocs, id)
+	}
+	for _, doc := range delta.UpsertedDocs {
+		if doc.State == controlstore.DocumentStateActive {
+			nextDocs[doc.DocID] = doc
+		} else {
+			delete(nextDocs, doc.DocID)
+		}
+	}
+	docsSlice := make([]controlstore.DocumentRecord, 0, len(nextDocs))
+	for _, doc := range nextDocs {
+		docsSlice = append(docsSlice, doc)
+	}
+	built := buildCatalogLoaderSnapshot(delta.Watermark, docsSlice)
+	l.current = built
+	return built, nil
+}
+
+func buildCatalogLoaderSnapshot(wm controlstore.Watermark, docs []controlstore.DocumentRecord) *catalogLoaderSnapshot {
+	snap := &catalogLoaderSnapshot{
+		watermark: wm,
+		docs:      make(map[protocol.ResourceID]controlstore.DocumentRecord, len(docs)),
+		resources: make(map[protocol.ResourceID]catalogResourceBinding, len(docs)*6),
+	}
+	projVer := wm.ProjectionVersion()
+	aclVer := wm.ACLWatermark()
+
+	for _, doc := range docs {
+		if doc.State != controlstore.DocumentStateActive {
+			continue
+		}
+		snap.docs[doc.DocID] = doc
+
+		docHex := strings.TrimPrefix(string(doc.ContentDigest), "sha256:")
+		srcVer := "src_" + docHex[:min(24, len(docHex))]
+		docContentVer := "content_" + docHex[:min(24, len(docHex))]
+
+		makeHandle := func(id protocol.ResourceID, rt protocol.ResourceType, authzID string, authzResID protocol.ResourceID, dig protocol.ContentDigest, contentVer string) protocol.ResourceHandle {
+			return protocol.ResourceHandle{
+				ResourceID:              id,
+				Type:                    rt,
+				TenantID:                doc.Scope.TenantID,
+				KnowledgeBaseID:         doc.Scope.KnowledgeBaseID,
+				AuthorizationID:         authzID,
+				AuthorizationResourceID: authzResID,
+				ContentDigest:           dig,
+				Versions: protocol.ResourceVersions{
+					Source:     srcVer,
+					Content:    contentVer,
+					ACL:        aclVer,
+					Index:      projVer,
+					Graph:      projVer,
+					Projection: projVer,
+				},
+				ServingState: protocol.ServingActive,
+			}
+		}
+
+		snap.resources[doc.DocID] = catalogResourceBinding{
+			handle:        makeHandle(doc.DocID, protocol.ResourceDocument, doc.AuthzObject, doc.DocID, doc.ContentDigest, docContentVer),
+			docID:         doc.DocID,
+			sourceKey:     doc.SourceKey,
+			chunkOrdinal:  -1,
+			crossClaimIdx: -1,
+		}
+
+		title := strings.TrimSpace(doc.Title)
+		if title == "" {
+			title = doc.SourceKey
+		}
+		titleDig := protocol.NewContentDigest(title)
+		snap.resources[doc.DocEntityID] = catalogResourceBinding{
+			handle:        makeHandle(doc.DocEntityID, protocol.ResourceEntity, "entity:"+string(doc.DocEntityID), doc.DocEntityID, titleDig, contentVerForDigest(titleDig)),
+			docID:         doc.DocID,
+			sourceKey:     doc.SourceKey,
+			chunkOrdinal:  -1,
+			isDocEntity:   true,
+			crossClaimIdx: -1,
+		}
+
+		chunkOrdinalByID := make(map[protocol.ResourceID]int, len(doc.Chunks))
+		for ord, ch := range doc.Chunks {
+			chunkOrdinalByID[ch.ChunkID] = ord
+			chVer := contentVerForDigest(ch.ChunkDigest)
+			snap.resources[ch.ChunkID] = catalogResourceBinding{
+				handle:        makeHandle(ch.ChunkID, protocol.ResourceChunk, doc.AuthzObject, doc.DocID, ch.ChunkDigest, chVer),
+				docID:         doc.DocID,
+				sourceKey:     doc.SourceKey,
+				chunkOrdinal:  ord,
+				crossClaimIdx: -1,
+			}
+			snap.resources[ch.StatementEntityID] = catalogResourceBinding{
+				handle:        makeHandle(ch.StatementEntityID, protocol.ResourceEntity, "entity:"+string(ch.StatementEntityID), ch.StatementEntityID, ch.ChunkDigest, chVer),
+				docID:         doc.DocID,
+				sourceKey:     doc.SourceKey,
+				chunkOrdinal:  ord,
+				crossClaimIdx: -1,
+			}
+			snap.resources[ch.PartOfClaimID] = catalogResourceBinding{
+				handle:        makeHandle(ch.PartOfClaimID, protocol.ResourceClaim, "claim:"+string(ch.PartOfClaimID), ch.PartOfClaimID, ch.PartOfClaimDigest, contentVerForDigest(ch.PartOfClaimDigest)),
+				docID:         doc.DocID,
+				sourceKey:     doc.SourceKey,
+				chunkOrdinal:  ord,
+				isPartOfClaim: true,
+				crossClaimIdx: -1,
+			}
+		}
+
+		for idx, cc := range doc.CrossClaims {
+			ord, ok := chunkOrdinalByID[cc.SourceChunkID]
+			if !ok {
+				continue
+			}
+			snap.resources[cc.ClaimID] = catalogResourceBinding{
+				handle:        makeHandle(cc.ClaimID, protocol.ResourceClaim, "claim:"+string(cc.ClaimID), cc.ClaimID, cc.ContentDigest, contentVerForDigest(cc.ContentDigest)),
+				docID:         doc.DocID,
+				sourceKey:     doc.SourceKey,
+				chunkOrdinal:  ord,
+				crossClaimIdx: idx,
+			}
+		}
+	}
+	return snap
+}
+
+func bindingMatchesRequested(stored, requested protocol.ResourceHandle) bool {
+	return stored.ResourceID == requested.ResourceID &&
+		stored.Type == requested.Type &&
+		stored.TenantID == requested.TenantID &&
+		stored.KnowledgeBaseID == requested.KnowledgeBaseID &&
+		stored.AuthorizationID == requested.AuthorizationID &&
+		stored.AuthorizationResourceID == requested.AuthorizationResourceID &&
+		stored.ContentDigest == requested.ContentDigest &&
+		stored.Versions.Source == requested.Versions.Source &&
+		stored.Versions.Content == requested.Versions.Content &&
+		requested.ServingState == protocol.ServingActive
+}
+
+func contentVerForDigest(d protocol.ContentDigest) string {
+	hexPart := strings.TrimPrefix(string(d), "sha256:")
+	if len(hexPart) >= 24 {
+		return "content_" + hexPart[:24]
+	}
+	return "content_" + hexPart
+}

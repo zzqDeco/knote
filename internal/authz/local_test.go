@@ -267,6 +267,59 @@ func TestLocalAuthorizerManagerAndAdminTupleValidation(t *testing.T) {
 	}
 }
 
+func TestLocalAuthorizerApplyTupleChangesAtomicAndRollback(t *testing.T) {
+	ctx := context.Background()
+	authorizer, err := NewLocalAuthorizer(localTestModelID, []Tuple{
+		{User: "user:alice", Relation: RelationMember, Object: "organization:acme"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "document:d1"},
+		{User: "user:alice", Relation: RelationViewer, Object: "document:d1"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:e1"},
+		{User: "document:d1", Relation: RelationSourceDocument, Object: "entity:e1"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:e2"},
+		{User: "document:d1", Relation: RelationSourceDocument, Object: "entity:e2"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:e3"},
+		{User: "document:d1", Relation: RelationSourceDocument, Object: "entity:e3"},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "claim:c1"},
+		{User: "document:d1", Relation: RelationSourceDocument, Object: "claim:c1"},
+		{User: "entity:e1", Relation: RelationSubject, Object: "claim:c1"},
+		{User: "entity:e2", Relation: RelationObject, Object: "claim:c1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomically swap claim:c1's object from entity:e2 to entity:e3.
+	err = authorizer.ApplyTupleChanges(ctx, TupleWriteRequest{
+		StoreID:              openFGATestStoreID,
+		AuthorizationModelID: localTestModelID,
+		Deletes:              []Tuple{{User: "entity:e2", Relation: RelationObject, Object: "claim:c1"}},
+		Writes:               []Tuple{{User: "entity:e3", Relation: RelationObject, Object: "claim:c1"}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyTupleChanges swap: %v", err)
+	}
+	assertLocalDecision(t, authorizer, "user:alice", RelationCanView, "claim:c1", true)
+
+	// Incomplete claim write must fail and roll back without mutating existing tuples.
+	before := authorizer.Tuples()
+	err = authorizer.ApplyTupleChanges(ctx, TupleWriteRequest{
+		StoreID:              openFGATestStoreID,
+		AuthorizationModelID: localTestModelID,
+		Deletes:              []Tuple{{User: "user:alice", Relation: RelationViewer, Object: "document:d1"}},
+		Writes: []Tuple{
+			{User: "organization:acme", Relation: RelationOrganization, Object: "claim:incomplete"},
+			{User: "document:d1", Relation: RelationSourceDocument, Object: "claim:incomplete"},
+		},
+	})
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("incomplete claim write err = %v, want ErrInvalidRequest", err)
+	}
+	if after := authorizer.Tuples(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("rollback failed: tuples changed from %d to %d", len(before), len(after))
+	}
+	assertLocalDecision(t, authorizer, "user:alice", RelationCanView, "document:d1", true)
+}
+
 func newLocalTestAuthorizer(t *testing.T) *LocalAuthorizer {
 	t.Helper()
 	tuples := []Tuple{

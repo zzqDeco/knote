@@ -188,6 +188,44 @@ func TestObjectStorePackageImportBoundary(t *testing.T) {
 	})
 }
 
+func TestMarkdownPackageImportBoundary(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/markdown")
+	cmd.Dir = repoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list markdown imports: %v", err)
+	}
+	for _, imp := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		imp = strings.TrimSpace(imp)
+		if imp == "" {
+			continue
+		}
+		if imp == "os" || imp == "net" || imp == "syscall" ||
+			strings.HasPrefix(imp, "golang.org/x/sys") ||
+			strings.Contains(imp, "/internal/gateway") ||
+			strings.Contains(imp, "/internal/authz") ||
+			strings.Contains(imp, "/internal/catalog") ||
+			strings.Contains(imp, "/internal/repository") ||
+			strings.Contains(imp, "/internal/objectstore") ||
+			strings.Contains(imp, "/internal/controlstore") ||
+			strings.Contains(imp, "/internal/knowledge") {
+			t.Fatalf("internal/markdown must stay pure in-memory; forbidden import %q:\n%s", imp, out)
+		}
+	}
+}
+
+func TestControlStorePackageImportBoundary(t *testing.T) {
+	assertPackageImportsForbid(t, "./internal/controlstore", []string{
+		"/internal/gateway",
+		"/internal/knowledge",
+		"/internal/repository",
+		"/internal/objectstore",
+		"/internal/tui",
+		"/internal/runtime",
+		"/internal/eino",
+	})
+}
+
 func assertPackageImportsForbid(t *testing.T, pkg string, forbidden []string) {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", pkg)

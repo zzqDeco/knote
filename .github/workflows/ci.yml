@@ -13,6 +13,20 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: knote
+          POSTGRES_PASSWORD: knote_ci_password
+          POSTGRES_DB: knote_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -23,6 +37,8 @@ jobs:
           go-version-file: go.mod
 
       - name: Go tests
+        env:
+          KNOTE_TEST_POSTGRES_URL: postgres://knote:knote_ci_password@127.0.0.1:5432/knote_test?sslmode=disable
         run: go test ./...
 
       - name: OpenFGA authorization model tests
@@ -46,4 +62,4 @@ jobs:
           go-version-file: go.mod
 
       - name: Windows catalog and local storage tests
-        run: go test ./internal/catalog/... ./internal/repository/local/... ./internal/gateway/... ./internal/objectstore/...
+        run: go test ./internal/catalog/... ./internal/repository/local/... ./internal/gateway/... ./internal/objectstore/... ./internal/markdown/... ./internal/controlstore/...

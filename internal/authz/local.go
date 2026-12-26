@@ -307,7 +307,10 @@ type LocalAuthorizer struct {
 	claimBindings map[string]*claimBindingState
 }
 
-var _ Authorizer = (*LocalAuthorizer)(nil)
+var (
+	_ Authorizer  = (*LocalAuthorizer)(nil)
+	_ TupleWriter = (*LocalAuthorizer)(nil)
+)
 
 func NewLocalAuthorizer(modelID string, tuples []Tuple) (*LocalAuthorizer, error) {
 	if err := validateModelID(modelID); err != nil {
@@ -344,6 +347,10 @@ func (a *LocalAuthorizer) RemoveTuple(tuple Tuple) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.removeTupleLocked(tuple)
+}
+
+func (a *LocalAuthorizer) removeTupleLocked(tuple Tuple) error {
 	if _, ok := a.tuples[tuple]; !ok {
 		return nil
 	}
@@ -357,6 +364,77 @@ func (a *LocalAuthorizer) RemoveTuple(tuple Tuple) error {
 		state.remove(tuple)
 		if state.tupleCount == 0 {
 			delete(a.claimBindings, tuple.Object)
+		}
+	}
+	return nil
+}
+
+// ApplyTupleChanges atomically applies validated Deletes followed by Writes to
+// the in-memory tuple store, rolling back on any validation or claim-binding
+// cardinality error so LocalAuthorizer mirrors OpenFGAAuthorizer.
+func (a *LocalAuthorizer) ApplyTupleChanges(ctx context.Context, request TupleWriteRequest) error {
+	if a == nil || ctx == nil {
+		return fmt.Errorf("%w: local tuple writer is not initialized", ErrInvalidRequest)
+	}
+	if err := ctx.Err(); err != nil {
+		return contextFailure(err)
+	}
+	if err := request.Validate(); err != nil {
+		return err
+	}
+	if request.AuthorizationModelID != a.modelID {
+		return fmt.Errorf("%w: configured %q, requested %q", ErrModelMismatch, a.modelID, request.AuthorizationModelID)
+	}
+	if len(request.Deletes) == 0 && len(request.Writes) == 0 {
+		return nil
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	savedTuples := make(map[Tuple]struct{}, len(a.tuples))
+	for t := range a.tuples {
+		savedTuples[t] = struct{}{}
+	}
+	savedClaims := make(map[string]*claimBindingState, len(a.claimBindings))
+	for obj, st := range a.claimBindings {
+		cp := &claimBindingState{
+			tupleCount: st.tupleCount,
+			bindings:   make(map[string]string, len(st.bindings)),
+		}
+		for k, v := range st.bindings {
+			cp.bindings[k] = v
+		}
+		savedClaims[obj] = cp
+	}
+	rollback := func(err error) error {
+		a.tuples = savedTuples
+		a.claimBindings = savedClaims
+		return err
+	}
+
+	touchedClaims := make(map[string]struct{})
+	for _, tuple := range request.Deletes {
+		if err := a.removeTupleLocked(tuple); err != nil {
+			return rollback(err)
+		}
+		if strings.HasPrefix(tuple.Object, TypeClaim+":") {
+			touchedClaims[tuple.Object] = struct{}{}
+		}
+	}
+	for _, tuple := range request.Writes {
+		if err := a.addTupleLocked(tuple); err != nil {
+			return rollback(err)
+		}
+		if strings.HasPrefix(tuple.Object, TypeClaim+":") {
+			touchedClaims[tuple.Object] = struct{}{}
+		}
+	}
+	for obj := range touchedClaims {
+		if st, ok := a.claimBindings[obj]; ok {
+			if err := st.validateComplete(obj); err != nil {
+				return rollback(err)
+			}
 		}
 	}
 	return nil

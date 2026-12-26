@@ -1,0 +1,303 @@
+package authorized_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/zzqDeco/knote/internal/authz"
+	"github.com/zzqDeco/knote/internal/controlstore"
+	"github.com/zzqDeco/knote/internal/knowledge/authorized"
+	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
+	"github.com/zzqDeco/knote/internal/objectstore"
+	"github.com/zzqDeco/knote/internal/protocol"
+)
+
+func TestCatalogControlAndObjectStoreEndToEndAuthorizedLifecycle(t *testing.T) {
+	ctx := context.Background()
+	const (
+		storeID = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	)
+	scope := controlstore.Scope{TenantID: "tenant-e2e", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+
+	objDir := t.TempDir()
+	objects, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: objDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := controlstore.NewMemoryStore()
+	fga, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	drain := func(t *testing.T) {
+		t.Helper()
+		for {
+			n, err := controlstore.DrainFGAOutbox(ctx, control, storeID, modelID, fga, 128)
+			if err != nil {
+				t.Fatalf("DrainFGAOutbox: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+
+	putDoc := func(t *testing.T, path, body, ifMatch string) controlstore.MutationResult {
+		t.Helper()
+		info, err := objectstore.PutBytes(ctx, objects, objectstore.NamespaceBlobs, []byte(body))
+		if err != nil {
+			t.Fatalf("objectstore.PutBytes(%s): %v", path, err)
+		}
+		res, err := control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+			Scope:         scope,
+			Path:          path,
+			RawMarkdown:   body,
+			ContentDigest: info.Digest,
+			IfMatchETag:   ifMatch,
+			UpdatedBy:     "alice",
+		})
+		if err != nil {
+			t.Fatalf("control.UpsertDocument(%s): %v", path, err)
+		}
+		drain(t)
+		return res
+	}
+
+	// Bootstrap KB & ACLs: alice sees KB except restricted hr/; carol sees KB + hr/.
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	hrFolder, _, _, err := control.EnsureFolder(ctx, scope, "hr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgObj := authz.TypeOrganization + ":" + scope.OrganizationID
+	kbObj := authz.TypeKnowledgeBase + ":" + scope.KnowledgeBaseID
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scope,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: orgObj, Relation: authz.RelationAdmin, SubjectRef: "user:root"},
+			{ObjectRef: orgObj, Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: orgObj, Relation: authz.RelationMember, SubjectRef: "user:carol"},
+			{ObjectRef: kbObj, Relation: authz.RelationViewer, SubjectRef: "user:alice"},
+			{ObjectRef: kbObj, Relation: authz.RelationViewer, SubjectRef: "user:carol"},
+			{ObjectRef: hrFolder.AuthzObject, Relation: authz.RelationRestricted, SubjectRef: "user:*"},
+			{ObjectRef: hrFolder.AuthzObject, Relation: authz.RelationViewer, SubjectRef: "user:carol"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drain(t)
+
+	// Wire CatalogEngine + CatalogEvidenceLoader + authorized.Service with Claim traversal!
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           control,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         objects,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := authorized.NewQueryCache(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := authorized.New(authorized.Options{
+		Backend:          engine,
+		Authorizer:       fga,
+		Loader:           loader,
+		Cache:            cache,
+		RetrieverVersion: "catalog-e2e-v1",
+		Traversal: authorized.TraversalConfig{
+			Enabled:               true,
+			BatchCheckConcurrency: 4,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{
+				protocol.ClaimPredicateDependsOn,
+				protocol.ClaimPredicateDerivedFrom,
+				protocol.ClaimPredicatePartOf,
+				protocol.ClaimPredicateRelatedTo,
+				protocol.ClaimPredicateSupports,
+			},
+			ResourceKinds: []protocol.GraphResourceKind{
+				protocol.GraphResourceClaim,
+				protocol.GraphResourceEntity,
+			},
+			Direction: protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 3, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
+				MaxTotalResources: 10_000, MaxBatchChecks: 512, MaxWallClockMillis: 15_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authFor := func(t *testing.T, principal string) protocol.AuthorizationContext {
+		t.Helper()
+		sc, err := loader.CurrentAuthorizationScope(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return protocol.AuthorizationContext{
+			Version:              protocol.SecurityContractVersion,
+			TenantID:             sc.TenantID,
+			KnowledgeBaseID:      sc.KnowledgeBaseID,
+			PrincipalID:          principal,
+			SessionID:            "sess-" + principal,
+			RequestID:            "req-" + principal,
+			AuthorizationModelID: modelID,
+			IdentityWatermark:    "id-v1",
+			ACLWatermark:         sc.ACLWatermark,
+			Consistency:          protocol.ConsistencyHigherConsistency,
+		}
+	}
+
+	// 1. Out-of-order upload: payment-rfc -> [[ledger]], then ledger, then restricted hr/salary.
+	putDoc(t, "eng/payment-rfc.md", "---\ntitle: Payment RFC\n---\n# Settlement\n\nPayment settlement pipeline uses [[ledger]] for reconciliation.\n", "")
+	ledgerRes := putDoc(t, "eng/ledger.md", "# Double-Entry Ledger\n\nLEDGER_ATOMIC_INVARIANT ensures balanced debits and credits.\n", "")
+	putDoc(t, "hr/salary.md", "# Salary Bands\n\nRESTRICTED_PAY_BAND_L7 confidential compensation.\n", "")
+
+	// 2. Alice queries "settlement reconciliation": multi-hop Claim traversal reaches ledger.md supporting chunks!
+	evAlice, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor(t, "alice"),
+		Question:      "settlement reconciliation",
+	})
+	if err != nil {
+		t.Fatalf("alice RetrieveEvidence: %v", err)
+	}
+	var sawRFC, sawLedger bool
+	for _, item := range append(append([]protocol.EvidenceItem(nil), evAlice.Evidence.Items...), evAlice.Evidence.SupportingEvidence...) {
+		if item.Metadata.SourcePath == "sources/eng/payment-rfc.md" {
+			sawRFC = true
+		}
+		if item.Metadata.SourcePath == "sources/eng/ledger.md" && strings.Contains(item.Content, "LEDGER_ATOMIC_INVARIANT") {
+			sawLedger = true
+		}
+	}
+	if !sawRFC || !sawLedger {
+		t.Fatalf("expected multi-hop traversal to include payment-rfc and ledger supporting chunk: sawRFC=%v sawLedger=%v", sawRFC, sawLedger)
+	}
+
+	// Alice cannot see hr/salary.md and receives the exact same anti-oracle error as a nonexistent token.
+	_, errUnauthorized := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor(t, "alice"),
+		Question:      "RESTRICTED_PAY_BAND_L7",
+	})
+	_, errNonexistent := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor(t, "alice"),
+		Question:      "NONEXISTENT_CANARY_TOKEN_999",
+	})
+	if errUnauthorized == nil || errNonexistent == nil || errUnauthorized.Error() != errNonexistent.Error() {
+		t.Fatalf("anti-oracle mismatch: unauthorized=%v nonexistent=%v", errUnauthorized, errNonexistent)
+	}
+
+	// 3. Adding an UNRELATED new doc does NOT break OpenCitation on payment-rfc!
+	putDoc(t, "eng/unrelated.md", "# Unrelated Runbook\n\nZero overlap.\n", "")
+	citedHandle := evAlice.Evidence.Items[0].Citation.Handle
+	opened, err := svc.OpenCitation(ctx, authFor(t, "alice"), evAlice.Evidence, citedHandle)
+	if err != nil {
+		t.Fatalf("OpenCitation after unrelated doc addition failed: %v", err)
+	}
+	if opened.Citation.Handle != citedHandle {
+		t.Fatalf("opened citation handle = %q, want %q", opened.Citation.Handle, citedHandle)
+	}
+
+	// 4. Single-document ETag update on eng/ledger.md is immediately searchable via incremental delta!
+	ledgerBodyV2 := "# Double-Entry Ledger\n\nLEDGER_V2_ZERO_DRIFT guarantees balanced postings.\n"
+	ledgerResV2 := putDoc(t, "eng/ledger.md", ledgerBodyV2, ledgerRes.Document.ETag)
+	evV2, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor(t, "alice"),
+		Question:      "LEDGER_V2_ZERO_DRIFT",
+	})
+	if err != nil || len(evV2.Evidence.Items) == 0 {
+		t.Fatalf("alice RetrieveEvidence after incremental ledger update: (%+v, %v)", evV2, err)
+	}
+
+	// 5. Move eng/ledger.md into restricted hr/ledger.md -> alice loses cross-doc traversal; carol keeps it!
+	if _, err := control.MoveDocument(
+		ctx, scope, "eng/ledger.md", "hr/ledger.md",
+		ledgerBodyV2, ledgerResV2.Document.ContentDigest, ledgerResV2.Document.ETag, "root",
+	); err != nil {
+		t.Fatalf("MoveDocument: %v", err)
+	}
+	drain(t)
+
+	evAliceAfterMove, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor(t, "alice"),
+		Question:      "settlement reconciliation",
+	})
+	if err != nil {
+		t.Fatalf("alice RetrieveEvidence after move: %v", err)
+	}
+	for _, item := range append(append([]protocol.EvidenceItem(nil), evAliceAfterMove.Evidence.Items...), evAliceAfterMove.Evidence.SupportingEvidence...) {
+		if strings.Contains(item.Metadata.SourcePath, "hr/") || strings.Contains(item.Content, "LEDGER_V2_ZERO_DRIFT") {
+			t.Fatalf("alice leaked moved restricted hr/ledger.md content: %+v", item)
+		}
+	}
+
+	evCarolAfterMove, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor(t, "carol"),
+		Question:      "settlement reconciliation",
+	})
+	if err != nil {
+		t.Fatalf("carol RetrieveEvidence after move: %v", err)
+	}
+	sawMovedLedgerForCarol := false
+	for _, item := range append(append([]protocol.EvidenceItem(nil), evCarolAfterMove.Evidence.Items...), evCarolAfterMove.Evidence.SupportingEvidence...) {
+		if item.Metadata.SourcePath == "sources/hr/ledger.md" && strings.Contains(item.Content, "LEDGER_V2_ZERO_DRIFT") {
+			sawMovedLedgerForCarol = true
+		}
+	}
+	if !sawMovedLedgerForCarol {
+		t.Fatalf("expected carol to traverse into moved hr/ledger.md")
+	}
+
+	// 6. ResolveRevocationTargets includes both hr/ledger.md resources AND incoming cross-doc claims!
+	revTargets, err := loader.ResolveRevocationTargets(ctx, []string{"hr/ledger.md"})
+	if err != nil || len(revTargets) < 6 {
+		t.Fatalf("ResolveRevocationTargets(hr/ledger.md) = (%d, %v), want >= 6", len(revTargets), err)
+	}
+
+	// 7. Tampering with the backing ObjectStore blob causes fail-closed rejection:
+	// CatalogEvidenceLoader returns objectstore.ErrDigestMismatch, and authorized.Service
+	// collapses it into an opaque fail-closed error without leaking internal details.
+	tamperedHex := strings.TrimPrefix(string(ledgerResV2.Document.ContentDigest), "sha256:")
+	blobPath := filepath.Join(objDir, "blobs", "sha256", tamperedHex[:2], tamperedHex)
+	if err := os.WriteFile(blobPath, []byte("TAMPERED BYTES!"), 0o640); err != nil {
+		t.Fatalf("tamper blob file: %v", err)
+	}
+	if _, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor(t, "carol"),
+		Question:      "LEDGER_V2_ZERO_DRIFT",
+	}); err == nil {
+		t.Fatalf("tampered objectstore query unexpectedly succeeded")
+	}
+	var ledgerChunkHandle protocol.ResourceHandle
+	for _, item := range evCarolAfterMove.Evidence.SupportingEvidence {
+		if item.Metadata.SourcePath == "sources/hr/ledger.md" {
+			ledgerChunkHandle = item.Resource
+			break
+		}
+	}
+	if _, err := loader.Load(ctx, []protocol.ResourceHandle{ledgerChunkHandle}); !errors.Is(err, objectstore.ErrDigestMismatch) {
+		t.Fatalf("loader.Load tampered blob err = %v, want objectstore.ErrDigestMismatch", err)
+	}
+}
