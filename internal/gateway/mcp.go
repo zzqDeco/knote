@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -35,6 +36,8 @@ type MCPHandler struct {
 	scope         *ScopeManager
 	serverVersion string
 	metrics       *Metrics
+	documents     *authorized.DocumentManager
+	readOnly      bool
 }
 
 // SetMetrics attaches an optional content-free Prometheus metrics collector.
@@ -43,6 +46,16 @@ func (h *MCPHandler) SetMetrics(m *Metrics) {
 		return
 	}
 	h.metrics = m
+}
+
+// SetDocumentManager attaches an optional online DocumentManager enabling
+// account-permissioned document browsing and (when !readOnly) CRUD tools.
+func (h *MCPHandler) SetDocumentManager(dm *authorized.DocumentManager, readOnly bool) {
+	if h == nil {
+		return
+	}
+	h.documents = dm
+	h.readOnly = readOnly
 }
 
 // NewMCPHandler constructs an MCP protocol handler backed by the Evidence-First
@@ -121,6 +134,35 @@ type openCitationArgs struct {
 
 type readDerivedArtifactArgs struct {
 	Resource json.RawMessage `json:"resource"`
+}
+
+type listDocumentsArgs struct {
+	PathPrefix string `json:"path_prefix,omitempty"`
+}
+
+type readDocumentArgs struct {
+	Path      string `json:"path"`
+	Heading   string `json:"heading,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
+}
+
+type putDocumentArgs struct {
+	Path       string `json:"path"`
+	Content    string `json:"content"`
+	IfMatch    string `json:"if_match,omitempty"`
+	CreateOnly bool   `json:"create_only,omitempty"`
+}
+
+type deleteDocumentArgs struct {
+	Path    string `json:"path"`
+	IfMatch string `json:"if_match,omitempty"`
+}
+
+type moveDocumentArgs struct {
+	FromPath string `json:"from_path"`
+	ToPath   string `json:"to_path"`
+	IfMatch  string `json:"if_match,omitempty"`
 }
 
 // ServeStdio runs newline-delimited MCP JSON-RPC 2.0 over stdin/stdout using
@@ -230,7 +272,7 @@ func (h *MCPHandler) HandleRPC(
 		return buildRPCResponse(id, struct{}{}, nil), false, false
 	case "tools/list":
 		h.metrics.RecordMCPRPC("tools/list", "ok")
-		return buildRPCResponse(id, map[string]any{"tools": mcpToolDefinitions()}, nil), false, false
+		return buildRPCResponse(id, map[string]any{"tools": h.toolDefinitions()}, nil), false, false
 	case "tools/call":
 		result, rpcErr := h.handleToolCall(ctx, req.Params, claims)
 		h.recordRPCOutcome("tools/call", rpcErr)
@@ -353,6 +395,85 @@ func (h *MCPHandler) handleToolCall(
 		}
 		return recordResult(params.Name, h.callScopeStatus(ctx, claims)), nil
 
+	case "knote_list_documents":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		var args listDocumentsArgs
+		if trimmed := bytes.TrimSpace(params.Arguments); len(trimmed) > 0 && string(trimmed) != "null" {
+			if err := decodeStrictJSON(trimmed, &args); err != nil {
+				h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_list_documents arguments"}
+			}
+		}
+		if args.PathPrefix != "" {
+			if _, err := protocol.NormalizeQueryPathPrefix(args.PathPrefix); err != nil {
+				h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_list_documents arguments"}
+			}
+		}
+		return recordResult(params.Name, h.callListDocuments(ctx, claims, args)), nil
+
+	case "knote_read_document":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		var args readDocumentArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_read_document arguments"}
+		}
+		return recordResult(params.Name, h.callReadDocument(ctx, claims, args)), nil
+
+	case "knote_put_document":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		if h.readOnly {
+			return recordResult(params.Name, mcpToolError(authorized.ErrReadOnlyInstance.Error())), nil
+		}
+		var args putDocumentArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_put_document arguments"}
+		}
+		return recordResult(params.Name, h.callPutDocument(ctx, claims, args)), nil
+
+	case "knote_delete_document":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		if h.readOnly {
+			return recordResult(params.Name, mcpToolError(authorized.ErrReadOnlyInstance.Error())), nil
+		}
+		var args deleteDocumentArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_delete_document arguments"}
+		}
+		return recordResult(params.Name, h.callDeleteDocument(ctx, claims, args)), nil
+
+	case "knote_move_document":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		if h.readOnly {
+			return recordResult(params.Name, mcpToolError(authorized.ErrReadOnlyInstance.Error())), nil
+		}
+		var args moveDocumentArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil ||
+			strings.TrimSpace(args.FromPath) == "" ||
+			strings.TrimSpace(args.ToPath) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_move_document arguments"}
+		}
+		return recordResult(params.Name, h.callMoveDocument(ctx, claims, args)), nil
+
 	default:
 		h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
@@ -440,6 +561,205 @@ func (h *MCPHandler) callScopeStatus(ctx context.Context, claims PrincipalClaims
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
 	return mcpToolSuccess(status)
+}
+
+func (h *MCPHandler) callListDocuments(ctx context.Context, claims PrincipalClaims, args listDocumentsArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.ListDocuments(ctx, claims.PrincipalID, args.PathPrefix)
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	return mcpToolSuccess(res)
+}
+
+func (h *MCPHandler) callReadDocument(ctx context.Context, claims PrincipalClaims, args readDocumentArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.ReadDocument(ctx, claims.PrincipalID, authorized.ReadDocumentRequest{
+		Path:      args.Path,
+		Heading:   args.Heading,
+		StartLine: args.StartLine,
+		EndLine:   args.EndLine,
+	})
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	return mcpToolSuccess(res)
+}
+
+func (h *MCPHandler) callPutDocument(ctx context.Context, claims PrincipalClaims, args putDocumentArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.PutDocument(ctx, claims.PrincipalID, authorized.PutDocumentRequest{
+		Path:        args.Path,
+		Content:     args.Content,
+		IfMatchETag: args.IfMatch,
+		CreateOnly:  args.CreateOnly,
+	})
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	_ = h.scope.SyncNow(ctx)
+	return mcpToolSuccess(res)
+}
+
+func (h *MCPHandler) callDeleteDocument(ctx context.Context, claims PrincipalClaims, args deleteDocumentArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.DeleteDocument(ctx, claims.PrincipalID, args.Path, args.IfMatch)
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	_ = h.scope.SyncNow(ctx)
+	return mcpToolSuccess(res)
+}
+
+func (h *MCPHandler) callMoveDocument(ctx context.Context, claims PrincipalClaims, args moveDocumentArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.MoveDocument(ctx, claims.PrincipalID, args.FromPath, args.ToPath, args.IfMatch)
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	_ = h.scope.SyncNow(ctx)
+	return mcpToolSuccess(res)
+}
+
+func mcpDocumentError(err error) mcpCallToolResult {
+	switch {
+	case errors.Is(err, authorized.ErrReadOnlyInstance):
+		return mcpToolError(authorized.ErrReadOnlyInstance.Error())
+	case errors.Is(err, authorized.ErrDocumentConflict):
+		return mcpToolError("document conflict")
+	case errors.Is(err, authorized.ErrDocumentInvalidInput):
+		return mcpToolError(err.Error())
+	default:
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+}
+
+func (h *MCPHandler) toolDefinitions() []mcpToolDefinition {
+	defs := mcpToolDefinitions()
+	if h.documents == nil {
+		return defs
+	}
+	defs = append(defs,
+		mcpToolDefinition{
+			Name:        "knote_list_documents",
+			Description: "List authorized folders and Markdown documents visible to the authenticated principal under an optional path prefix.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"path_prefix": map[string]any{
+						"type": "string",
+					},
+				},
+			},
+		},
+		mcpToolDefinition{
+			Name:        "knote_read_document",
+			Description: "Read a digest-verified Markdown document (full text, heading section, or 1-indexed line range) when authorized with can_view.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":      "string",
+						"minLength": 1,
+					},
+					"heading": map[string]any{
+						"type": "string",
+					},
+					"start_line": map[string]any{
+						"type":    "integer",
+						"minimum": 1,
+					},
+					"end_line": map[string]any{
+						"type":    "integer",
+						"minimum": 1,
+					},
+				},
+				"required": []string{"path"},
+			},
+		},
+	)
+	if !h.readOnly {
+		defs = append(defs,
+			mcpToolDefinition{
+				Name:        "knote_put_document",
+				Description: "Create or update a Markdown document under the authenticated principal's can_edit permissions with optional optimistic concurrency (if_match / create_only).",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+						"content": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+						"if_match": map[string]any{
+							"type": "string",
+						},
+						"create_only": map[string]any{
+							"type": "boolean",
+						},
+					},
+					"required": []string{"path", "content"},
+				},
+			},
+			mcpToolDefinition{
+				Name:        "knote_delete_document",
+				Description: "Delete a Markdown document under the authenticated principal's can_edit permissions with optional optimistic concurrency (if_match).",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+						"if_match": map[string]any{
+							"type": "string",
+						},
+					},
+					"required": []string{"path"},
+				},
+			},
+			mcpToolDefinition{
+				Name:        "knote_move_document",
+				Description: "Atomically move or rename a Markdown document when authorized with can_edit on both source and destination.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"from_path": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+						"to_path": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+						"if_match": map[string]any{
+							"type": "string",
+						},
+					},
+					"required": []string{"from_path", "to_path"},
+				},
+			},
+		)
+	}
+	return defs
 }
 
 func mcpToolDefinitions() []mcpToolDefinition {

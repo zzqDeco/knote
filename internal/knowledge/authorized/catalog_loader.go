@@ -12,6 +12,14 @@ import (
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
+// CatalogRevocationEvent describes one controlstore revocation or retirement
+// batch consumed by multi-replica gateway scope synchronization.
+type CatalogRevocationEvent struct {
+	Epoch       uint64
+	Retired     bool
+	ResourceIDs []protocol.ResourceID
+}
+
 // CatalogEvidenceLoaderOptions configures a tamper-verified EvidenceLoader
 // backed by a transactional controlstore.Store and content-addressed
 // objectstore.Store.
@@ -94,6 +102,72 @@ func (l *CatalogEvidenceLoader) CurrentAuthorizationScope(ctx context.Context) (
 		ACLWatermark:      wm.ACLWatermark(),
 		ProjectionVersion: wm.ProjectionVersion(),
 	}, nil
+}
+
+// ListRevocationsSince returns controlstore revocation/retirement batches with
+// epoch strictly greater than afterEpoch along with the current authoritative
+// controlstore authorization epoch.
+func (l *CatalogEvidenceLoader) ListRevocationsSince(
+	ctx context.Context,
+	afterEpoch uint64,
+) ([]CatalogRevocationEvent, uint64, error) {
+	if l == nil || l.control == nil || ctx == nil {
+		return nil, 0, fmt.Errorf("catalog evidence loader is unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	events, wm, err := l.control.ListRevocationsSince(ctx, l.tenantID, l.kbID, int64(afterEpoch))
+	if err != nil {
+		return nil, 0, fmt.Errorf("list catalog revocations: %w", err)
+	}
+	out := make([]CatalogRevocationEvent, 0, len(events))
+	for _, ev := range events {
+		if ev.Epoch <= 0 {
+			continue
+		}
+		out = append(out, CatalogRevocationEvent{
+			Epoch:       uint64(ev.Epoch),
+			Retired:     ev.Retired,
+			ResourceIDs: append([]protocol.ResourceID(nil), ev.ResourceIDs...),
+		})
+	}
+	var currentEpoch uint64
+	if wm.AuthzEpoch > 0 {
+		currentEpoch = uint64(wm.AuthzEpoch)
+	}
+	return out, currentEpoch, nil
+}
+
+// ActiveResourceIDs returns the canonical sorted subset of candidates that are
+// currently active in the latest catalog snapshot.
+func (l *CatalogEvidenceLoader) ActiveResourceIDs(
+	ctx context.Context,
+	candidates []protocol.ResourceID,
+) ([]protocol.ResourceID, error) {
+	if l == nil || l.control == nil || ctx == nil {
+		return nil, fmt.Errorf("catalog evidence loader is unavailable")
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	snap, err := l.syncSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[protocol.ResourceID]struct{}, len(candidates))
+	out := make([]protocol.ResourceID, 0, len(candidates))
+	for _, id := range candidates {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if _, active := snap.resources[id]; active {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
 }
 
 // Load materializes and cryptographically verifies each requested handle

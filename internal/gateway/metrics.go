@@ -499,7 +499,8 @@ func sortedKeys[V any](m map[string]V) []string {
 
 func normalizeMetricRoute(route string) string {
 	switch route {
-	case "/healthz", "/mcp", "/metrics", "/v1/admin/refresh", "/v1/admin/revoke":
+	case "/healthz", "/mcp", "/metrics", "/v1/admin/refresh", "/v1/admin/revoke",
+		"/v1/documents", "/v1/documents/{path}", "/v1/documents:move":
 		return route
 	default:
 		return "other"
@@ -508,7 +509,7 @@ func normalizeMetricRoute(route string) string {
 
 func normalizeMetricMethod(method string) string {
 	switch method {
-	case "GET", "POST":
+	case "GET", "POST", "PUT", "DELETE":
 		return method
 	default:
 		return "OTHER"
@@ -526,7 +527,8 @@ func normalizeMetricRPCMethod(method string) string {
 
 func normalizeMetricTool(tool string) string {
 	switch tool {
-	case "knote_retrieve_evidence", "knote_open_citation", "knote_read_derived_artifact", "knote_scope_status":
+	case "knote_retrieve_evidence", "knote_open_citation", "knote_read_derived_artifact", "knote_scope_status",
+		"knote_list_documents", "knote_read_document", "knote_put_document", "knote_delete_document", "knote_move_document":
 		return tool
 	default:
 		return "unknown"

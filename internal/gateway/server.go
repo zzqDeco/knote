@@ -26,10 +26,13 @@ const (
 	defaultIdleTimeout          = 120 * time.Second
 )
 
-// ServerConfig wires the Streamable HTTP MCP endpoint and optional admin routes.
+// ServerConfig wires the Streamable HTTP MCP endpoint, optional online
+// document CRUD endpoints, and optional admin routes.
 type ServerConfig struct {
 	Service               *authorized.Service
 	Scope                 *ScopeManager
+	Documents             *authorized.DocumentManager
+	ReadOnly              bool
 	Authenticator         Authenticator
 	AdminToken            string
 	AllowedOrigins        []string
@@ -60,6 +63,9 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	}
 	if metrics != nil {
 		mcpHandler.SetMetrics(metrics)
+	}
+	if cfg.Documents != nil {
+		mcpHandler.SetDocumentManager(cfg.Documents, cfg.ReadOnly)
 	}
 	observeRoute := func(route string, next http.HandlerFunc) http.HandlerFunc {
 		if metrics == nil {
@@ -150,61 +156,75 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 		}))
 	}
 
+	guard := func(w http.ResponseWriter, r *http.Request, route string) (PrincipalClaims, func(), bool) {
+		if !originAllowed(r.Header.Get("Origin"), allowedOrigins) {
+			writeJSONError(w, http.StatusForbidden, "forbidden_origin")
+			return PrincipalClaims{}, nil, false
+		}
+		release := func() {}
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				release = func() { <-sem }
+			default:
+				metrics.RecordConcurrencyRejected()
+				writeJSONError(w, http.StatusServiceUnavailable, "server_busy")
+				return PrincipalClaims{}, nil, false
+			}
+		}
+		claims, err := cfg.Authenticator.Authenticate(r.Context(), r)
+		if err != nil {
+			release()
+			metrics.RecordAuthFailure(route)
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return PrincipalClaims{}, nil, false
+		}
+		if cfg.DistributedLimiter != nil && cfg.RateLimitPerMinute > 0 {
+			allowed, retryAfter, limErr := cfg.DistributedLimiter.Allow(r.Context(), claims.PrincipalID, time.Now())
+			if limErr != nil {
+				release()
+				writeJSONError(w, http.StatusServiceUnavailable, "rate_limiter_unavailable")
+				return PrincipalClaims{}, nil, false
+			}
+			if !allowed {
+				release()
+				metrics.RecordRateLimited()
+				retrySecs := int(math.Ceil(retryAfter.Seconds()))
+				if retrySecs < 1 {
+					retrySecs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
+				writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
+				return PrincipalClaims{}, nil, false
+			}
+		} else if limiter != nil {
+			if allowed, retryAfter := limiter.Allow(claims.PrincipalID, time.Now()); !allowed {
+				release()
+				metrics.RecordRateLimited()
+				retrySecs := int(math.Ceil(retryAfter.Seconds()))
+				if retrySecs < 1 {
+					retrySecs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
+				writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
+				return PrincipalClaims{}, nil, false
+			}
+		}
+		return claims, release, true
+	}
+
 	mux.HandleFunc("/mcp", observeRoute("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 			return
 		}
-		if !originAllowed(r.Header.Get("Origin"), allowedOrigins) {
-			writeJSONError(w, http.StatusForbidden, "forbidden_origin")
+		claims, release, ok := guard(w, r, "/mcp")
+		if !ok {
 			return
 		}
-		if sem != nil {
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			default:
-				metrics.RecordConcurrencyRejected()
-				writeJSONError(w, http.StatusServiceUnavailable, "server_busy")
-				return
-			}
-		}
-		claims, err := cfg.Authenticator.Authenticate(r.Context(), r)
-		if err != nil {
-			metrics.RecordAuthFailure("/mcp")
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
-		if cfg.DistributedLimiter != nil && cfg.RateLimitPerMinute > 0 {
-			allowed, retryAfter, limErr := cfg.DistributedLimiter.Allow(r.Context(), claims.PrincipalID, time.Now())
-			if limErr != nil {
-				writeJSONError(w, http.StatusServiceUnavailable, "rate_limiter_unavailable")
-				return
-			}
-			if !allowed {
-				metrics.RecordRateLimited()
-				retrySecs := int(math.Ceil(retryAfter.Seconds()))
-				if retrySecs < 1 {
-					retrySecs = 1
-				}
-				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
-				writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
-				return
-			}
-		} else if limiter != nil {
-			if allowed, retryAfter := limiter.Allow(claims.PrincipalID, time.Now()); !allowed {
-				metrics.RecordRateLimited()
-				retrySecs := int(math.Ceil(retryAfter.Seconds()))
-				if retrySecs < 1 {
-					retrySecs = 1
-				}
-				w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
-				writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
-				return
-			}
-		}
+		defer release()
 		if !isJSONContentType(r.Header.Get("Content-Type")) {
 			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 			return
@@ -225,6 +245,10 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 		}
 		writeJSONResponse(w, http.StatusOK, resp)
 	}))
+
+	if cfg.Documents != nil {
+		registerDocumentRoutes(mux, cfg, maxBody, observeRoute, guard)
+	}
 
 	if cfg.AdminToken != "" {
 		mux.HandleFunc("/v1/admin/refresh", observeRoute("/v1/admin/refresh", func(w http.ResponseWriter, r *http.Request) {

@@ -12,36 +12,58 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
+	"github.com/zzqDeco/knote/internal/controlstore"
 	"github.com/zzqDeco/knote/internal/gateway"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
+	"github.com/zzqDeco/knote/internal/objectstore"
 	"github.com/zzqDeco/knote/internal/protocol"
 	"github.com/zzqDeco/knote/internal/repository/local"
 )
 
 const (
-	mcpJWTSecretEnv   = "KNOTE_MCP_JWT_SECRET"
-	mcpJWKSURLEnv     = "KNOTE_MCP_JWKS_URL"
-	mcpJWTIssuerEnv   = "KNOTE_MCP_JWT_ISSUER"
-	mcpJWTAudienceEnv = "KNOTE_MCP_JWT_AUDIENCE"
-	adminAuditPathEnv = "KNOTE_ADMIN_AUDIT_PATH"
+	mcpJWTSecretEnv        = "KNOTE_MCP_JWT_SECRET"
+	mcpJWKSURLEnv          = "KNOTE_MCP_JWKS_URL"
+	mcpJWTIssuerEnv        = "KNOTE_MCP_JWT_ISSUER"
+	mcpJWTAudienceEnv      = "KNOTE_MCP_JWT_AUDIENCE"
+	adminAuditPathEnv      = "KNOTE_ADMIN_AUDIT_PATH"
 	metricsTokenEnv        = "KNOTE_METRICS_TOKEN"
 	clusterStatePathEnv    = "KNOTE_CLUSTER_STATE_PATH"
 	clusterRedisURLEnv     = "KNOTE_CLUSTER_REDIS_URL"
 	clusterKeyPrefixEnv    = "KNOTE_CLUSTER_KEY_PREFIX"
 	clusterSyncIntervalEnv = "KNOTE_CLUSTER_SYNC_INTERVAL"
 
+	dataDirEnv        = "KNOTE_DATA_DIR"
+	dbURLEnv          = "KNOTE_DB_URL"
+	objectStoreEnv    = "KNOTE_OBJECT_STORE"
+	tenantIDEnv       = "KNOTE_TENANT_ID"
+	kbIDEnv           = "KNOTE_KB_ID"
+	orgIDEnv          = "KNOTE_ORG_ID"
+	bootstrapAdminEnv = "KNOTE_BOOTSTRAP_ADMIN"
+	readOnlyEnv       = "KNOTE_READ_ONLY"
+
 	defaultServeRateLimitRPM  = 300
 	defaultServeMaxConcurrent = 64
+	defaultOutboxRetryPeriod  = 2 * time.Second
 )
 
 type serveOptions struct {
 	Workspace      string
+	DataDir        string
+	DBURL          string
+	ObjectStore    string
+	TenantID       string
+	KBID           string
+	OrgID          string
+	BootstrapAdmin string
+	ReadOnly       bool
 	ListenAddr     string
 	MCPStdio       bool
 	AllowedOrigins []string
@@ -59,14 +81,35 @@ type serveRuntime struct {
 	Backend        string
 	EmbeddingModel string
 	ClusterMode    string
+	ReadOnly       bool
 	coordinator    gateway.StateCoordinator
+	controlStore   controlstore.Store
+	outboxCancel   context.CancelFunc
+	outboxDone     chan struct{}
 }
 
 func (r *serveRuntime) Close() error {
-	if r == nil || r.coordinator == nil {
+	if r == nil {
 		return nil
 	}
-	return r.coordinator.Close()
+	if r.outboxCancel != nil {
+		r.outboxCancel()
+		if r.outboxDone != nil {
+			<-r.outboxDone
+		}
+	}
+	var firstErr error
+	if r.controlStore != nil {
+		if err := r.controlStore.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if r.coordinator != nil {
+		if err := r.coordinator.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func runServeCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -136,7 +179,24 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	workspace := fs.String("workspace", ".", "workspace path")
+	defaultReadOnly := false
+	if rawRO := strings.TrimSpace(os.Getenv(readOnlyEnv)); rawRO != "" {
+		parsed, err := strconv.ParseBool(rawRO)
+		if err != nil {
+			return serveOptions{}, 2, fmt.Errorf("%s must be a boolean (true/false)", readOnlyEnv)
+		}
+		defaultReadOnly = parsed
+	}
+
+	workspace := fs.String("workspace", ".", "legacy offline bundle workspace path")
+	dataDir := fs.String("data-dir", strings.TrimSpace(os.Getenv(dataDirEnv)), "managed local data directory for embedded controlstore and objectstore")
+	dbURL := fs.String("db-url", strings.TrimSpace(os.Getenv(dbURLEnv)), "controlstore DSN (postgres://..., file://..., memory://)")
+	objectStore := fs.String("object-store", strings.TrimSpace(os.Getenv(objectStoreEnv)), "objectstore DSN (s3://..., file://..., or local directory)")
+	tenantID := fs.String("tenant", envOrDefault(tenantIDEnv, "local"), "tenant identifier for managed online storage")
+	kbID := fs.String("kb", envOrDefault(kbIDEnv, "KnoteKB"), "knowledge base identifier for managed online storage")
+	orgID := fs.String("org", envOrDefault(orgIDEnv, "default"), "organization identifier for managed online storage")
+	bootstrapAdmin := fs.String("bootstrap-admin", strings.TrimSpace(os.Getenv(bootstrapAdminEnv)), "initial organization admin user ID (idempotent)")
+	readOnly := fs.Bool("read-only", defaultReadOnly, "disable mutating document CRUD endpoints and MCP write tools")
 	listen := fs.String("listen", "127.0.0.1:8090", "HTTP listen address")
 	mcpStdio := fs.Bool("mcp-stdio", false, "run MCP JSON-RPC 2.0 over stdin/stdout")
 	originsRaw := fs.String("allowed-origins", "", "comma-separated allowlisted Origin headers")
@@ -168,6 +228,14 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	}
 	return serveOptions{
 		Workspace:      *workspace,
+		DataDir:        strings.TrimSpace(*dataDir),
+		DBURL:          strings.TrimSpace(*dbURL),
+		ObjectStore:    strings.TrimSpace(*objectStore),
+		TenantID:       strings.TrimSpace(*tenantID),
+		KBID:           strings.TrimSpace(*kbID),
+		OrgID:          strings.TrimSpace(*orgID),
+		BootstrapAdmin: strings.TrimSpace(*bootstrapAdmin),
+		ReadOnly:       *readOnly,
 		ListenAddr:     strings.TrimSpace(*listen),
 		MCPStdio:       *mcpStdio,
 		AllowedOrigins: allowedOrigins,
@@ -177,6 +245,13 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		MaxConcurrent:  *maxConcurrent,
 		DisableMetrics: !*enableMetrics,
 	}, 0, nil
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
 }
 
 func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, error) {
@@ -295,11 +370,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		}
 	}
 
-	repo := local.New(workspace)
-	loader, err := authorized.NewBundleEvidenceLoader(repo)
-	if err != nil {
-		return nil, err
-	}
 	cache, err := authorized.NewQueryCache(permissionedQueryCacheSize)
 	if err != nil {
 		return nil, err
@@ -309,22 +379,159 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, fmt.Errorf("initialize OpenFGA authorizer: %w", err)
 	}
 
-	vectorScorer, embeddingModel, err := loadOptionalVectorScorer()
+	embedder, err := loadOptionalEmbedder()
 	if err != nil {
-		return nil, fmt.Errorf("configure embedding vector scorer: %w", err)
+		return nil, fmt.Errorf("configure embedder: %w", err)
 	}
-	primitiveBackend, err := hybrid.New(hybrid.Options{
-		Reader:       repo,
-		VectorScorer: vectorScorer,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("initialize hybrid engine: %w", err)
+	var (
+		vectorScorer   hybrid.VectorScorer
+		docEmbedder    authorized.DocumentEmbedder
+		embeddingModel string
+	)
+	if embedder != nil {
+		docEmbedder = embedder
+		vectorScorer, err = hybrid.NewEmbeddingVectorScorer(embedder)
+		if err != nil {
+			return nil, fmt.Errorf("configure embedding vector scorer: %w", err)
+		}
+		embeddingModel = embedder.Model()
+	}
+
+	onlineStorageMode := opts.DataDir != "" || opts.DBURL != "" || opts.ObjectStore != ""
+
+	var (
+		primitiveBackend primitive.Backend
+		evidenceLoader   authorized.EvidenceLoader
+		scopeProvider    gateway.ScopeProvider
+		docMgr           *authorized.DocumentManager
+		ctrlStore        controlstore.Store
+		outboxCancel     context.CancelFunc
+		outboxDone       chan struct{}
+		autoSyncScope    bool
+	)
+	closeOnlineOnErr := true
+	defer func() {
+		if !closeOnlineOnErr {
+			return
+		}
+		if outboxCancel != nil {
+			outboxCancel()
+			if outboxDone != nil {
+				<-outboxDone
+			}
+		}
+		if ctrlStore != nil {
+			_ = ctrlStore.Close()
+		}
+	}()
+
+	if onlineStorageMode {
+		dbDSN, objDSN, err := resolveOnlineStorageDSNs(opts)
+		if err != nil {
+			return nil, err
+		}
+		scope := controlstore.Scope{
+			TenantID:        opts.TenantID,
+			KnowledgeBaseID: opts.KBID,
+			OrganizationID:  opts.OrgID,
+		}
+		if scope.TenantID == "" {
+			scope.TenantID = "local"
+		}
+		if scope.KnowledgeBaseID == "" {
+			scope.KnowledgeBaseID = "KnoteKB"
+		}
+		if scope.OrganizationID == "" {
+			scope.OrganizationID = "default"
+		}
+		if err := scope.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid managed storage scope: %w", err)
+		}
+
+		ctrlStore, err = controlstore.Open(ctx, dbDSN)
+		if err != nil {
+			return nil, fmt.Errorf("open controlstore: %w", err)
+		}
+		objStore, err := objectstore.Open(objDSN)
+		if err != nil {
+			return nil, fmt.Errorf("open objectstore: %w", err)
+		}
+		if _, err := ctrlStore.EnsureKnowledgeBase(ctx, scope); err != nil {
+			return nil, fmt.Errorf("ensure knowledge base: %w", err)
+		}
+		if opts.BootstrapAdmin != "" {
+			if err := applyBootstrapAdminGrant(ctx, ctrlStore, scope, opts.BootstrapAdmin); err != nil {
+				return nil, fmt.Errorf("apply bootstrap admin grant: %w", err)
+			}
+		}
+		if err := drainControlstoreOutbox(ctx, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer); err != nil {
+			return nil, fmt.Errorf("drain initial OpenFGA outbox: %w", err)
+		}
+
+		outboxCtx, cancel := context.WithCancel(context.Background())
+		outboxCancel = cancel
+		outboxDone = make(chan struct{})
+		go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer)
+
+		catalogEngine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+			Store:           ctrlStore,
+			TenantID:        scope.TenantID,
+			KnowledgeBaseID: scope.KnowledgeBaseID,
+			VectorScorer:    vectorScorer,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("initialize catalog hybrid engine: %w", err)
+		}
+		catalogLoader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+			Control:         ctrlStore,
+			Objects:         objStore,
+			TenantID:        scope.TenantID,
+			KnowledgeBaseID: scope.KnowledgeBaseID,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("initialize catalog evidence loader: %w", err)
+		}
+		docMgr, err = authorized.NewDocumentManager(authorized.DocumentManagerOptions{
+			Control:              ctrlStore,
+			Objects:              objStore,
+			Authorizer:           authorizer,
+			TupleWriter:          authorizer,
+			Scope:                scope,
+			StoreID:              openFGA.StoreID,
+			AuthorizationModelID: openFGA.AuthorizationModelID,
+			Embedder:             docEmbedder,
+			ReadOnly:             opts.ReadOnly,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("initialize document manager: %w", err)
+		}
+
+		primitiveBackend = catalogEngine
+		evidenceLoader = catalogLoader
+		scopeProvider = catalogLoader
+		autoSyncScope = true
+	} else {
+		repo := local.New(workspace)
+		bundleLoader, err := authorized.NewBundleEvidenceLoader(repo)
+		if err != nil {
+			return nil, err
+		}
+		bundleEngine, err := hybrid.New(hybrid.Options{
+			Reader:       repo,
+			VectorScorer: vectorScorer,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("initialize hybrid engine: %w", err)
+		}
+		primitiveBackend = bundleEngine
+		evidenceLoader = bundleLoader
+		scopeProvider = bundleLoader
 	}
 
 	service, err := authorized.New(authorized.Options{
 		Backend:          primitiveBackend,
 		Authorizer:       authorizer,
-		Loader:           loader,
+		Loader:           evidenceLoader,
 		Cache:            cache,
 		RetrieverVersion: permissionedRetrieverVersion,
 		RetrieveLimit:    20,
@@ -352,8 +559,9 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		AuthorizationModelID: openFGA.AuthorizationModelID,
 		BackendName:          backendName,
 		Cache:                cache,
-		ScopeProvider:        loader,
+		ScopeProvider:        scopeProvider,
 		Coordinator:          coordinator,
+		AutoSyncScope:        autoSyncScope,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize gateway scope manager: %w", err)
@@ -366,9 +574,14 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if gatewayMetrics != nil {
 		mcpHandler.SetMetrics(gatewayMetrics)
 	}
+	if docMgr != nil {
+		mcpHandler.SetDocumentManager(docMgr, opts.ReadOnly)
+	}
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
 		Service:               service,
 		Scope:                 scopeMgr,
+		Documents:             docMgr,
+		ReadOnly:              opts.ReadOnly,
 		Authenticator:         authBackend,
 		AdminToken:            adminToken,
 		AllowedOrigins:        opts.AllowedOrigins,
@@ -386,6 +599,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 
 	closeCoordinatorOnErr = false
+	closeOnlineOnErr = false
 	return &serveRuntime{
 		HTTPHandler:    httpHandler,
 		MCPHandler:     mcpHandler,
@@ -393,8 +607,137 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		Backend:        backendName,
 		EmbeddingModel: embeddingModel,
 		ClusterMode:    clusterMode,
+		ReadOnly:       opts.ReadOnly,
 		coordinator:    coordinator,
+		controlStore:   ctrlStore,
+		outboxCancel:   outboxCancel,
+		outboxDone:     outboxDone,
 	}, nil
+}
+
+func resolveOnlineStorageDSNs(opts serveOptions) (dbDSN, objDSN string, err error) {
+	var absDataDir string
+	if opts.DataDir != "" {
+		absDataDir, err = filepath.Abs(opts.DataDir)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve --data-dir: %w", err)
+		}
+		if err := os.MkdirAll(absDataDir, 0o755); err != nil {
+			return "", "", fmt.Errorf("create --data-dir: %w", err)
+		}
+	}
+	dbDSN = opts.DBURL
+	if dbDSN == "" && absDataDir != "" {
+		dbDSN = filepath.Join(absDataDir, "control.json")
+	}
+	objDSN = opts.ObjectStore
+	if objDSN == "" && absDataDir != "" {
+		objDSN = filepath.Join(absDataDir, "objects")
+	}
+	if dbDSN == "" {
+		return "", "", fmt.Errorf("--db-url or --data-dir is required in managed storage mode")
+	}
+	if objDSN == "" {
+		return "", "", fmt.Errorf("--object-store or --data-dir is required in managed storage mode")
+	}
+	return dbDSN, objDSN, nil
+}
+
+func applyBootstrapAdminGrant(
+	ctx context.Context,
+	store controlstore.Store,
+	scope controlstore.Scope,
+	rawAdmin string,
+) error {
+	userID := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawAdmin), authz.TypeUser+":"))
+	if err := authz.ValidateConcreteUserID(userID); err != nil {
+		return fmt.Errorf("invalid --bootstrap-admin %q: %w", rawAdmin, err)
+	}
+	subject := authz.TypeUser + ":" + userID
+	orgObj := authz.TypeOrganization + ":" + scope.OrganizationID
+
+	existing, err := store.ListACLGrants(ctx, scope.TenantID, scope.KnowledgeBaseID, orgObj)
+	if err != nil {
+		return err
+	}
+	hasAdmin := false
+	hasMember := false
+	for _, g := range existing {
+		if g.ObjectRef == orgObj && g.SubjectRef == subject {
+			if g.Relation == authz.RelationAdmin {
+				hasAdmin = true
+			}
+			if g.Relation == authz.RelationMember {
+				hasMember = true
+			}
+		}
+	}
+	if hasAdmin && hasMember {
+		return nil
+	}
+	writes := make([]controlstore.ACLGrant, 0, 2)
+	if !hasAdmin {
+		writes = append(writes, controlstore.ACLGrant{
+			ObjectRef:  orgObj,
+			Relation:   authz.RelationAdmin,
+			SubjectRef: subject,
+		})
+	}
+	if !hasMember {
+		writes = append(writes, controlstore.ACLGrant{
+			ObjectRef:  orgObj,
+			Relation:   authz.RelationMember,
+			SubjectRef: subject,
+		})
+	}
+	_, _, err = store.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope:                scope,
+		Writes:               writes,
+		Actor:                "bootstrap",
+		PreventEmptyOrgAdmin: true,
+	})
+	return err
+}
+
+func drainControlstoreOutbox(
+	ctx context.Context,
+	store controlstore.Store,
+	storeID, modelID string,
+	writer authz.TupleWriter,
+) error {
+	const batchLimit = 128
+	for round := 0; round < 64; round++ {
+		n, err := controlstore.DrainFGAOutbox(ctx, store, storeID, modelID, writer, batchLimit)
+		if err != nil {
+			return err
+		}
+		if n < batchLimit {
+			return nil
+		}
+	}
+	return fmt.Errorf("initial OpenFGA outbox did not drain within 64 batches")
+}
+
+func runOutboxRetryLoop(
+	ctx context.Context,
+	done chan<- struct{},
+	store controlstore.Store,
+	storeID, modelID string,
+	writer authz.TupleWriter,
+) {
+	defer close(done)
+	ticker := time.NewTicker(defaultOutboxRetryPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			drainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, _ = controlstore.DrainFGAOutbox(drainCtx, store, storeID, modelID, writer, 128)
+			cancel()
+		}
+	}
 }
 
 func loadOptionalClusterCoordinator(
