@@ -437,22 +437,22 @@ tests:
         object: folder:kb/eng
       - user: organization:acme
         relation: organization
-        object: folder:kb/eng/rfcs
+        object: folder_d2:kb/eng/rfcs
       - user: folder:kb/eng
         relation: parent
-        object: folder:kb/eng/rfcs
+        object: folder_d2:kb/eng/rfcs
       - user: organization:acme
         relation: organization
-        object: folder:kb/eng/restricted
+        object: folder_d2:kb/eng/restricted
       - user: folder:kb/eng
         relation: parent
-        object: folder:kb/eng/restricted
+        object: folder_d2:kb/eng/restricted
       - user: user:*
         relation: restricted
-        object: folder:kb/eng/restricted
+        object: folder_d2:kb/eng/restricted
       - user: user:bob
         relation: viewer
-        object: folder:kb/eng/restricted
+        object: folder_d2:kb/eng/restricted
       - user: organization:acme
         relation: organization
         object: folder:kb/hr
@@ -462,13 +462,13 @@ tests:
       - user: organization:acme
         relation: organization
         object: document:rfc-1
-      - user: folder:kb/eng/rfcs
+      - user: folder_d2:kb/eng/rfcs
         relation: parent
         object: document:rfc-1
       - user: organization:acme
         relation: organization
         object: document:secret-plan
-      - user: folder:kb/eng/restricted
+      - user: folder_d2:kb/eng/restricted
         relation: parent
         object: document:secret-plan
       - user: organization:acme

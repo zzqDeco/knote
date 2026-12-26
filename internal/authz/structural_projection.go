@@ -55,14 +55,15 @@ func (p StructuralTupleProjection) Validate() error {
 		if err != nil {
 			return fmt.Errorf("structural tuple %d: %w", index, err)
 		}
-		if objRef.typeName == TypeFolder {
+		_, objIsFolder := IsFolderType(objRef.typeName)
+		if objIsFolder {
 			folderObjects[tuple.Object] = struct{}{}
 		}
 		if tuple.Relation == RelationOrganization {
 			if tuple.User != p.OrganizationObject {
 				return fmt.Errorf("%w: structural organization tuple must target %q", ErrInvalidRequest, p.OrganizationObject)
 			}
-			if objRef.typeName == TypeFolder {
+			if objIsFolder {
 				folderHasOrg[tuple.Object] = true
 			}
 		}
@@ -72,7 +73,7 @@ func (p StructuralTupleProjection) Validate() error {
 				return fmt.Errorf("structural tuple %d: %w", index, err)
 			}
 			if tuple.User != p.KnowledgeBaseObject {
-				if userRef.typeName != TypeFolder {
+				if _, userIsFolder := IsFolderType(userRef.typeName); !userIsFolder {
 					return fmt.Errorf("%w: structural parent tuple must target %q or a %s object", ErrInvalidRequest, p.KnowledgeBaseObject, TypeFolder)
 				}
 				folderObjects[tuple.User] = struct{}{}

@@ -103,8 +103,8 @@ documents:
 		{User: "group:eng#member", Relation: RelationMember, Object: "organization:acme"}:              {},
 		{User: "user:alice", Relation: RelationEditor, Object: "knowledge_base:KnoteKB"}:               {},
 		{User: "group:eng#member", Relation: RelationViewer, Object: "folder:KnoteKB/eng"}:             {},
-		{User: "user:*", Relation: RelationRestricted, Object: "folder:KnoteKB/eng/restricted"}:        {},
-		{User: "user:bob", Relation: RelationViewer, Object: "folder:KnoteKB/eng/restricted"}:          {},
+		{User: "user:*", Relation: RelationRestricted, Object: "folder_d2:KnoteKB/eng/restricted"}:        {},
+		{User: "user:bob", Relation: RelationViewer, Object: "folder_d2:KnoteKB/eng/restricted"}:          {},
 		{User: "user:carol", Relation: RelationEditor, Object: "document:design"}:                      {},
 		{User: "user:*", Relation: RelationRestricted, Object: "document:hr"}:                          {},
 		{User: "user:bob", Relation: RelationViewer, Object: "document:hr"}:                            {},
@@ -172,7 +172,7 @@ documents:
 		t.Fatal(err)
 	}
 	if len(delta.Writes) != 0 || len(delta.Deletes) != 1 ||
-		delta.Deletes[0] != (Tuple{User: "user:bob", Relation: RelationViewer, Object: "folder:KnoteKB/eng/restricted"}) {
+		delta.Deletes[0] != (Tuple{User: "user:bob", Relation: RelationViewer, Object: "folder_d2:KnoteKB/eng/restricted"}) {
 		t.Fatalf("unexpected removal delta: writes=%+v deletes=%+v", delta.Writes, delta.Deletes)
 	}
 }
