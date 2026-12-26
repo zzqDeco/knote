@@ -175,6 +175,19 @@ func TestPrimitiveKnowledgePackageImportBoundary(t *testing.T) {
 	})
 }
 
+func TestObjectStorePackageImportBoundary(t *testing.T) {
+	assertPackageImportsForbid(t, "./internal/objectstore", []string{
+		"/internal/gateway",
+		"/internal/knowledge",
+		"/internal/authz",
+		"/internal/catalog",
+		"/internal/repository",
+		"/internal/tui",
+		"/internal/runtime",
+		"/internal/eino",
+	})
+}
+
 func assertPackageImportsForbid(t *testing.T, pkg string, forbidden []string) {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", pkg)
