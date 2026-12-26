@@ -30,11 +30,11 @@ Most AI knowledge tools check permissions *after* vector/BM25 retrieval or trust
 
 ## Highlights
 
-| Pillar | Capabilities (`v0.7.0`) |
+| Pillar | Capabilities (`v0.8.0`) |
 | :--- | :--- |
 | **Online MCP Gateway** | Streamable HTTP (`POST /mcp`, MCP `2025-03-26`) & `--mcp-stdio`, HS256 JWT or OIDC/JWKS (`RS256` & RFC 7515 `ES256` with coalesced key rotation), exact `Origin` allowlisting, bounded LRU per-principal rate limiting (`429` + `Retry-After`), HTTP concurrency gating (`503`), content-free Prometheus `GET /metrics` (`KNOTE_METRICS_TOKEN`), audited `/v1/admin/{refresh,revoke}`, and minimal distroless `Dockerfile` / `docker-compose.yml` |
 | **Pure-Go Hybrid Engine** | Structure-aware Markdown compiler (YAML frontmatter, heading hierarchy, code-fence protection, exact byte/line spans, full-chunk `Statement` indexing, cross-doc Markdown/WikiLink `Claim` & `Relation` graph), pointer-keyed `O(1)` bundle validation (`ReadCurrentArtifactPointer`), OpenFGA `StreamedListObjects` pre-ranking discovery pushdown (`> 50` objects/type), pre-built ASCII/CJK scoped BM25 inverted-index postings, optional offline `embeddings.jsonl` persistence (incremental digest reuse) + `knote serve` pre-filtered Vector RRF fusion, `15s` TTL `RetrieveEvidence` live-revalidation cache, human-readable `EvidenceMetadata` citations, anti-oracle `top_k` / `path_prefix` scoping, and native Go multi-predicate `claim_bindings.jsonl` traversal (`depends_on`, `derived_from`, `part_of`, `related_to`, `supports`) |
-| **Folder ReBAC & Declarative ACL** | Two-plane [OpenFGA 1.1 schema](internal/authz/model/authorization.fga) (`organization`, `knowledge_base`, recursive `folder`, `document`, `entity`, `claim`); `knote reconcile` syncs structural edges (`organization`, `parent`, `source_document`, `subject`, `object`) via `.knote/openfga_structural_state.json`, while `knote acl` compiles and delta-syncs declarative `.knote/acl.yaml` grants (`member`, `viewer`, `editor`, `restricted`) via `.knote/openfga_acl_state.json` without ever touching structural edges |
+| **Folder ReBAC & Declarative ACL** | Two-plane [OpenFGA 1.1 schema](internal/authz/model/authorization.fga) (`organization`, `knowledge_base`, acyclic 8-level `folder`..`folder_d8` DAG preserving OpenFGA `ReverseExpand` `StreamedListObjects`, `document`, `entity`, `claim`); `knote reconcile` syncs structural edges (`organization`, `parent`, `source_document`, `subject`, `object`) via `.knote/openfga_structural_state.json`, while `knote acl` compiles and delta-syncs declarative `.knote/acl.yaml` grants (`member`, `viewer`, `editor`, `restricted`) via `.knote/openfga_acl_state.json` without ever touching structural edges |
 | **Lifecycle & CLI Control** | Immutable content-addressed bundles under `artifacts/current.json` with lock-serialized bundle GC (`--retain-bundles`), hot bundle reload via `/v1/admin/refresh`, resource & folder/source-path revocation (`knote revoke --source ...`), headless `knote retrieve`, closed-schema content-free JSONL telemetry & admin audit logs, and an ultra-lean binary with only three direct Go dependencies (`openfga/go-sdk`, `yaml.v3`, `golang.org/x/sys`) |
 
 ---
@@ -87,7 +87,7 @@ Run an end-to-end permissioned MCP gateway locally in five minutes with zero Pyt
 Download your platform archive (`linux`/`darwin`/`windows`, `amd64`/`arm64`) and `checksums.txt` from [GitHub Releases](https://github.com/zzqDeco/knote/releases):
 
 ```bash
-VERSION=v0.7.0
+VERSION=v0.8.0
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 TAR="knote_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -403,7 +403,7 @@ Supported algorithms: **`HS256`** (`KNOTE_MCP_JWT_SECRET`, min 16 bytes, recomme
 | :--- | :--- | :--- |
 | `knote serve` | `--workspace`, `--listen` (`127.0.0.1:8090`), `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm` (`300`), `--max-concurrent` (`64`), `--enable-metrics` (`true`) | Start Streamable HTTP or stdio MCP gateway |
 | `knote build` | `--workspace`, `--retain-bundles` (`5`), `--no-embed`, `--json` | Build immutable bundle natively from `sources/` (plus optional `embeddings.jsonl` with digest reuse) and prune old bundles |
-| `knote reconcile` | `--workspace`, `--org` (req), `--dry-run`, `--full`, `--state-file`, `--json` | Project & incrementally sync structural tuples (including recursive `folder` hierarchy) to OpenFGA |
+| `knote reconcile` | `--workspace`, `--org` (req), `--dry-run`, `--full`, `--state-file`, `--json` | Project & incrementally sync structural tuples (including acyclic 8-level `folder`..`folder_d8` hierarchy) to OpenFGA |
 | `knote acl` | `--workspace`, `--file` (`.knote/acl.yaml`), `--dry-run`, `--full`, `--state-file`, `--json` | Compile & incrementally sync declarative human/IdP ACL grants (`member`/`viewer`/`editor`/`restricted`) to OpenFGA |
 | `knote retrieve` | `--workspace`, `--query` (req), `--top-k`, `--path-prefix`, `--fake`, `--include-paths`, `--json` | Run headless Evidence-First retrieval from CLI |
 | `knote revoke` | `--endpoint`, `--resource` (comma list), `--source` (comma path/folder list), `--retire`, `--refresh`, `--json` | Invalidate cache epochs, retire resources by ID or source path/folder prefix, or hot-reload bundle on `knote serve` |
@@ -425,12 +425,12 @@ Measured on an isolated **Aliyun ECS (2 vCPU / 2 GiB RAM, Debian 13.6)** co-loca
 
 *On the same 120-doc A/B corpus, 30 concurrent multi-user requests (`alice`/`bob`/`charlie`, 6 workers) improved from `1074.9 / 4214.7 ms` (`v0.5.0`) to **`646.5 / 1534.7 ms`** (`v0.6.0`). End-to-end semantic hybrid retrieval on live OpenFGA verified incremental digest reuse (`reused=5, computed=2` on a 1-doc edit), zero-lexical-overlap vector hits (`query_embed_calls=1`, `77.0 ms`), and strict cross-principal isolation.*
 
-*In `v0.6.0` vs **`v0.7.0`** (`13.13 MiB` → `13.41 MiB`) on the same Aliyun ECS host (`tmpfs` `/tmp` + real OpenFGA `v1.15.1`): `ExecuteBatch` reduced 600-doc receipt files from `21,049`/`24,056` to **`1`** (`140.8s`/`223.8s` → **`16.3s`/`16.8s`**, **8.6x–13.3x faster**), journal GC reduced 120-doc multi-chunk 4-build workspace size from `164.0 MB` (`4` journals) to **`90.7 MB`** (`2` journals, `-44.7%`), 600-doc query latency held steady (`735.2 ms` full / `230.0 ms` sparse / `46.7 ms` cached), `GET /metrics` passed `401` + `0.0.4` + anti-leak checks, and live 2-replica HA passed cross-replica revoke/retire/refresh (`149.7 ms` file / `194.9 ms` RESP2 Redis), distributed `429` with hashed keys, and fail-closed `503` on outage.*
+*In `v0.7.0` vs **`v0.8.0`** (`13.41 MiB` → **`13.32 MiB`**) on the same Aliyun ECS host (`tmpfs` `/tmp` + real OpenFGA `v1.15.1`): direct in-memory Catalog projection & bundle CAS cut 120-doc multi-chunk cold/incremental builds from `4.11s`/`4.16s` to **`0.95s`/`1.56s`** (`90.71 MB` → **`10.03 MB`**, `-88.9%`, `0` projection journals) and 600-doc cold/incremental builds from `15.61s`/`122.48s` to **`1.01s`/`3.03s`** (**15.4x–40.4x faster**, `181.12 MB` → **`18.33 MB`**, `-89.9%`); the acyclic 8-level `folder`..`folder_d8` DAG kept 600-doc OpenFGA `ReverseExpand` queries fast (`821.2 ms` full / `298.9 ms` sparse / `39.5 ms` cached, `63.6 MB` RSS) with zero truncation, and live E2E verified nested folder ReBAC, cross-doc `Claim` traversal with >180-rune `Statement` & `EvidenceMetadata`, `knote acl` writes/no-op/real OpenFGA delta deletes, anti-oracle `top_k`/`path_prefix` scoping, and 2-replica HA `knote revoke --source sources/eng --retire` (`159.9 ms` cross-replica propagation).*
 
 > [!NOTE]
 > **Current Production Boundaries**
-> - **Multi-replica HA coordination**: Single-node deployments remain zero-config; multi-replica clusters can synchronize `/v1/admin/revoke`, global `--retire`, and `/v1/admin/refresh` fail-closed via either a shared volume (`KNOTE_CLUSTER_STATE_PATH`) or pure-Go stdlib RESP2 Redis (`KNOTE_CLUSTER_REDIS_URL`, which also enforces distributed per-principal RPM limits). Replicas must share or sync published immutable bundles before refreshing; lagging replicas fail closed until caught up.
-> - **Discovery scale (~10,000 resources per KB)**: Discovery pushes `> 50`-object OpenFGA types down to a single `StreamedListObjects` RPC (falling back safely to parallel `BatchCheck` only on `Truncated` or `404`/`501`), while local builds batch catalog receipts atomically (`batch_receipts.json`), reuse unchanged document chunks & embedding digests incrementally, and prune obsolete projection journals alongside `--retain-bundles`.
+> - **Multi-replica HA coordination**: Single-node deployments remain zero-config; multi-replica clusters can synchronize `/v1/admin/revoke` (by `resource_ids` or `source_paths`), global `--retire`, and `/v1/admin/refresh` fail-closed via either a shared volume (`KNOTE_CLUSTER_STATE_PATH`) or pure-Go stdlib RESP2 Redis (`KNOTE_CLUSTER_REDIS_URL`, which also enforces distributed per-principal RPM limits). Replicas must share or sync published immutable bundles before refreshing; lagging replicas fail closed until caught up.
+> - **Discovery scale (~10,000 resources per KB) & folder depth (`<= 8`)**: Discovery pushes `> 50`-object OpenFGA types down to a single `StreamedListObjects` RPC (falling back safely to parallel `BatchCheck` only on `Truncated` or `404`/`501`), while the stratified 8-level `folder`..`folder_d8` DAG keeps `TypeSystem.HasCycle == false` so OpenFGA stays on `ReverseExpand`. Local builds project purely in memory, reuse unchanged document chunks & embedding digests incrementally, and publish atomically via `StageArtifacts` + `PublishArtifacts` CAS with `--retain-bundles` GC.
 > - **Deferred surfaces**: Remote GitOps repository sync and permissioned `/eval` remain unimplemented.
 
 ---
@@ -457,7 +457,7 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 - [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — Detailed pipeline internals, package topology, architecture decision records, and security invariants
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC model definition
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.7.0`)
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.x` – `v0.8.0`)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Trunk-Based workflow, release cutting, and CI rules
 - [`AGENTS.md`](AGENTS.md) — Engineering invariants and package import boundaries (`tests/boundary/boundary_test.go`)
 

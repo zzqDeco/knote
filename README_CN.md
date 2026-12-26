@@ -30,11 +30,11 @@
 
 ## 核心能力
 
-| 维度 | 能力说明（`v0.7.0`） |
+| 维度 | 能力说明（`v0.8.0`） |
 | :--- | :--- |
 | **在线 MCP 网关** | Streamable HTTP（`POST /mcp`, MCP `2025-03-26`）与 `--mcp-stdio`；支持对称 HS256 JWT 及非对称 OIDC/JWKS（`RS256` 与 RFC 7515 `ES256`，支持并发合并自动密钥轮转）；严格 `Origin` 白名单；LRU 有界每主体限流（`429` + `Retry-After`）；并发信号量保护（`503`）；零外部依赖无内容 Prometheus `GET /metrics`（支持 `KNOTE_METRICS_TOKEN`）；带审计日志的 `/v1/admin/{refresh,revoke}` 及精简 distroless `Dockerfile` / `docker-compose.yml` |
 | **纯 Go 混合检索** | 结构感知 Markdown 编译（YAML frontmatter、标题面包屑、代码块保护、精确字节/行号跨度、全量 chunk `Statement` 索引、跨文档 Markdown/WikiLink `Claim` 与 `Relation` 构图）；`O(1)` 轻量指针校验缓存（`ReadCurrentArtifactPointer`）；OpenFGA `StreamedListObjects` 排序前发现下推（单类型 > 50 对象走单次流式下推）；预构建中英文分词作用域倒排 BM25；可选离线 `embeddings.jsonl` 持久化（按内容摘要增量复用）+ `knote serve` 真实预过滤 Vector RRF 融合；`15s` TTL `RetrieveEvidence` 实时二次鉴权缓存；可读引用元数据 `EvidenceMetadata`、防探测 `top_k` / `path_prefix` 作用域检索及多谓词 `claim_bindings.jsonl` 遍历（`depends_on`、`derived_from`、`part_of`、`related_to`、`supports`） |
-| **目录 ReBAC 与声明式 ACL** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、递归 `folder`、`document`、`entity`、`claim`）；`knote reconcile` 通过 `.knote/openfga_structural_state.json` 增量同步结构边（`organization`、`parent`、`source_document`、`subject`、`object`），`knote acl` 通过 `.knote/openfga_acl_state.json` 编译并增量同步声明式 `.knote/acl.yaml` 授权（`member`、`viewer`、`editor`、`restricted`），两平面互不越界 |
+| **目录 ReBAC 与声明式 ACL** | 双平面 [OpenFGA 1.1 模型](internal/authz/model/authorization.fga)（`organization`、`knowledge_base`、无环 8 层 `folder`..`folder_d8` DAG 以保持 OpenFGA `ReverseExpand` 快路径、`document`、`entity`、`claim`）；`knote reconcile` 通过 `.knote/openfga_structural_state.json` 增量同步结构边（`organization`、`parent`、`source_document`、`subject`、`object`），`knote acl` 通过 `.knote/openfga_acl_state.json` 编译并增量同步声明式 `.knote/acl.yaml` 授权（`member`、`viewer`、`editor`、`restricted`），两平面互不越界 |
 | **包生命周期与控制面** | 内容寻址不可变知识包（`artifacts/current.json` 原子切换 + 加锁 GC `--retain-bundles`）；`/v1/admin/refresh` 零停机热重载；按资源 ID 或目录/源路径前缀吊销（`knote revoke --source ...`）；Headless CLI `knote retrieve`；闭式无内容 JSONL 遥测与管理员审计日志；仅保留三个直接 Go 依赖（`openfga/go-sdk`、`yaml.v3`、`golang.org/x/sys`）的超精简单二进制 |
 
 ---
@@ -87,7 +87,7 @@ flowchart TB
 从 [GitHub Releases](https://github.com/zzqDeco/knote/releases) 下载对应平台压缩包（`linux`/`darwin`/`windows`，`amd64`/`arm64`）和 `checksums.txt`：
 
 ```bash
-VERSION=v0.7.0
+VERSION=v0.8.0
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 TAR="knote_${VERSION}_${OS}_${ARCH}.tar.gz"
@@ -403,7 +403,7 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 | :--- | :--- | :--- |
 | `knote serve` | `--workspace`, `--listen`（`127.0.0.1:8090`）, `--mcp-stdio`, `--allowed-origins`, `--jwt-issuer`, `--jwt-audience`, `--rate-limit-rpm`（`300`）, `--max-concurrent`（`64`）, `--enable-metrics`（`true`） | 启动在线 Streamable HTTP 或 Stdio MCP 网关 |
 | `knote build` | `--workspace`, `--retain-bundles`（`5`）, `--no-embed`, `--json` | 原生纯 Go 从 `sources/` 构建不可变知识包（可选增量生成 `embeddings.jsonl`）并执行旧版本 GC |
-| `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组（含递归 `folder` 目录层级）并增量写入/删除至 OpenFGA |
+| `knote reconcile` | `--workspace`, `--org`（必填）, `--dry-run`, `--full`, `--state-file`, `--json` | 投影结构关系元组（含无环 8 层 `folder`..`folder_d8` 目录层级）并增量写入/删除至 OpenFGA |
 | `knote acl` | `--workspace`, `--file`（`.knote/acl.yaml`）, `--dry-run`, `--full`, `--state-file`, `--json` | 编译并增量同步声明式人工/IdP 授权（`member`/`viewer`/`editor`/`restricted`）至 OpenFGA |
 | `knote retrieve` | `--workspace`, `--query`（必填）, `--top-k`, `--path-prefix`, `--fake`, `--include-paths`, `--json` | CLI 无头执行 Evidence-First 检索 |
 | `knote revoke` | `--endpoint`, `--resource`（逗号分隔）, `--source`（逗号分隔路径/目录前缀）, `--retire`, `--refresh`, `--json` | 按资源 ID 或源文件/目录前缀触发缓存 Epoch 失效、全局退役或线上热重载 |
@@ -425,12 +425,12 @@ KNOTE_PERMISSIONED_PRINCIPAL=alice KNOTE_PERMISSIONED_IDENTITY_WATERMARK=wm_alic
 
 *120 篇文档同语料下 30 次多用户并发查询（`alice`/`bob`/`charlie`，6 并发）从 `1074.9 / 4214.7 ms`（`v0.5.0`）提升至 **`646.5 / 1534.7 ms`**（`v0.6.0`）；端到端向量混检在真实 OpenFGA 上验证了改 1 篇文档增量复用（`reused=5, computed=2`）、零词汇重叠语义命中（`query_embed_calls=1`，`77.0 ms`）与跨主体严格隔离。*
 
-*同台阿里云 ECS（真实 OpenFGA `v1.15.1`）`v0.6.0` vs **`v0.7.0`**（`13.13 MiB` → `13.41 MiB`）实测：`ExecuteBatch` 将 600 篇文档回执文件由 `21,049`/`24,056` 个压至 **`1`** 个（冷/增量构建 `140.8s`/`223.8s` → **`16.3s`/`16.8s`**，提速 **8.6x–13.3x**），journal GC 将 120 篇多 chunk 4 次构建工作区体积由 `164.0 MB`（`4` 个 journal）降至 **`90.7 MB`**（`2` 个 journal，`-44.7%`）；600 篇查询保持稳定（全量 `735.2 ms` / 稀疏 `230.0 ms` / 缓存 `46.7 ms`），`GET /metrics` 通过 `401` + `0.0.4` + 防泄漏校验，双副本 HA 通过跨副本 revoke/retire/refresh（文件 `149.7 ms` / RESP2 Redis `194.9 ms`）、脱敏键分布式 `429` 及协调器断连 `503` Fail-Closed 验证。*
+*同台阿里云 ECS（`tmpfs` `/tmp` + 真实 OpenFGA `v1.15.1`）`v0.7.0` vs **`v0.8.0`**（`13.41 MiB` → **`13.32 MiB`**）实测：移除 `ProjectionStore` 磁盘日志并改为纯内存投影 + 原子 CAS 发布后，120 篇多 chunk 冷/增量构建由 `4.11s`/`4.16s` 降至 **`0.95s`/`1.56s`**（工作区体积 `90.71 MB` → **`10.03 MB`**，`-88.9%`，`0` 个 journal），600 篇冷/增量构建由 `15.61s`/`122.48s` 降至 **`1.01s`/`3.03s`**（提速 **15.4x–40.4x**，工作区 `181.12 MB` → **`18.33 MB`**，`-89.9%`）；无环 8 层 `folder`..`folder_d8` DAG 保持 600 篇 OpenFGA `ReverseExpand` 快路径查询（全量 `821.2 ms` / 稀疏 `298.9 ms` / 缓存 `39.5 ms`，RSS `63.6 MB`，零截断），并全链路验证了嵌套目录 ReBAC、跨文档 `Claim` 多跳与 >180 rune `Statement` / `EvidenceMetadata`、`knote acl` 写入/幂等/真实 OpenFGA 删边、防探测 `top_k`/`path_prefix` 及双副本 HA `knote revoke --source sources/eng --retire`（跨副本生效 **`159.9 ms`**）。*
 
 > [!NOTE]
 > **当前能力边界**
-> - **多副本高可用协同**：单实例部署保持零配置开箱即用；多副本集群可通过共享卷（`KNOTE_CLUSTER_STATE_PATH`）或零外部依赖纯 Go RESP2 Redis（`KNOTE_CLUSTER_REDIS_URL`，同时启用分布式每主体限流）Fail-Closed 同步 `/v1/admin/revoke`、全局 `--retire` 与 `/v1/admin/refresh`。各副本需共享或同步最新不可变知识包，落后副本在追平前自动 Fail-Closed。
-> - **发现上限（单库 10,000 资源）**：单类型对象数 > 50 时已下推至 OpenFGA `StreamedListObjects` 单次流式查询（仅在 `Truncated` 或 `404`/`501` 时安全回退并发 `BatchCheck`）；本地构建已采用单文件批量回执（`batch_receipts.json`）、按内容摘要增量复用未变更文档切分与向量，并在 `--retain-bundles` GC 时联动清理过期 projection journal。
+> - **多副本高可用协同**：单实例部署保持零配置开箱即用；多副本集群可通过共享卷（`KNOTE_CLUSTER_STATE_PATH`）或零外部依赖纯 Go RESP2 Redis（`KNOTE_CLUSTER_REDIS_URL`，同时启用分布式每主体限流）Fail-Closed 同步 `/v1/admin/revoke`（支持 `resource_ids` 与 `source_paths`）、全局 `--retire` 与 `/v1/admin/refresh`。各副本需共享或同步最新不可变知识包，落后副本在追平前自动 Fail-Closed。
+> - **发现上限（单库 10,000 资源）与目录深度（`<= 8`）**：单类型对象数 > 50 时下推至 OpenFGA `StreamedListObjects` 单次流式查询（仅在 `Truncated` 或 `404`/`501` 时安全回退并发 `BatchCheck`），无环 8 层 `folder`..`folder_d8` DAG 保持 `TypeSystem.HasCycle == false` 以确保持续命中 `ReverseExpand`。本地构建采用纯内存投影、按内容摘要增量复用未变更文档切分与向量，并通过 `StageArtifacts` + `PublishArtifacts` CAS 与 `--retain-bundles` 原子发布与 GC。
 > - **暂未开放的能力**：远程 GitOps 持久化与受权模式 `/eval` 仍处于待实现状态。
 
 ---
@@ -457,7 +457,7 @@ scripts/smoke_permissioned_binary.sh --bin bin/knote --timeout 180
 
 - [`doc/architecture.md`](doc/architecture.md) · [`doc/adr/`](doc/adr/) — 详细检索流水线、模块拓扑、架构决策记录与安全不变量
 - [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) — OpenFGA 1.1 ReBAC 权限模型定义
-- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.7.0`）
+- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（`v0.1.x` – `v0.8.0`）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 主干分支开发、PR 门禁与发版流程
 - [`AGENTS.md`](AGENTS.md) — 工程约束与包依赖边界（由 `tests/boundary/boundary_test.go` 强制校验）
 
