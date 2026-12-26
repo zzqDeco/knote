@@ -47,19 +47,11 @@ jobs:
       - name: Build CLI
         run: CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
 
+      - name: Verify Windows CLI cross-compilation
+        run: |
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/knote-windows-amd64.exe ./cmd/knote
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o bin/knote-windows-arm64.exe ./cmd/knote
+          rm -f bin/knote-windows-amd64.exe bin/knote-windows-arm64.exe
+
       - name: Permissioned built-binary acceptance
         run: scripts/smoke_permissioned_binary.sh --bin bin/knote
-
-  windows-catalog:
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-
-      - name: Windows catalog and local storage tests
-        run: go test ./internal/catalog/... ./internal/repository/local/... ./internal/gateway/... ./internal/objectstore/... ./internal/markdown/... ./internal/controlstore/...

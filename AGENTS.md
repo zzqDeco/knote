@@ -2,7 +2,7 @@
 
 ## Project Shape
 
-`knote` is a 100% pure-Go enterprise/team permissioned knowledge foundation delivered as a single static Go binary (`CGO_ENABLED=0`) with four direct external dependencies (`github.com/openfga/go-sdk`, `github.com/jackc/pgx/v5`, `gopkg.in/yaml.v3`, and `golang.org/x/sys`), serving as an online MCP-first service (`knote serve`) with a local CLI control plane (`build`/`reconcile`/`acl`/`retrieve`/`revoke`/`status`/`version`). Do not add Python, Node, pnpm, React, Ink, TUI frameworks, or embedded agent-runtime frameworks unless the project direction changes explicitly.
+`knote` is a 100% pure-Go enterprise/team permissioned knowledge foundation delivered as a single static Go binary (`CGO_ENABLED=0`) with three direct external dependencies (`github.com/openfga/go-sdk`, `github.com/jackc/pgx/v5`, and `gopkg.in/yaml.v3`), serving as an online MCP-first service on Linux and macOS (`knote serve`) with a cross-platform CLI (`linux`/`darwin`/`windows`). Do not add Python, Node, pnpm, React, Ink, TUI frameworks, or embedded agent-runtime frameworks unless the project direction changes explicitly.
 
 ## Architecture
 

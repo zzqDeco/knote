@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -766,4 +767,24 @@ func checkCtx(ctx context.Context) error {
 		return fmt.Errorf("%w: context is nil", ErrInvalidInput)
 	}
 	return ctx.Err()
+}
+
+func openStateFile(path string) (*os.File, error) {
+	return os.Open(path)
+}
+
+func replaceStateFile(source, destination string) error {
+	return os.Rename(source, destination)
+}
+
+func syncStateDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
