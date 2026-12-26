@@ -40,16 +40,16 @@ func TestProjectCatalogStructuralTuplesCoversAllHierarchyAndEvaluatesLocalReBAC(
 
 	wantPresent := map[Tuple]struct{}{
 		{User: "organization:acme", Relation: RelationOrganization, Object: "knowledge_base:kb-authz"}: {},
-		{User: "organization:acme", Relation: RelationOrganization, Object: "document:source"}:        {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "document:source"}:         {},
 		{User: "knowledge_base:kb-authz", Relation: RelationParent, Object: "document:source"}:         {},
-		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:alpha-subject"}:  {},
-		{User: "document:source", Relation: RelationSourceDocument, Object: "entity:alpha-subject"}:  {},
-		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:alpha-object"}:   {},
-		{User: "document:source", Relation: RelationSourceDocument, Object: "entity:alpha-object"}:   {},
-		{User: "organization:acme", Relation: RelationOrganization, Object: "claim:alpha"}:           {},
-		{User: "document:source", Relation: RelationSourceDocument, Object: "claim:alpha"}:           {},
-		{User: "entity:alpha-subject", Relation: RelationSubject, Object: "claim:alpha"}:             {},
-		{User: "entity:alpha-object", Relation: RelationObject, Object: "claim:alpha"}:               {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:alpha-subject"}:    {},
+		{User: "document:source", Relation: RelationSourceDocument, Object: "entity:alpha-subject"}:    {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "entity:alpha-object"}:     {},
+		{User: "document:source", Relation: RelationSourceDocument, Object: "entity:alpha-object"}:     {},
+		{User: "organization:acme", Relation: RelationOrganization, Object: "claim:alpha"}:             {},
+		{User: "document:source", Relation: RelationSourceDocument, Object: "claim:alpha"}:             {},
+		{User: "entity:alpha-subject", Relation: RelationSubject, Object: "claim:alpha"}:               {},
+		{User: "entity:alpha-object", Relation: RelationObject, Object: "claim:alpha"}:                 {},
 	}
 	for _, tuple := range first.Tuples {
 		if tuple.Relation == RelationViewer || tuple.Relation == RelationEditor || tuple.Relation == RelationRestricted || tuple.Relation == RelationMember {
@@ -514,14 +514,14 @@ func TestProjectCatalogStructuralTuplesNestedFoldersLocalReBACAndValidation(t *t
 	}
 
 	wantTuples := map[Tuple]struct{}{
-		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "document:root"}:                    {},
-		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "folder:kb-nested/eng"}:             {},
-		{User: "folder:kb-nested/eng", Relation: RelationParent, Object: "folder_d2:kb-nested/eng/rfcs"}:         {},
-		{User: "folder_d2:kb-nested/eng/rfcs", Relation: RelationParent, Object: "document:rfc-1"}:               {},
-		{User: "folder:kb-nested/eng", Relation: RelationParent, Object: "folder_d2:kb-nested/eng/restricted"}:   {},
-		{User: "folder_d2:kb-nested/eng/restricted", Relation: RelationParent, Object: "document:secret"}:        {},
-		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "folder:kb-nested/hr"}:              {},
-		{User: "folder:kb-nested/hr", Relation: RelationParent, Object: "document:hr-policy"}:                    {},
+		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "document:root"}:                  {},
+		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "folder:kb-nested/eng"}:           {},
+		{User: "folder:kb-nested/eng", Relation: RelationParent, Object: "folder_d2:kb-nested/eng/rfcs"}:       {},
+		{User: "folder_d2:kb-nested/eng/rfcs", Relation: RelationParent, Object: "document:rfc-1"}:             {},
+		{User: "folder:kb-nested/eng", Relation: RelationParent, Object: "folder_d2:kb-nested/eng/restricted"}: {},
+		{User: "folder_d2:kb-nested/eng/restricted", Relation: RelationParent, Object: "document:secret"}:      {},
+		{User: "knowledge_base:kb-nested", Relation: RelationParent, Object: "folder:kb-nested/hr"}:            {},
+		{User: "folder:kb-nested/hr", Relation: RelationParent, Object: "document:hr-policy"}:                  {},
 	}
 	for _, tuple := range structural.Tuples {
 		delete(wantTuples, tuple)

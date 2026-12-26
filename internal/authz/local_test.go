@@ -235,6 +235,38 @@ func TestLocalAuthorizerTuplesAreSorted(t *testing.T) {
 	}
 }
 
+func TestLocalAuthorizerManagerAndAdminTupleValidation(t *testing.T) {
+	valid := []Tuple{
+		{User: "user:root", Relation: RelationAdmin, Object: "organization:acme"},
+		{User: "group:admins#member", Relation: RelationAdmin, Object: "organization:acme"},
+		{User: "user:lead", Relation: RelationManager, Object: "group:eng"},
+		{User: "user:kb_mgr", Relation: RelationManager, Object: "knowledge_base:kb"},
+		{User: "group:leads#member", Relation: RelationManager, Object: "folder:kb/eng"},
+		{User: "user:doc_mgr", Relation: RelationManager, Object: "document:rfc"},
+	}
+	for _, tuple := range valid {
+		if err := tuple.Validate(); err != nil {
+			t.Errorf("valid tuple %+v failed validation: %v", tuple, err)
+		}
+	}
+
+	invalid := []Tuple{
+		{User: "group:leads#member", Relation: RelationManager, Object: "group:eng"},
+		{User: "user:alice", Relation: RelationManager, Object: "entity:e1"},
+		{User: "user:alice", Relation: RelationManager, Object: "claim:c1"},
+		{User: "user:alice", Relation: RelationAdmin, Object: "folder:kb/eng"},
+		{User: "user:alice", Relation: RelationAdmin, Object: "knowledge_base:kb"},
+		{User: "user:alice", Relation: RelationAdmin, Object: "document:rfc"},
+		{User: "user:*", Relation: RelationManager, Object: "folder:kb/eng"},
+		{User: "user:*", Relation: RelationAdmin, Object: "organization:acme"},
+	}
+	for _, tuple := range invalid {
+		if err := tuple.Validate(); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("invalid tuple %+v err = %v, want ErrInvalidRequest", tuple, err)
+		}
+	}
+}
+
 func newLocalTestAuthorizer(t *testing.T) *LocalAuthorizer {
 	t.Helper()
 	tuples := []Tuple{

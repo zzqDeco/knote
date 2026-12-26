@@ -78,15 +78,18 @@ func IsFolderType(typeName string) (int, bool) {
 }
 
 const (
+	RelationAdmin          = "admin"
 	RelationMember         = "member"
 	RelationOrganization   = "organization"
 	RelationParent         = "parent"
 	RelationSourceDocument = "source_document"
 	RelationSubject        = "subject"
 	RelationObject         = "object"
+	RelationManager        = "manager"
 	RelationViewer         = "viewer"
 	RelationEditor         = "editor"
 	RelationRestricted     = "restricted"
+	RelationCanManage      = "can_manage"
 	RelationCanView        = protocol.EvidenceReadRelation
 	RelationCanEdit        = "can_edit"
 )
