@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,8 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
+	"github.com/zzqDeco/knote/internal/gateway"
 	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
@@ -838,6 +841,286 @@ func countNonHiddenBundleDirs(t *testing.T, bundlesDir string) int {
 	return count
 }
 
+func TestServeOnlineDataDirBootstrapAdminAndReadOnly(t *testing.T) {
+	clearKnoteEnv(t)
+
+	const (
+		storeID   = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID   = "01GAHCE4YVKPQEKZQHT2R89MQV"
+		jwtSecret = "knote-serve-online-test-secret-32-bytes"
+	)
+	localFGA, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fgaSrv := newInMemoryOpenFGAHTTPServer(t, storeID, modelID, localFGA)
+	defer fgaSrv.Close()
+
+	t.Setenv(openFGAEndpointEnv, fgaSrv.URL)
+	t.Setenv(openFGAStoreIDEnv, storeID)
+	t.Setenv(openFGAModelIDEnv, modelID)
+	t.Setenv(authz.APITokenEnv, "test-openfga-token")
+	t.Setenv(mcpJWTSecretEnv, jwtSecret)
+
+	// Verify flag parsing & invalid KNOTE_READ_ONLY rejection.
+	t.Setenv(readOnlyEnv, "not-a-bool")
+	if _, code, err := parseServeFlags(nil, io.Discard); err == nil || code != 2 {
+		t.Fatalf("invalid KNOTE_READ_ONLY = (code=%d, err=%v), want code=2", code, err)
+	}
+	t.Setenv(readOnlyEnv, "")
+
+	dataDir := t.TempDir()
+	opts, code, err := parseServeFlags([]string{
+		"--data-dir", dataDir,
+		"--tenant", "acme-tenant",
+		"--kb", "EngKB",
+		"--org", "acme",
+		"--bootstrap-admin", "alice",
+	}, io.Discard)
+	if err != nil || code != 0 {
+		t.Fatalf("parseServeFlags failed code=%d err=%v", code, err)
+	}
+
+	ctx := context.Background()
+	rt, err := buildServeRuntime(ctx, opts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime online data-dir: %v", err)
+	}
+	srv := httptest.NewServer(rt.HTTPHandler)
+
+	signAlice := func() string {
+		tok, err := gateway.SignHS256Token([]byte(jwtSecret), gateway.JWTClaims{
+			Subject:           "alice",
+			IdentityWatermark: "wm_alice",
+			ExpiresAt:         time.Now().Add(time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	aliceTok := signAlice()
+
+	// 1. Bootstrapped org admin alice creates a document via HTTP PUT.
+	putReq, err := http.NewRequest(http.MethodPut, srv.URL+"/v1/documents/eng/welcome.md",
+		strings.NewReader("# Welcome\n\nONLINE_DATADIR_BOOTSTRAP_CANARY.\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	putReq.Header.Set("Content-Type", "text/markdown")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT welcome.md status=%d body=%s", putResp.StatusCode, putBody)
+	}
+
+	// 2. Immediately retrieve via MCP knote_retrieve_evidence.
+	mcpPayload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":"ONLINE_DATADIR_BOOTSTRAP_CANARY"}}}`
+	mcpReq, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(mcpPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpBody, _ := io.ReadAll(mcpResp.Body)
+	mcpResp.Body.Close()
+	if mcpResp.StatusCode != http.StatusOK || !strings.Contains(string(mcpBody), "ONLINE_DATADIR_BOOTSTRAP_CANARY") {
+		t.Fatalf("MCP retrieve status=%d body=%s", mcpResp.StatusCode, mcpBody)
+	}
+	srv.Close()
+	if err := rt.Close(); err != nil {
+		t.Fatalf("rt.Close: %v", err)
+	}
+
+	// 3. Restart against the SAME --data-dir with --bootstrap-admin alice + --read-only:
+	//    bootstrap is idempotent, persisted doc is readable, and PUT returns 403 read_only.
+	optsRO := opts
+	optsRO.ReadOnly = true
+	rt2, err := buildServeRuntime(ctx, optsRO)
+	if err != nil {
+		t.Fatalf("buildServeRuntime restart read-only: %v", err)
+	}
+	defer func() { _ = rt2.Close() }()
+	srv2 := httptest.NewServer(rt2.HTTPHandler)
+	defer srv2.Close()
+
+	getReq, _ := http.NewRequest(http.MethodGet, srv2.URL+"/v1/documents/eng/welcome.md", nil)
+	getReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getBody, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !strings.Contains(string(getBody), "ONLINE_DATADIR_BOOTSTRAP_CANARY") {
+		t.Fatalf("restarted GET status=%d body=%s", getResp.StatusCode, getBody)
+	}
+
+	roPutReq, _ := http.NewRequest(http.MethodPut, srv2.URL+"/v1/documents/eng/blocked.md", strings.NewReader("# Blocked\n"))
+	roPutReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	roPutReq.Header.Set("Content-Type", "text/markdown")
+	roPutResp, err := http.DefaultClient.Do(roPutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roPutResp.Body.Close()
+	if roPutResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only PUT status=%d, want 403", roPutResp.StatusCode)
+	}
+}
+
+func newInMemoryOpenFGAHTTPServer(t *testing.T, storeID, modelID string, localFGA *authz.LocalAuthorizer) *httptest.Server {
+	t.Helper()
+	prefix := "/stores/" + storeID
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case prefix + "/write":
+			var req struct {
+				AuthorizationModelID string `json:"authorization_model_id"`
+				Writes               *struct {
+					TupleKeys []struct {
+						User     string `json:"user"`
+						Relation string `json:"relation"`
+						Object   string `json:"object"`
+					} `json:"tuple_keys"`
+				} `json:"writes"`
+				Deletes *struct {
+					TupleKeys []struct {
+						User     string `json:"user"`
+						Relation string `json:"relation"`
+						Object   string `json:"object"`
+					} `json:"tuple_keys"`
+				} `json:"deletes"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var tw authz.TupleWriteRequest
+			tw.StoreID = storeID
+			tw.AuthorizationModelID = req.AuthorizationModelID
+			if req.Writes != nil {
+				for _, tk := range req.Writes.TupleKeys {
+					tw.Writes = append(tw.Writes, authz.Tuple{User: tk.User, Relation: tk.Relation, Object: tk.Object})
+				}
+			}
+			if req.Deletes != nil {
+				for _, tk := range req.Deletes.TupleKeys {
+					tw.Deletes = append(tw.Deletes, authz.Tuple{User: tk.User, Relation: tk.Relation, Object: tk.Object})
+				}
+			}
+			if err := localFGA.ApplyTupleChanges(r.Context(), tw); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+
+		case prefix + "/check":
+			var req struct {
+				AuthorizationModelID string `json:"authorization_model_id"`
+				TupleKey             struct {
+					User     string `json:"user"`
+					Relation string `json:"relation"`
+					Object   string `json:"object"`
+				} `json:"tuple_key"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			dec, err := localFGA.Check(r.Context(), authz.CheckRequest{
+				User:                 req.TupleKey.User,
+				Relation:             req.TupleKey.Relation,
+				Object:               req.TupleKey.Object,
+				AuthorizationModelID: req.AuthorizationModelID,
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Openfga-Authorization-Model-Id", modelID)
+			_ = json.NewEncoder(w).Encode(map[string]any{"allowed": dec.Allowed})
+
+		case prefix + "/batch-check":
+			var req struct {
+				AuthorizationModelID string `json:"authorization_model_id"`
+				Checks               []struct {
+					CorrelationID string `json:"correlation_id"`
+					TupleKey      struct {
+						User     string `json:"user"`
+						Relation string `json:"relation"`
+						Object   string `json:"object"`
+					} `json:"tuple_key"`
+				} `json:"checks"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			items := make([]authz.BatchCheckItem, len(req.Checks))
+			for i, c := range req.Checks {
+				items[i] = authz.BatchCheckItem{
+					CorrelationID: c.CorrelationID,
+					User:          c.TupleKey.User,
+					Relation:      c.TupleKey.Relation,
+					Object:        c.TupleKey.Object,
+				}
+			}
+			decs, err := localFGA.BatchCheck(r.Context(), authz.BatchCheckRequest{
+				AuthorizationModelID: req.AuthorizationModelID,
+				Checks:               items,
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			resMap := make(map[string]any, len(decs))
+			for _, d := range decs {
+				resMap[d.CorrelationID] = map[string]any{"allowed": d.Allowed}
+			}
+			w.Header().Set("Openfga-Authorization-Model-Id", modelID)
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": resMap})
+
+		case prefix + "/list-objects":
+			var req struct {
+				AuthorizationModelID string `json:"authorization_model_id"`
+				Type                 string `json:"type"`
+				Relation             string `json:"relation"`
+				User                 string `json:"user"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			res, err := localFGA.ListObjects(r.Context(), authz.ListObjectsRequest{
+				User:                 req.User,
+				Relation:             req.Relation,
+				Type:                 req.Type,
+				AuthorizationModelID: req.AuthorizationModelID,
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Openfga-Authorization-Model-Id", modelID)
+			_ = json.NewEncoder(w).Encode(map[string]any{"objects": res.Objects})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
 func clearKnoteEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
@@ -866,6 +1149,14 @@ func clearKnoteEnv(t *testing.T) {
 		embeddingAPIKeyEnv,
 		embeddingTimeoutEnv,
 		embeddingBatchSizeEnv,
+		dataDirEnv,
+		dbURLEnv,
+		objectStoreEnv,
+		tenantIDEnv,
+		kbIDEnv,
+		orgIDEnv,
+		bootstrapAdminEnv,
+		readOnlyEnv,
 		authz.APITokenEnv,
 	} {
 		t.Setenv(name, "")

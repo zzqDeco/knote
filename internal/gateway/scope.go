@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,10 +24,23 @@ type ScopeProvider interface {
 }
 
 // RevocationPathResolver is optionally implemented by ScopeProvider (such as
-// *authorized.BundleEvidenceLoader) to expand workspace source file paths or
-// folder prefixes into serving resource IDs for revocation/retirement.
+// *authorized.BundleEvidenceLoader or *authorized.CatalogEvidenceLoader) to
+// expand workspace source file paths or folder prefixes into serving resource
+// IDs for revocation/retirement.
 type RevocationPathResolver interface {
 	ResolveRevocationTargets(ctx context.Context, sourcePaths []string) ([]protocol.ResourceID, error)
+}
+
+// RevocationSyncProvider is optionally implemented by ScopeProvider (such as
+// *authorized.CatalogEvidenceLoader) so online ScopeManager replicas can
+// auto-sync controlstore catalog revisions, ACL watermarks, and revocation
+// batches without requiring manual /v1/admin/refresh calls.
+type RevocationSyncProvider interface {
+	ListRevocationsSince(ctx context.Context, afterEpoch uint64) ([]authorized.CatalogRevocationEvent, uint64, error)
+}
+
+type activeResourceChecker interface {
+	ActiveResourceIDs(ctx context.Context, candidates []protocol.ResourceID) ([]protocol.ResourceID, error)
 }
 
 // ScopeManagerOptions configures the server-side authorization scope, revision,
@@ -37,6 +52,7 @@ type ScopeManagerOptions struct {
 	Cache                *authorized.QueryCache
 	ScopeProvider        ScopeProvider
 	Coordinator          StateCoordinator
+	AutoSyncScope        bool
 	Now                  func() time.Time
 }
 
@@ -72,13 +88,16 @@ type ScopeManager struct {
 	lifecycle     *authz.EpochRevocationLifecycle
 	scopeProvider ScopeProvider
 	coordinator   StateCoordinator
+	autoSyncScope bool
 	now           func() time.Time
 
-	scopeMu            sync.RWMutex
-	scope              authorized.ArtifactAuthorizationScope
-	retired            map[protocol.ResourceID]struct{}
-	appliedRevokeEpoch uint64
-	requestSeq         atomic.Uint64
+	scopeMu             sync.RWMutex
+	scope               authorized.ArtifactAuthorizationScope
+	retired             map[protocol.ResourceID]struct{}
+	controlRetired      map[protocol.ResourceID]struct{}
+	appliedRevokeEpoch  uint64
+	appliedControlEpoch uint64
+	requestSeq          atomic.Uint64
 }
 
 // NewScopeManager reads the initial selected bundle scope and initializes atomic
@@ -135,18 +154,21 @@ func NewScopeManager(ctx context.Context, opts ScopeManagerOptions) (*ScopeManag
 		return nil, fmt.Errorf("initialize revocation lifecycle: %w", err)
 	}
 	mgr := &ScopeManager{
-		storeID:            opts.StoreID,
-		modelID:            opts.AuthorizationModelID,
-		backendName:        opts.BackendName,
-		cache:              opts.Cache,
-		publisher:          publisher,
-		lifecycle:          lifecycle,
-		scopeProvider:      opts.ScopeProvider,
-		coordinator:        opts.Coordinator,
-		now:                opts.Now,
-		scope:              scope,
-		retired:            make(map[protocol.ResourceID]struct{}),
-		appliedRevokeEpoch: 1,
+		storeID:             opts.StoreID,
+		modelID:             opts.AuthorizationModelID,
+		backendName:         opts.BackendName,
+		cache:               opts.Cache,
+		publisher:           publisher,
+		lifecycle:           lifecycle,
+		scopeProvider:       opts.ScopeProvider,
+		coordinator:         opts.Coordinator,
+		autoSyncScope:       opts.AutoSyncScope,
+		now:                 opts.Now,
+		scope:               scope,
+		retired:             make(map[protocol.ResourceID]struct{}),
+		controlRetired:      make(map[protocol.ResourceID]struct{}),
+		appliedRevokeEpoch:  1,
+		appliedControlEpoch: parseControlEpoch(scope.ACLWatermark),
 	}
 	if opts.Coordinator != nil {
 		initialCluster := ClusterState{
@@ -174,6 +196,239 @@ func NewScopeManager(ctx context.Context, opts ScopeManagerOptions) (*ScopeManag
 	return mgr, nil
 }
 
+// SyncNow reconciles this replica's bound scope, query cache epoch, and
+// revocation lifecycle with the authoritative controlstore watermark when
+// AutoSyncScope is enabled. ProjectionVersion-only updates (such as adding a
+// brand-new document) advance in place without flushing the query cache;
+// ACLWatermark changes pull revocation events, invalidate affected resources,
+// rotate the query cache epoch, and publish a new AuthorizationRevision.
+func (m *ScopeManager) SyncNow(ctx context.Context) error {
+	if m == nil || !m.autoSyncScope {
+		return nil
+	}
+	if m.publisher == nil || m.lifecycle == nil || m.scopeProvider == nil || m.cache == nil || ctx == nil {
+		return fmt.Errorf("scope manager is unavailable")
+	}
+	liveScope, err := m.scopeProvider.CurrentAuthorizationScope(ctx)
+	if err != nil {
+		return err
+	}
+
+	m.scopeMu.RLock()
+	inSync := liveScope == m.scope
+	m.scopeMu.RUnlock()
+	if inSync {
+		return nil
+	}
+
+	m.scopeMu.Lock()
+	defer m.scopeMu.Unlock()
+
+	if liveScope == m.scope {
+		return nil
+	}
+	if liveScope.TenantID != m.scope.TenantID || liveScope.KnowledgeBaseID != m.scope.KnowledgeBaseID {
+		return fmt.Errorf("live scope %s/%s does not match bound %s/%s",
+			liveScope.TenantID, liveScope.KnowledgeBaseID, m.scope.TenantID, m.scope.KnowledgeBaseID)
+	}
+
+	// Case 1: Only ProjectionVersion changed (ACLWatermark unchanged).
+	// Keep existing QueryCache and revision epoch intact unless a previously
+	// deleted/retired resource ID was re-created at the same path.
+	if liveScope.ACLWatermark == m.scope.ACLWatermark {
+		regranted, err := m.detectRegrantedControlResourcesLocked(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if len(regranted) > 0 {
+			current, err := m.publisher.Current(ctx)
+			if err != nil {
+				return fmt.Errorf("read authorization revision: %w", err)
+			}
+			target := current
+			target.Epoch++
+			reservation, err := m.publisher.Reserve(ctx, current, target)
+			if err != nil {
+				return fmt.Errorf("reserve regrant revision: %w", err)
+			}
+			published := false
+			defer func() {
+				if !published {
+					m.publisher.Abort(reservation)
+				}
+			}()
+			transition := authz.RevocationTransition{
+				BaseRevision:       current,
+				TargetRevision:     target,
+				GrantedResourceIDs: regranted,
+			}
+			if err := m.lifecycle.Prepare(ctx, transition); err != nil {
+				return fmt.Errorf("prepare regrant transition: %w", err)
+			}
+			if err := m.lifecycle.Commit(ctx, transition); err != nil {
+				return fmt.Errorf("commit regrant transition: %w", err)
+			}
+			if _, err := m.cache.RotateEpoch(m.nowUTC()); err != nil {
+				return fmt.Errorf("rotate cache epoch during regrant: %w", err)
+			}
+			if err := m.publisher.Publish(ctx, reservation); err != nil {
+				return fmt.Errorf("publish regrant revision: %w", err)
+			}
+			published = true
+			for _, id := range regranted {
+				delete(m.controlRetired, id)
+			}
+		}
+		m.scope.ProjectionVersion = liveScope.ProjectionVersion
+		return nil
+	}
+
+	// Case 2: ACLWatermark changed (doc update/delete/move, ACL mutation, or revocation).
+	var (
+		allInvalidated      []protocol.ResourceID
+		retiredCandidates   []protocol.ResourceID
+		maxControlEpochSeen = parseControlEpoch(liveScope.ACLWatermark)
+	)
+	if revSync, ok := m.scopeProvider.(RevocationSyncProvider); ok {
+		events, currentEpoch, err := revSync.ListRevocationsSince(ctx, m.appliedControlEpoch)
+		if err != nil {
+			return fmt.Errorf("sync controlstore revocations: %w", err)
+		}
+		if currentEpoch > maxControlEpochSeen {
+			maxControlEpochSeen = currentEpoch
+		}
+		for _, ev := range events {
+			if ev.Epoch > maxControlEpochSeen {
+				maxControlEpochSeen = ev.Epoch
+			}
+			allInvalidated = append(allInvalidated, ev.ResourceIDs...)
+			if ev.Retired {
+				retiredCandidates = append(retiredCandidates, ev.ResourceIDs...)
+			}
+		}
+	}
+	allInvalidated = canonicalResourceIDs(allInvalidated)
+	retiredCandidates = canonicalResourceIDs(retiredCandidates)
+
+	// Exclude resources that are already active again (e.g. replica syncing across
+	// delete+recreate) from permanent retirement while still invalidating cache.
+	newlyRetired := retiredCandidates
+	if len(retiredCandidates) > 0 {
+		if checker, ok := m.scopeProvider.(activeResourceChecker); ok {
+			activeNow, err := checker.ActiveResourceIDs(ctx, retiredCandidates)
+			if err != nil {
+				return fmt.Errorf("check active retired candidates: %w", err)
+			}
+			if len(activeNow) > 0 {
+				activeSet := make(map[protocol.ResourceID]struct{}, len(activeNow))
+				for _, id := range activeNow {
+					activeSet[id] = struct{}{}
+				}
+				filtered := make([]protocol.ResourceID, 0, len(retiredCandidates))
+				for _, id := range retiredCandidates {
+					if _, active := activeSet[id]; !active {
+						filtered = append(filtered, id)
+					}
+				}
+				newlyRetired = filtered
+			}
+		}
+	}
+
+	retiredSet := make(map[protocol.ResourceID]struct{}, len(newlyRetired))
+	for _, id := range newlyRetired {
+		retiredSet[id] = struct{}{}
+	}
+	regranted, err := m.detectRegrantedControlResourcesLocked(ctx, retiredSet)
+	if err != nil {
+		return err
+	}
+
+	current, err := m.publisher.Current(ctx)
+	if err != nil {
+		return fmt.Errorf("read authorization revision: %w", err)
+	}
+	target := current
+	target.ACLWatermark = liveScope.ACLWatermark
+	target.Epoch++
+
+	reservation, err := m.publisher.Reserve(ctx, current, target)
+	if err != nil {
+		return fmt.Errorf("reserve synced authorization revision: %w", err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			m.publisher.Abort(reservation)
+		}
+	}()
+
+	now := m.nowUTC()
+	if len(newlyRetired) > 0 || len(regranted) > 0 {
+		transition := authz.RevocationTransition{
+			BaseRevision:       current,
+			TargetRevision:     target,
+			RetiredResourceIDs: newlyRetired,
+			GrantedResourceIDs: regranted,
+		}
+		if err := m.lifecycle.Prepare(ctx, transition); err != nil {
+			return fmt.Errorf("prepare synced revocation lifecycle: %w", err)
+		}
+		if err := m.lifecycle.Commit(ctx, transition); err != nil {
+			return fmt.Errorf("commit synced revocation lifecycle: %w", err)
+		}
+	}
+	for _, id := range allInvalidated {
+		if _, err := m.cache.InvalidateResource(id, now); err != nil {
+			return fmt.Errorf("invalidate synced resource cache: %w", err)
+		}
+	}
+	if _, err := m.cache.RotateEpoch(now); err != nil {
+		return fmt.Errorf("rotate cache epoch during auto-sync: %w", err)
+	}
+	if err := m.publisher.Publish(ctx, reservation); err != nil {
+		return fmt.Errorf("publish synced authorization revision: %w", err)
+	}
+	published = true
+
+	for _, id := range newlyRetired {
+		m.controlRetired[id] = struct{}{}
+	}
+	for _, id := range regranted {
+		delete(m.controlRetired, id)
+	}
+	m.scope = liveScope
+	if maxControlEpochSeen > m.appliedControlEpoch {
+		m.appliedControlEpoch = maxControlEpochSeen
+	}
+	return nil
+}
+
+func (m *ScopeManager) detectRegrantedControlResourcesLocked(
+	ctx context.Context,
+	exclude map[protocol.ResourceID]struct{},
+) ([]protocol.ResourceID, error) {
+	if len(m.controlRetired) == 0 {
+		return nil, nil
+	}
+	checker, ok := m.scopeProvider.(activeResourceChecker)
+	if !ok {
+		return nil, nil
+	}
+	candidates := make([]protocol.ResourceID, 0, len(m.controlRetired))
+	for id := range m.controlRetired {
+		if _, skip := exclude[id]; skip {
+			continue
+		}
+		candidates = append(candidates, id)
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i] < candidates[j] })
+	return checker.ActiveResourceIDs(ctx, candidates)
+}
+
 // BeginRequest constructs a fresh per-request AuthorizationContext strictly from
 // verified caller claims and the server-side bound bundle scope.
 func (m *ScopeManager) BeginRequest(
@@ -189,13 +444,30 @@ func (m *ScopeManager) BeginRequest(
 	if err := m.syncCluster(ctx); err != nil {
 		return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
 	}
+	if m.autoSyncScope {
+		if err := m.SyncNow(ctx); err != nil {
+			return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
+		}
+	}
 	liveScope, err := m.scopeProvider.CurrentAuthorizationScope(ctx)
 	if err != nil {
 		return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
 	}
 	bound := m.boundScope()
 	if liveScope != bound {
-		return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
+		if m.autoSyncScope {
+			if err := m.SyncNow(ctx); err != nil {
+				return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
+			}
+			liveScope, err = m.scopeProvider.CurrentAuthorizationScope(ctx)
+			if err != nil {
+				return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
+			}
+			bound = m.boundScope()
+		}
+		if liveScope != bound {
+			return protocol.AuthorizationContext{}, authz.AuthorizationRevision{}, authorized.ErrProtectedContentUnavailable
+		}
 	}
 	rev, err := m.publisher.Current(ctx)
 	if err != nil || rev.StoreID != m.storeID || rev.AuthorizationModelID != m.modelID || rev.ACLWatermark != bound.ACLWatermark {
@@ -235,7 +507,17 @@ func (m *ScopeManager) FinishRequest(
 		return authorized.ErrProtectedContentUnavailable
 	}
 	liveScope, err := m.scopeProvider.CurrentAuthorizationScope(ctx)
-	if err != nil || liveScope != m.boundScope() {
+	if err != nil {
+		return authorized.ErrProtectedContentUnavailable
+	}
+	bound := m.boundScope()
+	if m.autoSyncScope {
+		if liveScope.TenantID != bound.TenantID ||
+			liveScope.KnowledgeBaseID != bound.KnowledgeBaseID ||
+			liveScope.ACLWatermark != bound.ACLWatermark {
+			return authorized.ErrProtectedContentUnavailable
+		}
+	} else if liveScope != bound {
 		return authorized.ErrProtectedContentUnavailable
 	}
 	current, err := m.publisher.Current(ctx)
@@ -468,6 +750,11 @@ func (m *ScopeManager) Status(ctx context.Context) (ScopeStatus, error) {
 	if err := m.syncCluster(ctx); err != nil {
 		return ScopeStatus{}, fmt.Errorf("sync cluster state: %w", err)
 	}
+	if m.autoSyncScope {
+		if err := m.SyncNow(ctx); err != nil {
+			return ScopeStatus{}, fmt.Errorf("auto-sync scope: %w", err)
+		}
+	}
 	liveScope, liveErr := m.scopeProvider.CurrentAuthorizationScope(ctx)
 	bound := m.boundScope()
 	rev, err := m.publisher.Current(ctx)
@@ -619,6 +906,18 @@ func (m *ScopeManager) nowUTC() time.Time {
 		return time.Now().UTC()
 	}
 	return now
+}
+
+func parseControlEpoch(aclWatermark string) uint64 {
+	raw, ok := strings.CutPrefix(strings.TrimSpace(aclWatermark), "acl_")
+	if !ok || raw == "" {
+		return 0
+	}
+	val, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return val
 }
 
 func canonicalResourceIDs(resourceIDs []protocol.ResourceID) []protocol.ResourceID {

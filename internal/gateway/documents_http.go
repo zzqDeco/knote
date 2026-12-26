@@ -1,0 +1,299 @@
+package gateway
+
+import (
+	"errors"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/zzqDeco/knote/internal/knowledge/authorized"
+)
+
+type requestGuardFunc func(w http.ResponseWriter, r *http.Request, route string) (claims PrincipalClaims, release func(), ok bool)
+
+func registerDocumentRoutes(
+	mux *http.ServeMux,
+	cfg ServerConfig,
+	maxBody int64,
+	observeRoute func(route string, next http.HandlerFunc) http.HandlerFunc,
+	guard requestGuardFunc,
+) {
+	mux.HandleFunc("/v1/documents", observeRoute("/v1/documents", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		claims, release, ok := guard(w, r, "/v1/documents")
+		if !ok {
+			return
+		}
+		defer release()
+
+		prefix := r.URL.Query().Get("prefix")
+		res, err := cfg.Documents.ListDocuments(r.Context(), claims.PrincipalID, prefix)
+		if err != nil {
+			writeDocumentReadError(w, err)
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/v1/documents:move", observeRoute("/v1/documents:move", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		claims, release, ok := guard(w, r, "/v1/documents:move")
+		if !ok {
+			return
+		}
+		defer release()
+
+		if cfg.ReadOnly {
+			writeJSONError(w, http.StatusForbidden, "read_only")
+			return
+		}
+		if !isJSONContentType(r.Header.Get("Content-Type")) {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+			return
+		}
+		body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
+		if status != 0 {
+			writeJSONError(w, status, errMsg)
+			return
+		}
+		var req struct {
+			FromPath string `json:"from_path"`
+			ToPath   string `json:"to_path"`
+			IfMatch  string `json:"if_match,omitempty"`
+		}
+		if err := decodeStrictJSON(body, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		ifMatch := strings.TrimSpace(req.IfMatch)
+		if ifMatch == "" {
+			ifMatch = parseIfMatchHeader(r.Header.Get("If-Match"))
+		}
+		res, err := cfg.Documents.MoveDocument(r.Context(), claims.PrincipalID, req.FromPath, req.ToPath, ifMatch)
+		if err != nil {
+			writeDocumentWriteError(w, err)
+			return
+		}
+		_ = cfg.Scope.SyncNow(r.Context())
+		w.Header().Set("ETag", res.ETag)
+		writeJSONResponse(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/v1/documents/", observeRoute("/v1/documents/{path}", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodPut, http.MethodDelete:
+		default:
+			w.Header().Set("Allow", "GET, PUT, DELETE")
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		claims, release, ok := guard(w, r, "/v1/documents/{path}")
+		if !ok {
+			return
+		}
+		defer release()
+
+		docPath := strings.TrimPrefix(r.URL.Path, "/v1/documents/")
+		if strings.TrimSpace(docPath) == "" {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+
+		switch r.Method {
+		case http.MethodGet:
+			handleHTTPGetDocument(w, r, cfg, claims, docPath)
+		case http.MethodPut:
+			handleHTTPPutDocument(w, r, cfg, maxBody, claims, docPath)
+		case http.MethodDelete:
+			handleHTTPDeleteDocument(w, r, cfg, claims, docPath)
+		}
+	}))
+}
+
+func handleHTTPGetDocument(
+	w http.ResponseWriter,
+	r *http.Request,
+	cfg ServerConfig,
+	claims PrincipalClaims,
+	docPath string,
+) {
+	q := r.URL.Query()
+	heading := q.Get("heading")
+	startLine, err := parseOptionalPositiveInt(q.Get("start_line"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	endLine, err := parseOptionalPositiveInt(q.Get("end_line"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	res, err := cfg.Documents.ReadDocument(r.Context(), claims.PrincipalID, authorized.ReadDocumentRequest{
+		Path:      docPath,
+		Heading:   heading,
+		StartLine: startLine,
+		EndLine:   endLine,
+	})
+	if err != nil {
+		writeDocumentReadError(w, err)
+		return
+	}
+	w.Header().Set("ETag", res.ETag)
+	writeJSONResponse(w, http.StatusOK, res)
+}
+
+func handleHTTPPutDocument(
+	w http.ResponseWriter,
+	r *http.Request,
+	cfg ServerConfig,
+	maxBody int64,
+	claims PrincipalClaims,
+	docPath string,
+) {
+	if cfg.ReadOnly {
+		writeJSONError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	contentType := r.Header.Get("Content-Type")
+	isJSON := isJSONContentType(contentType)
+	isText := isMarkdownOrPlainContentType(contentType)
+	if !isJSON && !isText {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+		return
+	}
+
+	body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
+	if status != 0 {
+		writeJSONError(w, status, errMsg)
+		return
+	}
+
+	var putReq authorized.PutDocumentRequest
+	putReq.Path = docPath
+	if isJSON {
+		var payload struct {
+			Content    string `json:"content"`
+			IfMatch    string `json:"if_match,omitempty"`
+			CreateOnly bool   `json:"create_only,omitempty"`
+		}
+		if err := decodeStrictJSON(body, &payload); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		putReq.Content = payload.Content
+		putReq.IfMatchETag = strings.TrimSpace(payload.IfMatch)
+		putReq.CreateOnly = payload.CreateOnly
+	} else {
+		putReq.Content = string(body)
+	}
+
+	if putReq.IfMatchETag == "" {
+		putReq.IfMatchETag = parseIfMatchHeader(r.Header.Get("If-Match"))
+	}
+	if strings.TrimSpace(r.Header.Get("If-None-Match")) == "*" {
+		putReq.CreateOnly = true
+	}
+
+	res, err := cfg.Documents.PutDocument(r.Context(), claims.PrincipalID, putReq)
+	if err != nil {
+		writeDocumentWriteError(w, err)
+		return
+	}
+	_ = cfg.Scope.SyncNow(r.Context())
+	w.Header().Set("ETag", res.ETag)
+	code := http.StatusOK
+	if res.Created {
+		code = http.StatusCreated
+	}
+	writeJSONResponse(w, code, res)
+}
+
+func handleHTTPDeleteDocument(
+	w http.ResponseWriter,
+	r *http.Request,
+	cfg ServerConfig,
+	claims PrincipalClaims,
+	docPath string,
+) {
+	if cfg.ReadOnly {
+		writeJSONError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	ifMatch := parseIfMatchHeader(r.Header.Get("If-Match"))
+	if ifMatch == "" {
+		ifMatch = strings.TrimSpace(r.URL.Query().Get("if_match"))
+	}
+	res, err := cfg.Documents.DeleteDocument(r.Context(), claims.PrincipalID, docPath, ifMatch)
+	if err != nil {
+		writeDocumentWriteError(w, err)
+		return
+	}
+	_ = cfg.Scope.SyncNow(r.Context())
+	writeJSONResponse(w, http.StatusOK, res)
+}
+
+func writeDocumentReadError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, authorized.ErrDocumentInvalidInput):
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+	case errors.Is(err, authorized.ErrProtectedContentUnavailable):
+		writeJSONError(w, http.StatusNotFound, "not_found")
+	default:
+		writeJSONError(w, http.StatusNotFound, "not_found")
+	}
+}
+
+func writeDocumentWriteError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, authorized.ErrReadOnlyInstance):
+		writeJSONError(w, http.StatusForbidden, "read_only")
+	case errors.Is(err, authorized.ErrDocumentConflict):
+		writeJSONError(w, http.StatusConflict, "conflict")
+	case errors.Is(err, authorized.ErrDocumentInvalidInput):
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+	case errors.Is(err, authorized.ErrProtectedContentUnavailable):
+		writeJSONError(w, http.StatusForbidden, "forbidden")
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "document_write_failed")
+	}
+}
+
+func parseIfMatchHeader(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimPrefix(trimmed, "W/")
+	trimmed = strings.Trim(trimmed, `"`)
+	return strings.TrimSpace(trimmed)
+}
+
+func parseOptionalPositiveInt(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil || v <= 0 {
+		return 0, errors.New("expected positive integer")
+	}
+	return v, nil
+}
+
+func isMarkdownOrPlainContentType(headerValue string) bool {
+	if strings.TrimSpace(headerValue) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(headerValue)
+	return err == nil && (mediaType == "text/markdown" || mediaType == "text/plain")
+}
