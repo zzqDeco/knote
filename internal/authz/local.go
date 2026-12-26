@@ -15,6 +15,8 @@ const (
 	relationUnscopedManager   = "unscoped_manager"
 	relationUnscopedReader    = "unscoped_reader"
 	relationUnscopedEditor    = "unscoped_editor"
+	relationScopedEditor      = "scoped_editor"
+	relationScopedViewer      = "scoped_viewer"
 	relationSourceReader      = "source_reader"
 	relationSourceEditor      = "source_editor"
 	relationSubjectReader     = "subject_reader"
@@ -717,24 +719,32 @@ func (a *LocalAuthorizer) evaluateKnowledgeBaseLocked(user, relation, object str
 			return manager, err
 		}
 		return a.evaluateLocked(user, relationInheritedManager, object, state)
+	case RelationCanManage:
+		return a.intersectOrganizationLocked(user, relationUnscopedManager, object, state)
 	case relationUnscopedEditor:
-		editor, err := a.directLocked(user, RelationEditor, object, state)
-		if err != nil || editor {
-			return editor, err
-		}
-		return a.evaluateLocked(user, relationUnscopedManager, object, state)
+		return a.directLocked(user, RelationEditor, object, state)
 	case relationUnscopedReader:
 		viewer, err := a.directLocked(user, RelationViewer, object, state)
 		if err != nil || viewer {
 			return viewer, err
 		}
-		return a.evaluateLocked(user, relationUnscopedEditor, object, state)
-	case RelationCanManage:
-		return a.intersectOrganizationLocked(user, relationUnscopedManager, object, state)
-	case RelationCanEdit:
-		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
-	case RelationCanView:
+		return a.directLocked(user, RelationEditor, object, state)
+	case relationScopedEditor:
+		return a.intersectOrganizationLocked(user, RelationEditor, object, state)
+	case relationScopedViewer:
 		return a.intersectOrganizationLocked(user, relationUnscopedReader, object, state)
+	case RelationCanEdit:
+		manage, err := a.evaluateLocked(user, RelationCanManage, object, state)
+		if err != nil || manage {
+			return manage, err
+		}
+		return a.evaluateLocked(user, relationScopedEditor, object, state)
+	case RelationCanView:
+		manage, err := a.evaluateLocked(user, RelationCanManage, object, state)
+		if err != nil || manage {
+			return manage, err
+		}
+		return a.evaluateLocked(user, relationScopedViewer, object, state)
 	default:
 		return false, unsupportedRelation(TypeKnowledgeBase, relation)
 	}
@@ -754,48 +764,56 @@ func (a *LocalAuthorizer) evaluateScopedContainerLocked(user, relation, object, 
 		return a.directLocked(user, relation, object, state)
 	case relationInheritedManager:
 		return a.memberOfRelatedObjectsLocked(user, RelationParent, RelationCanManage, object, state)
-	case relationInheritedReader, relationInheritedEditor:
-		restricted, err := a.directLocked(user, RelationRestricted, object, state)
-		if err != nil || restricted {
-			return false, err
-		}
-		parentRelation := RelationCanView
-		if relation == relationInheritedEditor {
-			parentRelation = RelationCanEdit
-		}
-		return a.memberOfRelatedObjectsLocked(user, RelationParent, parentRelation, object, state)
 	case relationUnscopedManager:
 		manager, err := a.directLocked(user, RelationManager, object, state)
 		if err != nil || manager {
 			return manager, err
 		}
 		return a.evaluateLocked(user, relationInheritedManager, object, state)
+	case RelationCanManage:
+		return a.intersectOrganizationLocked(user, relationUnscopedManager, object, state)
+	case relationInheritedReader, relationInheritedEditor:
+		restricted, err := a.directLocked(user, RelationRestricted, object, state)
+		if err != nil || restricted {
+			return false, err
+		}
+		parentRelation := relationScopedViewer
+		if relation == relationInheritedEditor {
+			parentRelation = relationScopedEditor
+		}
+		return a.memberOfRelatedObjectsLocked(user, RelationParent, parentRelation, object, state)
 	case relationUnscopedEditor:
 		editor, err := a.directLocked(user, RelationEditor, object, state)
 		if err != nil || editor {
 			return editor, err
 		}
-		manager, err := a.evaluateLocked(user, relationUnscopedManager, object, state)
-		if err != nil || manager {
-			return manager, err
-		}
 		return a.evaluateLocked(user, relationInheritedEditor, object, state)
+	case relationScopedEditor:
+		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
 	case relationUnscopedReader:
 		viewer, err := a.directLocked(user, RelationViewer, object, state)
 		if err != nil || viewer {
 			return viewer, err
 		}
-		editor, err := a.evaluateLocked(user, relationUnscopedEditor, object, state)
+		editor, err := a.directLocked(user, RelationEditor, object, state)
 		if err != nil || editor {
 			return editor, err
 		}
 		return a.evaluateLocked(user, relationInheritedReader, object, state)
-	case RelationCanManage:
-		return a.intersectOrganizationLocked(user, relationUnscopedManager, object, state)
-	case RelationCanEdit:
-		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
-	case RelationCanView:
+	case relationScopedViewer:
 		return a.intersectOrganizationLocked(user, relationUnscopedReader, object, state)
+	case RelationCanEdit:
+		manage, err := a.evaluateLocked(user, RelationCanManage, object, state)
+		if err != nil || manage {
+			return manage, err
+		}
+		return a.evaluateLocked(user, relationScopedEditor, object, state)
+	case RelationCanView:
+		manage, err := a.evaluateLocked(user, RelationCanManage, object, state)
+		if err != nil || manage {
+			return manage, err
+		}
+		return a.evaluateLocked(user, relationScopedViewer, object, state)
 	default:
 		return false, unsupportedRelation(objectType, relation)
 	}

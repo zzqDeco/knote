@@ -3,6 +3,7 @@ package authorized
 import (
 	"context"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -196,6 +197,7 @@ func (l *CatalogEvidenceLoader) Load(ctx context.Context, handles []protocol.Res
 		return nil, err
 	}
 
+	memoStore := newBatchMemoObjectStore(l.objects)
 	items := make([]protocol.EvidenceItem, len(handles))
 	for i, requested := range handles {
 		if requested.Versions.ACL != snap.watermark.ACLWatermark() {
@@ -206,7 +208,7 @@ func (l *CatalogEvidenceLoader) Load(ctx context.Context, handles []protocol.Res
 		if !ok || !bindingMatchesRequested(binding.handle, requested) {
 			return nil, fmt.Errorf("resource %s does not match active catalog handle", requested.ResourceID)
 		}
-		item, err := l.materializeItem(ctx, snap, binding, requested)
+		item, err := l.materializeItem(ctx, snap, memoStore, binding, requested)
 		if err != nil {
 			return nil, err
 		}
@@ -216,6 +218,48 @@ func (l *CatalogEvidenceLoader) Load(ctx context.Context, handles []protocol.Res
 		items[i] = item
 	}
 	return items, nil
+}
+
+// batchMemoObjectStore deduplicates SHA-256 verified GetBlob calls by
+// ContentDigest strictly within the lifetime of a single Load invocation.
+type batchMemoObjectStore struct {
+	inner objectstore.Store
+	blobs map[protocol.ContentDigest][]byte
+}
+
+func newBatchMemoObjectStore(inner objectstore.Store) *batchMemoObjectStore {
+	return &batchMemoObjectStore{
+		inner: inner,
+		blobs: make(map[protocol.ContentDigest][]byte),
+	}
+}
+
+func (s *batchMemoObjectStore) PutBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest, r io.Reader, size int64) (objectstore.BlobInfo, error) {
+	return s.inner.PutBlob(ctx, ns, digest, r, size)
+}
+
+func (s *batchMemoObjectStore) GetBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest) ([]byte, error) {
+	if ns == objectstore.NamespaceBlobs {
+		if cached, ok := s.blobs[digest]; ok {
+			return cached, nil
+		}
+	}
+	data, err := s.inner.GetBlob(ctx, ns, digest)
+	if err != nil {
+		return nil, err
+	}
+	if ns == objectstore.NamespaceBlobs {
+		s.blobs[digest] = data
+	}
+	return data, nil
+}
+
+func (s *batchMemoObjectStore) HeadBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest) (objectstore.BlobInfo, error) {
+	return s.inner.HeadBlob(ctx, ns, digest)
+}
+
+func (s *batchMemoObjectStore) DeleteBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest) error {
+	return s.inner.DeleteBlob(ctx, ns, digest)
 }
 
 // FilterHandlesByPathPrefix filters an already-authorized slice of resource
@@ -318,6 +362,7 @@ func (l *CatalogEvidenceLoader) ResolveRevocationTargets(
 func (l *CatalogEvidenceLoader) materializeItem(
 	ctx context.Context,
 	snap *catalogLoaderSnapshot,
+	objStore objectstore.Store,
 	binding catalogResourceBinding,
 	requested protocol.ResourceHandle,
 ) (protocol.EvidenceItem, error) {
@@ -348,7 +393,7 @@ func (l *CatalogEvidenceLoader) materializeItem(
 
 	verifyChunkSlice := func(ch controlstore.ChunkRecord) (string, error) {
 		slice, err := objectstore.SliceVerifiedBlob(
-			ctx, l.objects, objectstore.NamespaceBlobs, doc.ContentDigest,
+			ctx, objStore, objectstore.NamespaceBlobs, doc.ContentDigest,
 			int64(ch.Span[0]), int64(ch.Span[1]-ch.Span[0]),
 		)
 		if err != nil {
@@ -370,7 +415,7 @@ func (l *CatalogEvidenceLoader) materializeItem(
 
 	switch requested.Type {
 	case protocol.ResourceDocument:
-		raw, err := l.objects.GetBlob(ctx, objectstore.NamespaceBlobs, doc.ContentDigest)
+		raw, err := objStore.GetBlob(ctx, objectstore.NamespaceBlobs, doc.ContentDigest)
 		if err != nil {
 			return protocol.EvidenceItem{}, fmt.Errorf("verify document %s from objectstore: %w", doc.DocID, err)
 		}
@@ -402,7 +447,7 @@ func (l *CatalogEvidenceLoader) materializeItem(
 	case protocol.ResourceEntity:
 		if binding.isDocEntity {
 			// Verify the backing document blob is intact in objectstore.
-			if _, err := l.objects.GetBlob(ctx, objectstore.NamespaceBlobs, doc.ContentDigest); err != nil {
+			if _, err := objStore.GetBlob(ctx, objectstore.NamespaceBlobs, doc.ContentDigest); err != nil {
 				return protocol.EvidenceItem{}, fmt.Errorf("verify document entity %s blob: %w", doc.DocID, err)
 			}
 			title := strings.TrimSpace(doc.Title)

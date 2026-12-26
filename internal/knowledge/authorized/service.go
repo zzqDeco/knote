@@ -47,10 +47,15 @@ type Options struct {
 	ExpandLimit                int
 	MaxDiscoveryResources      int
 	EvidenceCacheTTL           time.Duration
-	DisableListObjectsPushdown bool
-	ListObjectsThreshold       int
-	Now                        func() time.Time
-	Telemetry                  telemetry.Sink
+	DisableListObjectsPushdown    bool
+	ListObjectsThreshold          int
+	// TraversalListObjectsThreshold enables OpenFGA StreamedListObjects pushdown
+	// during Claim traversal, final evidence gating, and cache revalidation when
+	// > 0 and unique objects of an eligible type (document, entity, claim) meet
+	// or exceed this threshold. Zero (default) preserves BatchCheck-only traversal.
+	TraversalListObjectsThreshold int
+	Now                           func() time.Time
+	Telemetry                     telemetry.Sink
 }
 
 type Service struct {
@@ -63,9 +68,10 @@ type Service struct {
 	evidenceLimit              int
 	maxDiscoveryResources      int
 	evidenceCacheTTL           time.Duration
-	disableListObjectsPushdown bool
-	listObjectsThreshold       int
-	traversal                  traversalConfig
+	disableListObjectsPushdown    bool
+	listObjectsThreshold          int
+	traversalListObjectsThreshold int
+	traversal                     traversalConfig
 	traversalDigest            traversalPlanDigest
 	now                        func() time.Time
 	telemetry                  telemetry.Sink
@@ -130,6 +136,9 @@ func New(options Options) (*Service, error) {
 	if options.ListObjectsThreshold < 0 {
 		return nil, fmt.Errorf("list_objects_threshold must be non-negative")
 	}
+	if options.TraversalListObjectsThreshold < 0 {
+		return nil, fmt.Errorf("traversal_list_objects_threshold must be non-negative")
+	}
 	listObjectsThreshold := options.ListObjectsThreshold
 	if listObjectsThreshold == 0 {
 		listObjectsThreshold = authz.MaxBatchChecks
@@ -154,9 +163,10 @@ func New(options Options) (*Service, error) {
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
 		maxDiscoveryResources:      maxDiscovery,
 		evidenceCacheTTL:           evidenceCacheTTL,
-		disableListObjectsPushdown: options.DisableListObjectsPushdown,
-		listObjectsThreshold:       listObjectsThreshold,
-		traversal:                  traversal, traversalDigest: traversalDigest,
+		disableListObjectsPushdown:    options.DisableListObjectsPushdown,
+		listObjectsThreshold:          listObjectsThreshold,
+		traversalListObjectsThreshold: options.TraversalListObjectsThreshold,
+		traversal:                     traversal, traversalDigest: traversalDigest,
 		now: options.Now, telemetry: options.Telemetry,
 	}, nil
 }
@@ -211,6 +221,7 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 				s.cache.deleteEvidenceIfRevision(cacheKey, snapshot.revision)
 				if budget != nil {
 					clear(budget.resources)
+					budget.clearPreLoadListSets()
 				}
 			} else if s.cache.containsInvalidatedSince(cacheEpoch, resourceIDs) {
 				s.cache.deleteEvidenceIfRevision(cacheKey, snapshot.revision)
@@ -225,6 +236,7 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 				s.cache.deleteEvidenceIfRevision(cacheKey, snapshot.revision)
 				if budget != nil {
 					clear(budget.resources)
+					budget.clearPreLoadListSets()
 				}
 			}
 		}
@@ -850,6 +862,9 @@ func (s *Service) authorizeDiscoveredTraversal(
 		if malformed {
 			budget.recordBatchCheckFailure()
 			continue
+		}
+		if s.traversalListObjectsThreshold > 0 && budget != nil {
+			budget.setPreLoadListSet(objType, allowedSet)
 		}
 		for _, authID := range partition.uniqueByType[objType] {
 			if _, ok := allowedSet[authID]; ok {

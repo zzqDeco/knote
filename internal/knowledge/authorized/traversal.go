@@ -266,6 +266,43 @@ type traversalBudget struct {
 	finalAllowed      int
 	hopDrops          []TraversalHopDrop
 	resources         map[protocol.ResourceID]protocol.ResourceHandle
+	preLoadMu         sync.RWMutex
+	preLoadListSets   map[string]map[string]struct{}
+}
+
+func (b *traversalBudget) preLoadListSet(objType string) (map[string]struct{}, bool) {
+	if b == nil {
+		return nil, false
+	}
+	b.preLoadMu.RLock()
+	set, ok := b.preLoadListSets[objType]
+	b.preLoadMu.RUnlock()
+	return set, ok
+}
+
+func (b *traversalBudget) setPreLoadListSet(objType string, set map[string]struct{}) {
+	if b == nil {
+		return
+	}
+	b.preLoadMu.Lock()
+	if b.preLoadListSets == nil {
+		b.preLoadListSets = make(map[string]map[string]struct{})
+	}
+	b.preLoadListSets[objType] = set
+	b.preLoadMu.Unlock()
+}
+
+func (b *traversalBudget) clearPreLoadListSets() {
+	if b == nil {
+		return
+	}
+	b.preLoadMu.Lock()
+	clear(b.preLoadListSets)
+	b.preLoadMu.Unlock()
+}
+
+func isPreLoadTraversalStage(stage string) bool {
+	return stage == "tr-start" || stage == "tr-claim" || stage == "tr-object"
 }
 
 func newTraversalBudget(
@@ -1085,6 +1122,9 @@ func (s *Service) checkTraversalResources(
 		seen[resource.AuthorizationID] = struct{}{}
 		objects = append(objects, resource.AuthorizationID)
 	}
+	if lister, ok := s.authorizer.(authz.ObjectLister); ok && !s.disableListObjectsPushdown && s.traversalListObjectsThreshold > 0 {
+		return s.checkTraversalObjectsWithListPushdown(ctx, lister, authorization, consistency, stage, objects, budget)
+	}
 	numChunks := (len(objects) + authz.MaxBatchChecks - 1) / authz.MaxBatchChecks
 	result := make(map[string]objectCheck, len(objects))
 	if s.traversal.batchCheckConcurrency <= 1 || numChunks <= 1 {
@@ -1199,6 +1239,241 @@ dispatchLoop:
 			return nil, err
 		}
 	}
+	return result, budget.check()
+}
+
+func (s *Service) checkTraversalObjectsWithListPushdown(
+	ctx context.Context,
+	lister authz.ObjectLister,
+	authorization protocol.AuthorizationContext,
+	consistency authz.Consistency,
+	stage string,
+	objects []string,
+	budget *traversalBudget,
+) (map[string]objectCheck, error) {
+	type indexedObject struct {
+		idx int
+		obj string
+	}
+	byType := make(map[string][]indexedObject)
+	var fallbackEntries []indexedObject
+
+	for idx, obj := range objects {
+		objType, eligible := listObjectsEligibleType(obj)
+		if !eligible {
+			fallbackEntries = append(fallbackEntries, indexedObject{idx: idx, obj: obj})
+			continue
+		}
+		byType[objType] = append(byType[objType], indexedObject{idx: idx, obj: obj})
+	}
+
+	result := make(map[string]objectCheck, len(objects))
+	isPreLoad := isPreLoadTraversalStage(stage)
+	var typesToFetch []string
+	for objType, entries := range byType {
+		if len(entries) < s.traversalListObjectsThreshold {
+			fallbackEntries = append(fallbackEntries, entries...)
+			continue
+		}
+		if isPreLoad {
+			if allowedSet, ok := budget.preLoadListSet(objType); ok {
+				for _, e := range entries {
+					_, allowed := allowedSet[e.obj]
+					if !allowed {
+						budget.recordPolicyDenial()
+					}
+					result[e.obj] = objectCheck{
+						correlationID: deterministicCorrelationID(stage, e.idx, e.obj),
+						allowed:       allowed,
+					}
+				}
+				continue
+			}
+		}
+		typesToFetch = append(typesToFetch, objType)
+	}
+	sort.Strings(typesToFetch)
+
+	if len(typesToFetch) > 0 {
+		for range typesToFetch {
+			if err := budget.reserveBatchCheck(); err != nil {
+				return nil, err
+			}
+		}
+		type listOutcome struct {
+			elapsed time.Duration
+			listed  authz.ListObjectsResult
+			err     error
+		}
+		outcomes := make([]listOutcome, len(typesToFetch))
+		concurrency := s.traversal.batchCheckConcurrency
+		if concurrency <= 0 {
+			concurrency = 1
+		}
+		if concurrency == 1 || len(typesToFetch) == 1 {
+			for i, objType := range typesToFetch {
+				if err := budget.check(); err != nil {
+					return nil, err
+				}
+				startedAt := budget.now().UTC()
+				listed, callErr := lister.ListObjects(ctx, authz.ListObjectsRequest{
+					User:                 "user:" + authorization.PrincipalID,
+					Relation:             authz.RelationCanView,
+					Type:                 objType,
+					AuthorizationModelID: authorization.AuthorizationModelID,
+					Consistency:          consistency,
+					MaxObjects:           authz.DefaultMaxListObjects,
+				})
+				outcomes[i] = listOutcome{
+					elapsed: budget.now().UTC().Sub(startedAt),
+					listed:  listed,
+					err:     callErr,
+				}
+			}
+		} else {
+			now := budget.now
+			sem := make(chan struct{}, concurrency)
+			var wg sync.WaitGroup
+			var dispatchErr error
+		listDispatchLoop:
+			for i, objType := range typesToFetch {
+				if err := budget.check(); err != nil {
+					dispatchErr = err
+					break
+				}
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					dispatchErr = ctx.Err()
+					break listDispatchLoop
+				case <-budget.context.Done():
+					dispatchErr = budget.check()
+					break listDispatchLoop
+				}
+				wg.Add(1)
+				go func(idx int, t string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					startedAt := now().UTC()
+					listed, callErr := lister.ListObjects(ctx, authz.ListObjectsRequest{
+						User:                 "user:" + authorization.PrincipalID,
+						Relation:             authz.RelationCanView,
+						Type:                 t,
+						AuthorizationModelID: authorization.AuthorizationModelID,
+						Consistency:          consistency,
+						MaxObjects:           authz.DefaultMaxListObjects,
+					})
+					outcomes[idx] = listOutcome{
+						elapsed: now().UTC().Sub(startedAt),
+						listed:  listed,
+						err:     callErr,
+					}
+				}(i, objType)
+			}
+			wg.Wait()
+			if dispatchErr != nil {
+				if err := budget.check(); err != nil {
+					return nil, err
+				}
+				return nil, dispatchErr
+			}
+		}
+
+		for i, objType := range typesToFetch {
+			outcome := outcomes[i]
+			budget.recordBatchCheck(outcome.elapsed)
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
+			if errors.Is(outcome.err, authz.ErrUnsupported) || (outcome.err == nil && outcome.listed.Truncated) {
+				fallbackEntries = append(fallbackEntries, byType[objType]...)
+				continue
+			}
+			if outcome.err != nil {
+				if errors.Is(outcome.err, authz.ErrInvalidRequest) || errors.Is(outcome.err, authz.ErrModelMismatch) {
+					return nil, errInvalidTraversalResponse
+				}
+				budget.recordBatchCheckFailure()
+				continue
+			}
+			if outcome.listed.AuthorizationModelID != authorization.AuthorizationModelID {
+				budget.recordBatchCheckFailure()
+				continue
+			}
+			allowedSet := make(map[string]struct{}, len(outcome.listed.Objects))
+			prefix := objType + ":"
+			malformed := false
+			for _, obj := range outcome.listed.Objects {
+				if !strings.HasPrefix(obj, prefix) {
+					malformed = true
+					break
+				}
+				allowedSet[obj] = struct{}{}
+			}
+			if malformed {
+				budget.recordBatchCheckFailure()
+				continue
+			}
+			if isPreLoad {
+				budget.setPreLoadListSet(objType, allowedSet)
+			}
+			for _, e := range byType[objType] {
+				_, allowed := allowedSet[e.obj]
+				if !allowed {
+					budget.recordPolicyDenial()
+				}
+				result[e.obj] = objectCheck{
+					correlationID: deterministicCorrelationID(stage, e.idx, e.obj),
+					allowed:       allowed,
+				}
+			}
+		}
+	}
+
+	if len(fallbackEntries) > 0 {
+		sort.Slice(fallbackEntries, func(i, j int) bool { return fallbackEntries[i].idx < fallbackEntries[j].idx })
+		for start := 0; start < len(fallbackEntries); start += authz.MaxBatchChecks {
+			end := start + authz.MaxBatchChecks
+			if end > len(fallbackEntries) {
+				end = len(fallbackEntries)
+			}
+			if err := budget.reserveBatchCheck(); err != nil {
+				return nil, err
+			}
+			slice := fallbackEntries[start:end]
+			request := authz.BatchCheckRequest{
+				AuthorizationModelID: authorization.AuthorizationModelID,
+				Consistency:          consistency,
+				Checks:               make([]authz.BatchCheckItem, len(slice)),
+			}
+			expected := make(map[string]string, len(slice))
+			for i, e := range slice {
+				corrID := deterministicCorrelationID(stage, e.idx, e.obj)
+				request.Checks[i] = authz.BatchCheckItem{
+					CorrelationID: corrID,
+					User:          "user:" + authorization.PrincipalID,
+					Relation:      authz.RelationCanView,
+					Object:        e.obj,
+				}
+				expected[corrID] = e.obj
+			}
+			if err := request.Validate(); err != nil {
+				return nil, errInvalidTraversalResponse
+			}
+			startedAt := budget.now().UTC()
+			decisions, callErr := s.authorizer.BatchCheck(ctx, request)
+			budget.recordBatchCheckLatency(startedAt)
+			if err := budget.check(); err != nil {
+				return nil, err
+			}
+			if err := applyTraversalBatchChunkResult(
+				result, budget, authorization.AuthorizationModelID, expected, decisions, callErr,
+			); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	return result, budget.check()
 }
 

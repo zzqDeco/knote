@@ -389,6 +389,115 @@ func doPostJSON(t *testing.T, url, bearer, payload string) (int, string) {
 	return resp.StatusCode, string(data)
 }
 
+type dynamicScopeProvider struct {
+	mu    sync.RWMutex
+	scope authorized.ArtifactAuthorizationScope
+}
+
+func (p *dynamicScopeProvider) CurrentAuthorizationScope(context.Context) (authorized.ArtifactAuthorizationScope, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.scope, nil
+}
+
+func (p *dynamicScopeProvider) set(proj, acl string) {
+	p.mu.Lock()
+	p.scope.ProjectionVersion = proj
+	p.scope.ACLWatermark = acl
+	p.mu.Unlock()
+}
+
+func TestAutoSyncScopeWithFileCoordinatorSurvivesACLWatermarkAdvancesAndPropagatesRevoke(t *testing.T) {
+	ctx := context.Background()
+	statePath := filepath.Join(t.TempDir(), "cluster-autosync.json")
+	provider := &dynamicScopeProvider{
+		scope: authorized.ArtifactAuthorizationScope{
+			TenantID:          "acme",
+			KnowledgeBaseID:   "ProdKB",
+			ProjectionVersion: "prj_00000000000000000000000000000001",
+			ACLWatermark:      "acl_1",
+		},
+	}
+
+	newReplica := func() (*gateway.ScopeManager, gateway.StateCoordinator) {
+		coord, err := gateway.NewFileStateCoordinator(gateway.FileCoordinatorConfig{
+			Path:                 statePath,
+			StoreID:              testStoreID,
+			AuthorizationModelID: testModelID,
+			SyncInterval:         0,
+			UseExplicitInterval:  true,
+		})
+		if err != nil {
+			t.Fatalf("NewFileStateCoordinator: %v", err)
+		}
+		t.Cleanup(func() { _ = coord.Close() })
+		cache, err := authorized.NewQueryCache(32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := gateway.NewScopeManager(ctx, gateway.ScopeManagerOptions{
+			StoreID:              testStoreID,
+			AuthorizationModelID: testModelID,
+			BackendName:          hybrid.Mode,
+			Cache:                cache,
+			ScopeProvider:        provider,
+			Coordinator:          coord,
+			AutoSyncScope:        true,
+		})
+		if err != nil {
+			t.Fatalf("NewScopeManager: %v", err)
+		}
+		return mgr, coord
+	}
+
+	r1, _ := newReplica()
+	r2, _ := newReplica()
+	claims := gateway.PrincipalClaims{
+		PrincipalID:       "alice",
+		IdentityWatermark: "wm-alice",
+		SessionID:         "sess-1",
+		Consistency:       protocol.ConsistencyHigherConsistency,
+	}
+
+	// Advance controlstore watermark locally without updating coordinator state.
+	for _, step := range []struct{ proj, acl string }{
+		{"prj_00000000000000000000000000000010", "acl_5"},
+		{"prj_00000000000000000000000000000020", "acl_12"},
+	} {
+		provider.set(step.proj, step.acl)
+		auth1, rev1, err := r1.BeginRequest(ctx, claims)
+		if err != nil {
+			t.Fatalf("r1 BeginRequest after %s/%s failed: %v", step.proj, step.acl, err)
+		}
+		if auth1.ACLWatermark != step.acl || rev1.ACLWatermark != step.acl {
+			t.Fatalf("r1 watermark = %s/%s, want %s", auth1.ACLWatermark, rev1.ACLWatermark, step.acl)
+		}
+		auth2, rev2, err := r2.BeginRequest(ctx, claims)
+		if err != nil {
+			t.Fatalf("r2 BeginRequest after %s/%s failed: %v", step.proj, step.acl, err)
+		}
+		if auth2.ACLWatermark != step.acl || rev2.ACLWatermark != step.acl {
+			t.Fatalf("r2 watermark = %s/%s, want %s", auth2.ACLWatermark, rev2.ACLWatermark, step.acl)
+		}
+	}
+
+	// Revoke & retire a resource on Replica 1 -> Replica 2 enforces retirement while keeping acl_12.
+	retiredID := protocol.ResourceID("res_11111111111111111111111111111111")
+	if _, err := r1.Revoke(ctx, []protocol.ResourceID{retiredID}, true); err != nil {
+		t.Fatalf("r1 Revoke retire: %v", err)
+	}
+	auth2, rev2, err := r2.BeginRequest(ctx, claims)
+	if err != nil {
+		t.Fatalf("r2 BeginRequest after cluster revoke: %v", err)
+	}
+	if auth2.ACLWatermark != "acl_12" {
+		t.Fatalf("r2 ACLWatermark regressed to %s, want acl_12", auth2.ACLWatermark)
+	}
+	if err := r2.FinishRequest(ctx, rev2, []protocol.ResourceID{retiredID}); err == nil {
+		t.Fatalf("expected r2 FinishRequest to fail closed on retired resource %s", retiredID)
+	}
+}
+
 // inMemoryRESP2Server is a minimal in-process RESP2 TCP server supporting the
 // exact Redis command subset used by RedisStateCoordinator (AUTH, SELECT, PING,
 // GET, SET, WATCH, UNWATCH, MULTI, EXEC, INCR, PEXPIRE).

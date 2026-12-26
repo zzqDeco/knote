@@ -538,6 +538,11 @@ func (m *ScopeManager) RefreshScope(ctx context.Context) (ScopeStatus, error) {
 	if m == nil || m.publisher == nil || m.scopeProvider == nil || m.cache == nil || ctx == nil {
 		return ScopeStatus{}, fmt.Errorf("scope manager is unavailable")
 	}
+	if m.autoSyncScope {
+		if err := m.SyncNow(ctx); err != nil {
+			return ScopeStatus{}, fmt.Errorf("auto-sync scope: %w", err)
+		}
+	}
 	nextScope, err := m.scopeProvider.CurrentAuthorizationScope(ctx)
 	if err != nil {
 		return ScopeStatus{}, fmt.Errorf("read current authorization scope: %w", err)
@@ -785,12 +790,20 @@ func (m *ScopeManager) syncCluster(ctx context.Context) error {
 		return err
 	}
 	m.scopeMu.RLock()
-	upToDate := m.appliedRevokeEpoch == state.ClusterEpoch &&
-		m.scope.TenantID == state.TenantID &&
-		m.scope.KnowledgeBaseID == state.KnowledgeBaseID &&
-		m.scope.ProjectionVersion == state.ProjectionVersion &&
-		m.scope.ACLWatermark == state.ACLWatermark &&
-		len(state.RetiredResources) == len(m.retired)
+	var upToDate bool
+	if m.autoSyncScope {
+		upToDate = m.appliedRevokeEpoch == state.ClusterEpoch &&
+			m.scope.TenantID == state.TenantID &&
+			m.scope.KnowledgeBaseID == state.KnowledgeBaseID &&
+			len(state.RetiredResources) == len(m.retired)
+	} else {
+		upToDate = m.appliedRevokeEpoch == state.ClusterEpoch &&
+			m.scope.TenantID == state.TenantID &&
+			m.scope.KnowledgeBaseID == state.KnowledgeBaseID &&
+			m.scope.ProjectionVersion == state.ProjectionVersion &&
+			m.scope.ACLWatermark == state.ACLWatermark &&
+			len(state.RetiredResources) == len(m.retired)
+	}
 	m.scopeMu.RUnlock()
 	if upToDate {
 		return nil
@@ -808,13 +821,6 @@ func (m *ScopeManager) applyClusterStateLocked(ctx context.Context, state Cluste
 	if err := ensureClusterScopeMatch(state, m.storeID, m.modelID); err != nil {
 		return err
 	}
-	current, err := m.publisher.Current(ctx)
-	if err != nil {
-		return fmt.Errorf("read local authorization revision: %w", err)
-	}
-	if state.ClusterEpoch < current.Epoch {
-		return fmt.Errorf("cluster epoch %d regressed behind local epoch %d", state.ClusterEpoch, current.Epoch)
-	}
 
 	var newRetired []protocol.ResourceID
 	for _, id := range state.RetiredResources {
@@ -823,6 +829,83 @@ func (m *ScopeManager) applyClusterStateLocked(ctx context.Context, state Cluste
 		}
 	}
 	newRetired = canonicalResourceIDs(newRetired)
+
+	if m.autoSyncScope {
+		if state.TenantID != m.scope.TenantID || state.KnowledgeBaseID != m.scope.KnowledgeBaseID {
+			return fmt.Errorf("cluster scope %s/%s does not match bound %s/%s",
+				state.TenantID, state.KnowledgeBaseID, m.scope.TenantID, m.scope.KnowledgeBaseID)
+		}
+		if state.ClusterEpoch < m.appliedRevokeEpoch {
+			return fmt.Errorf("cluster epoch %d regressed behind applied cluster epoch %d", state.ClusterEpoch, m.appliedRevokeEpoch)
+		}
+		if state.ClusterEpoch == m.appliedRevokeEpoch {
+			if len(newRetired) > 0 {
+				return fmt.Errorf("cluster state diverged at epoch %d", state.ClusterEpoch)
+			}
+			return nil
+		}
+		current, err := m.publisher.Current(ctx)
+		if err != nil {
+			return fmt.Errorf("read local authorization revision: %w", err)
+		}
+		target := current
+		target.Epoch++
+
+		reservation, err := m.publisher.Reserve(ctx, current, target)
+		if err != nil {
+			return fmt.Errorf("reserve cluster authorization revision: %w", err)
+		}
+		published := false
+		defer func() {
+			if !published {
+				m.publisher.Abort(reservation)
+			}
+		}()
+
+		if len(newRetired) > 0 {
+			transition := authz.RevocationTransition{
+				BaseRevision:       current,
+				TargetRevision:     target,
+				RetiredResourceIDs: newRetired,
+			}
+			if err := m.lifecycle.Prepare(ctx, transition); err != nil {
+				return fmt.Errorf("prepare cluster resource retirement: %w", err)
+			}
+			if err := m.lifecycle.Commit(ctx, transition); err != nil {
+				return fmt.Errorf("commit cluster resource retirement: %w", err)
+			}
+		}
+		for _, batch := range state.RecentRevocations {
+			if batch.Epoch <= m.appliedRevokeEpoch {
+				continue
+			}
+			for _, id := range batch.ResourceIDs {
+				if _, err := m.cache.InvalidateResource(id, batch.UpdatedAt); err != nil {
+					return fmt.Errorf("invalidate cluster revoked resource: %w", err)
+				}
+			}
+		}
+		if _, err := m.cache.RotateEpoch(m.nowUTC()); err != nil {
+			return fmt.Errorf("rotate cache epoch during cluster sync: %w", err)
+		}
+		if err := m.publisher.Publish(ctx, reservation); err != nil {
+			return fmt.Errorf("publish cluster authorization revision: %w", err)
+		}
+		published = true
+		for _, id := range newRetired {
+			m.retired[id] = struct{}{}
+		}
+		m.appliedRevokeEpoch = state.ClusterEpoch
+		return nil
+	}
+
+	current, err := m.publisher.Current(ctx)
+	if err != nil {
+		return fmt.Errorf("read local authorization revision: %w", err)
+	}
+	if state.ClusterEpoch < current.Epoch {
+		return fmt.Errorf("cluster epoch %d regressed behind local epoch %d", state.ClusterEpoch, current.Epoch)
+	}
 
 	targetScope := authorized.ArtifactAuthorizationScope{
 		TenantID:          state.TenantID,
