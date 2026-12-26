@@ -1,0 +1,362 @@
+package controlstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/zzqDeco/knote/internal/authz"
+	"github.com/zzqDeco/knote/internal/protocol"
+)
+
+const (
+	contractStoreID = "01GAHCE4YVKPQEKZQHT2R89MQS"
+	contractModelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+)
+
+// RunStoreContractSuite exercises the full transactional, graph-resolution,
+// ETag CAS, ACL anti-lockout, revocation, changelog delta, and OpenFGA outbox
+// contract against any Store implementation (Memory, Embedded, Postgres).
+func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scope Scope) {
+	t.Helper()
+	ctx := context.Background()
+	store := newStore(t)
+	defer func() { _ = store.Close() }()
+
+	fga, err := authz.NewLocalAuthorizer(contractModelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain := func(t *testing.T) {
+		t.Helper()
+		for {
+			n, err := DrainFGAOutbox(ctx, store, contractStoreID, contractModelID, fga, 128)
+			if err != nil {
+				t.Fatalf("DrainFGAOutbox: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+
+	// 1. Ensure KB & bootstrap org admin + folder grants.
+	wm0, err := store.EnsureKnowledgeBase(ctx, scope)
+	if err != nil {
+		t.Fatalf("EnsureKnowledgeBase: %v", err)
+	}
+	if wm0.CatalogRevision < 1 || wm0.AuthzEpoch < 1 {
+		t.Fatalf("unexpected initial watermark: %+v", wm0)
+	}
+	drain(t)
+
+	orgObj := authz.TypeOrganization + ":" + scope.OrganizationID
+	kbObj := authz.TypeKnowledgeBase + ":" + scope.KnowledgeBaseID
+	wmACL, _, err := store.ApplyACLMutation(ctx, ACLMutationRequest{
+		Scope: scope,
+		Actor: "bootstrap",
+		Writes: []ACLGrant{
+			{ObjectRef: orgObj, Relation: authz.RelationAdmin, SubjectRef: "user:root"},
+			{ObjectRef: orgObj, Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: orgObj, Relation: authz.RelationMember, SubjectRef: "user:carol"},
+			{ObjectRef: kbObj, Relation: authz.RelationViewer, SubjectRef: "user:alice"},
+		},
+		PreventEmptyOrgAdmin: true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyACLMutation bootstrap: %v", err)
+	}
+	if wmACL.AuthzEpoch <= wm0.AuthzEpoch {
+		t.Fatalf("expected authz_epoch bump, got %d <= %d", wmACL.AuthzEpoch, wm0.AuthzEpoch)
+	}
+	drain(t)
+
+	// Removing the last org admin must fail with ErrLastAdmin.
+	if _, _, err := store.ApplyACLMutation(ctx, ACLMutationRequest{
+		Scope:                scope,
+		Actor:                "root",
+		Deletes:              []authz.Tuple{{User: "user:root", Relation: authz.RelationAdmin, Object: orgObj}},
+		PreventEmptyOrgAdmin: true,
+	}); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("removing last org admin err = %v, want ErrLastAdmin", err)
+	}
+
+	// Structural relation in ACL mutation must be rejected.
+	if _, _, err := store.ApplyACLMutation(ctx, ACLMutationRequest{
+		Scope: scope,
+		Actor: "root",
+		Writes: []ACLGrant{
+			{ObjectRef: kbObj, Relation: authz.RelationOrganization, SubjectRef: orgObj},
+		},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("structural relation in ACL err = %v, want ErrInvalidInput", err)
+	}
+
+	// Ensure restricted folder hr/ before any document exists.
+	hrFolder, hrTuples, _, err := store.EnsureFolder(ctx, scope, "hr")
+	if err != nil {
+		t.Fatalf("EnsureFolder(hr): %v", err)
+	}
+	if hrFolder.Depth != 1 || len(hrTuples) != 2 {
+		t.Fatalf("unexpected hr folder = %+v tuples=%+v", hrFolder, hrTuples)
+	}
+	if _, _, err := store.ApplyACLMutation(ctx, ACLMutationRequest{
+		Scope: scope,
+		Actor: "root",
+		Writes: []ACLGrant{
+			{ObjectRef: hrFolder.AuthzObject, Relation: authz.RelationRestricted, SubjectRef: "user:*"},
+			{ObjectRef: hrFolder.AuthzObject, Relation: authz.RelationViewer, SubjectRef: "user:carol"},
+		},
+	}); err != nil {
+		t.Fatalf("restrict hr folder: %v", err)
+	}
+	drain(t)
+
+	// 2. Out-of-order upload: payment-rfc.md links to [[ledger]] before ledger.md exists.
+	rfcBody := "---\ntitle: Payment RFC\n---\n# Settlement\n\nDepends on [[ledger]] for double-entry accounting.\n"
+	resRFC, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:         scope,
+		Path:          "eng/payment-rfc.md",
+		RawMarkdown:   rfcBody,
+		ContentDigest: protocol.NewContentDigest(rfcBody),
+		CreateOnly:    true,
+		UpdatedBy:     "alice",
+	})
+	if err != nil {
+		t.Fatalf("UpsertDocument payment-rfc: %v", err)
+	}
+	if len(resRFC.Document.CrossClaims) != 0 {
+		t.Fatalf("expected 0 resolved cross claims before ledger exists, got %+v", resRFC.Document.CrossClaims)
+	}
+	drain(t)
+
+	// CreateOnly conflict on duplicate path.
+	if _, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "eng/payment-rfc.md",
+		RawMarkdown: rfcBody,
+		CreateOnly:  true,
+		UpdatedBy:   "alice",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CreateOnly duplicate err = %v, want ErrConflict", err)
+	}
+
+	// Blank markdown and digest mismatch rejected fail-closed.
+	if _, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "eng/blank.md",
+		RawMarkdown: "   \n\t\n",
+		UpdatedBy:   "alice",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("blank doc err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:         scope,
+		Path:          "eng/bad-digest.md",
+		RawMarkdown:   "# Hello\n",
+		ContentDigest: protocol.NewContentDigest("# Other\n"),
+		UpdatedBy:     "alice",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("digest mismatch err = %v, want ErrInvalidInput", err)
+	}
+
+	// Upload eng/ledger.md -> payment-rfc.md's [[ledger]] must auto-resolve!
+	revBeforeLedger := resRFC.Watermark.CatalogRevision
+	ledgerBody := "# Double-Entry Ledger\n\nAtomic debit and credit invariants.\n"
+	resLedger, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:         scope,
+		Path:          "eng/ledger.md",
+		RawMarkdown:   ledgerBody,
+		ContentDigest: protocol.NewContentDigest(ledgerBody),
+		UpdatedBy:     "alice",
+	})
+	if err != nil {
+		t.Fatalf("UpsertDocument ledger: %v", err)
+	}
+	drain(t)
+
+	refreshedRFC, err := store.GetDocumentByPath(ctx, scope.TenantID, scope.KnowledgeBaseID, "eng/payment-rfc.md")
+	if err != nil {
+		t.Fatalf("GetDocumentByPath payment-rfc: %v", err)
+	}
+	if len(refreshedRFC.CrossClaims) != 1 || refreshedRFC.CrossClaims[0].TargetDocID != resLedger.Document.DocID {
+		t.Fatalf("expected auto-resolved cross claim to ledger, got %+v", refreshedRFC.CrossClaims)
+	}
+	crossClaimObj := authz.TypeClaim + ":" + string(refreshedRFC.CrossClaims[0].ClaimID)
+	dec, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:alice", Relation: authz.RelationCanView, Object: crossClaimObj, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expected alice can_view auto-resolved claim %s: allowed=%v err=%v", crossClaimObj, dec.Allowed, err)
+	}
+
+	// LoadCatalogDelta since revBeforeLedger must include BOTH ledger and refreshed payment-rfc!
+	delta, err := store.LoadCatalogDelta(ctx, scope.TenantID, scope.KnowledgeBaseID, revBeforeLedger)
+	if err != nil {
+		t.Fatalf("LoadCatalogDelta: %v", err)
+	}
+	if delta.FullReset || len(delta.UpsertedDocs) != 2 || len(delta.RemovedDocIDs) != 0 {
+		t.Fatalf("unexpected delta after ledger upsert: full=%v upserted=%d removed=%d",
+			delta.FullReset, len(delta.UpsertedDocs), len(delta.RemovedDocIDs))
+	}
+
+	// 3. Ambiguity test: uploading fin/ledger.md makes bare [[ledger]] ambiguous -> auto-unresolved!
+	finLedgerBody := "# Finance Ledger\n\nQuarterly book close.\n"
+	resFinLedger, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "fin/ledger.md",
+		RawMarkdown: finLedgerBody,
+		UpdatedBy:   "alice",
+	})
+	if err != nil {
+		t.Fatalf("UpsertDocument fin/ledger: %v", err)
+	}
+	drain(t)
+	// Note: eng/payment-rfc.md is in eng/, so Rule 1 (same directory eng/ledger.md) STILL resolves!
+	// Upload a neutral doc docs/overview.md with bare [[ledger]] to verify basename ambiguity!
+	overviewBody := "# Overview\n\nMentions bare [[ledger]] without directory.\n"
+	resOverview, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "docs/overview.md",
+		RawMarkdown: overviewBody,
+		UpdatedBy:   "alice",
+	})
+	if err != nil {
+		t.Fatalf("UpsertDocument docs/overview: %v", err)
+	}
+	if len(resOverview.Document.CrossClaims) != 0 {
+		t.Fatalf("expected 0 claims on ambiguous bare [[ledger]], got %+v", resOverview.Document.CrossClaims)
+	}
+	drain(t)
+
+	// Delete fin/ledger.md -> bare [[ledger]] becomes unique again -> docs/overview.md auto-resolves!
+	if _, err := store.DeleteDocument(ctx, scope, "fin/ledger.md", "wrong-etag", "alice"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("DeleteDocument wrong etag err = %v, want ErrConflict", err)
+	}
+	if _, err := store.DeleteDocument(ctx, scope, "fin/ledger.md", resFinLedger.Document.ETag, "alice"); err != nil {
+		t.Fatalf("DeleteDocument fin/ledger: %v", err)
+	}
+	drain(t)
+	refreshedOverview, err := store.GetDocumentByPath(ctx, scope.TenantID, scope.KnowledgeBaseID, "docs/overview.md")
+	if err != nil {
+		t.Fatalf("GetDocumentByPath overview: %v", err)
+	}
+	if len(refreshedOverview.CrossClaims) != 1 || refreshedOverview.CrossClaims[0].TargetDocID != resLedger.Document.DocID {
+		t.Fatalf("expected docs/overview.md [[ledger]] to auto-resolve after fin/ledger deletion, got %+v", refreshedOverview.CrossClaims)
+	}
+
+	// 4. Optimistic concurrency IfMatchETag on UpsertDocument.
+	if _, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "eng/ledger.md",
+		RawMarkdown: ledgerBody + "\nUpdate v2.\n",
+		IfMatchETag: "stale-etag",
+		UpdatedBy:   "alice",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale IfMatchETag err = %v, want ErrConflict", err)
+	}
+	ledgerBodyV2 := ledgerBody + "\nUpdate v2.\n"
+	resLedgerV2, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       scope,
+		Path:        "eng/ledger.md",
+		RawMarkdown: ledgerBodyV2,
+		IfMatchETag: resLedger.Document.ETag,
+		UpdatedBy:   "alice",
+	})
+	if err != nil {
+		t.Fatalf("valid IfMatchETag upsert: %v", err)
+	}
+	drain(t)
+
+	// 5. MoveDocument: move eng/ledger.md into restricted hr/ledger.md -> alice loses view on doc AND incoming claim!
+	resMoved, err := store.MoveDocument(
+		ctx, scope, "eng/ledger.md", "hr/ledger.md",
+		ledgerBodyV2, resLedgerV2.Document.ContentDigest, resLedgerV2.Document.ETag, "root",
+	)
+	if err != nil {
+		t.Fatalf("MoveDocument eng/ledger -> hr/ledger: %v", err)
+	}
+	drain(t)
+
+	// Old path gone, new path exists under restricted hr/.
+	if _, err := store.GetDocumentByPath(ctx, scope.TenantID, scope.KnowledgeBaseID, "eng/ledger.md"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old moved path err = %v, want ErrNotFound", err)
+	}
+	decAliceMoved, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:alice", Relation: authz.RelationCanView, Object: resMoved.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || decAliceMoved.Allowed {
+		t.Fatalf("expected alice denied on moved hr/ledger.md: allowed=%v err=%v", decAliceMoved.Allowed, err)
+	}
+	decCarolMoved, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:carol", Relation: authz.RelationCanView, Object: resMoved.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || !decCarolMoved.Allowed {
+		t.Fatalf("expected carol allowed on moved hr/ledger.md: allowed=%v err=%v", decCarolMoved.Allowed, err)
+	}
+	// Overview's [[ledger]] now resolves to hr/ledger.md; alice must be DENIED on that cross-doc claim!
+	overviewAfterMove, err := store.GetDocumentByPath(ctx, scope.TenantID, scope.KnowledgeBaseID, "docs/overview.md")
+	if err != nil {
+		t.Fatalf("GetDocumentByPath overview after move: %v", err)
+	}
+	if len(overviewAfterMove.CrossClaims) != 1 || overviewAfterMove.CrossClaims[0].TargetSourceKey != "sources/hr/ledger.md" {
+		t.Fatalf("expected overview claim retargeted to hr/ledger.md, got %+v", overviewAfterMove.CrossClaims)
+	}
+	movedClaimObj := authz.TypeClaim + ":" + string(overviewAfterMove.CrossClaims[0].ClaimID)
+	decAliceClaim, err := fga.Check(ctx, authz.CheckRequest{
+		User: "user:alice", Relation: authz.RelationCanView, Object: movedClaimObj, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || decAliceClaim.Allowed {
+		t.Fatalf("expected alice denied on cross-claim targeting restricted hr/ledger.md: allowed=%v err=%v", decAliceClaim.Allowed, err)
+	}
+
+	// 6. RecordRevocation with retire=true removes document from active snapshot and records revocation event.
+	epochBeforeRetire := resMoved.Watermark.AuthzEpoch
+	wmRetire, err := store.RecordRevocation(ctx, scope, []protocol.ResourceID{resMoved.Document.DocID}, true, "root")
+	if err != nil {
+		t.Fatalf("RecordRevocation retire: %v", err)
+	}
+	drain(t)
+	if _, err := store.GetDocumentByPath(ctx, scope.TenantID, scope.KnowledgeBaseID, "hr/ledger.md"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retired doc still returned as active: err=%v", err)
+	}
+	revs, wmAfterRev, err := store.ListRevocationsSince(ctx, scope.TenantID, scope.KnowledgeBaseID, epochBeforeRetire)
+	if err != nil || wmAfterRev.AuthzEpoch != wmRetire.AuthzEpoch || len(revs) == 0 || !revs[len(revs)-1].Retired {
+		t.Fatalf("ListRevocationsSince = (%+v, %+v, %v)", revs, wmAfterRev, err)
+	}
+
+	// 7. Concurrent writes to distinct paths serialize cleanly without gaps in catalog_revision.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p := fmt.Sprintf("eng/concurrent-%d.md", i)
+			_, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+				Scope:       scope,
+				Path:        p,
+				RawMarkdown: fmt.Sprintf("# Concurrent %d\n\nBody %d.\n", i, i),
+				UpdatedBy:   "alice",
+			})
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent upsert failed: %v", err)
+	}
+	docsList, err := store.ListDocuments(ctx, scope.TenantID, scope.KnowledgeBaseID, "eng")
+	if err != nil {
+		t.Fatalf("ListDocuments(eng): %v", err)
+	}
+	if len(docsList) != 9 { // payment-rfc.md + 8 concurrent docs
+		t.Fatalf("ListDocuments(eng) count = %d, want 9", len(docsList))
+	}
+}
