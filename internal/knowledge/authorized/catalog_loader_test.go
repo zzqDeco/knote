@@ -3,6 +3,7 @@ package authorized_test
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -299,5 +300,129 @@ func TestCatalogControlAndObjectStoreEndToEndAuthorizedLifecycle(t *testing.T) {
 	}
 	if _, err := loader.Load(ctx, []protocol.ResourceHandle{ledgerChunkHandle}); !errors.Is(err, objectstore.ErrDigestMismatch) {
 		t.Fatalf("loader.Load tampered blob err = %v, want objectstore.ErrDigestMismatch", err)
+	}
+}
+
+type countingObjectStore struct {
+	inner       objectstore.Store
+	getBlobHits int
+}
+
+func (c *countingObjectStore) PutBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest, r io.Reader, size int64) (objectstore.BlobInfo, error) {
+	return c.inner.PutBlob(ctx, ns, digest, r, size)
+}
+
+func (c *countingObjectStore) GetBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest) ([]byte, error) {
+	c.getBlobHits++
+	return c.inner.GetBlob(ctx, ns, digest)
+}
+
+func (c *countingObjectStore) HeadBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest) (objectstore.BlobInfo, error) {
+	return c.inner.HeadBlob(ctx, ns, digest)
+}
+
+func (c *countingObjectStore) DeleteBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest) error {
+	return c.inner.DeleteBlob(ctx, ns, digest)
+}
+
+func TestCatalogEvidenceLoaderDeduplicatesGetBlobPerBatchAndRechecksAcrossCalls(t *testing.T) {
+	ctx := context.Background()
+	scope := controlstore.Scope{TenantID: "tenant-memo", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+	control := controlstore.NewMemoryStore()
+	defer control.Close()
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	objDir := filepath.Join(t.TempDir(), "objects")
+	rawObj, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: objDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counting := &countingObjectStore{inner: rawObj}
+
+	body := "# Multi Chunk\n\n## Alpha\n\nAlpha content paragraph.\n\n## Beta\n\nBeta content paragraph.\n\n## Gamma\n\nGamma content paragraph.\n"
+	info, err := objectstore.PutBytes(ctx, rawObj, objectstore.NamespaceBlobs, []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mut, err := control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:         scope,
+		Path:          "eng/multi.md",
+		RawMarkdown:   body,
+		ContentDigest: info.Digest,
+		UpdatedBy:     "alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mut.Document.Chunks) < 3 {
+		t.Fatalf("expected >= 3 chunks, got %d", len(mut.Document.Chunks))
+	}
+
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         counting,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projVer := mut.Watermark.ProjectionVersion()
+	aclVer := mut.Watermark.ACLWatermark()
+	docHex := strings.TrimPrefix(string(mut.Document.ContentDigest), "sha256:")
+	srcVer := "src_" + docHex[:min(24, len(docHex))]
+
+	handles := make([]protocol.ResourceHandle, 3)
+	for i := 0; i < 3; i++ {
+		ch := mut.Document.Chunks[i]
+		chHex := strings.TrimPrefix(string(ch.ChunkDigest), "sha256:")
+		handles[i] = protocol.ResourceHandle{
+			ResourceID:              ch.ChunkID,
+			Type:                    protocol.ResourceChunk,
+			TenantID:                scope.TenantID,
+			KnowledgeBaseID:         scope.KnowledgeBaseID,
+			AuthorizationID:         mut.Document.AuthzObject,
+			AuthorizationResourceID: mut.Document.DocID,
+			ContentDigest:           ch.ChunkDigest,
+			Versions: protocol.ResourceVersions{
+				Source:     srcVer,
+				Content:    "content_" + chHex[:min(24, len(chHex))],
+				ACL:        aclVer,
+				Index:      projVer,
+				Graph:      projVer,
+				Projection: projVer,
+			},
+			ServingState: protocol.ServingActive,
+		}
+	}
+
+	// Single batch of 3 sibling chunks hits objectstore GetBlob exactly once.
+	items, err := loader.Load(ctx, handles)
+	if err != nil {
+		t.Fatalf("loader.Load batch: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("loaded %d items, want 3", len(items))
+	}
+	if counting.getBlobHits != 1 {
+		t.Fatalf("getBlobHits = %d, want 1 (per-batch deduplication)", counting.getBlobHits)
+	}
+
+	// Tampering before the next Load call MUST still be detected (no cross-call caching).
+	tamperedHex := strings.TrimPrefix(string(mut.Document.ContentDigest), "sha256:")
+	blobPath := filepath.Join(objDir, "blobs", "sha256", tamperedHex[:2], tamperedHex)
+	if err := os.Chmod(blobPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobPath, []byte("TAMPERED!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loader.Load(ctx, handles[:1]); !errors.Is(err, objectstore.ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch on tampered next Load, got %v", err)
+	}
+	if counting.getBlobHits != 2 {
+		t.Fatalf("getBlobHits after second Load = %d, want 2", counting.getBlobHits)
 	}
 }

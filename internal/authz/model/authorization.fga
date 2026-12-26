@@ -23,11 +23,12 @@ type knowledge_base
     define viewer: [user, group#member]
     define inherited_manager: can_manage from organization
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager
-    define unscoped_reader: viewer or unscoped_editor
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define unscoped_reader: viewer or editor
+    define scoped_editor: member from organization and editor
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 # Folder levels (depth 1..8) are stratified into a strictly acyclic DAG
 # (knowledge_base -> folder -> folder_d2 -> ... -> folder_d8 -> document) so
@@ -42,14 +43,16 @@ type folder
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type folder_d2
   relations
@@ -60,14 +63,16 @@ type folder_d2
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type folder_d3
   relations
@@ -78,14 +83,16 @@ type folder_d3
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type folder_d4
   relations
@@ -96,14 +103,16 @@ type folder_d4
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type folder_d5
   relations
@@ -114,14 +123,16 @@ type folder_d5
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type folder_d6
   relations
@@ -132,14 +143,16 @@ type folder_d6
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type folder_d7
   relations
@@ -150,14 +163,16 @@ type folder_d7
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type folder_d8
   relations
@@ -168,14 +183,16 @@ type folder_d8
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type document
   relations
@@ -186,14 +203,16 @@ type document
     define viewer: [user, group#member]
     define restricted: [user:*]
     define inherited_manager: can_manage from parent
-    define inherited_editor: can_edit from parent but not restricted
-    define inherited_reader: can_view from parent but not restricted
     define unscoped_manager: manager or inherited_manager
-    define unscoped_editor: editor or unscoped_manager or inherited_editor
-    define unscoped_reader: viewer or unscoped_editor or inherited_reader
     define can_manage: member from organization and unscoped_manager
-    define can_edit: member from organization and unscoped_editor
-    define can_view: member from organization and unscoped_reader
+    define inherited_editor: scoped_editor from parent but not restricted
+    define unscoped_editor: editor or inherited_editor
+    define scoped_editor: member from organization and unscoped_editor
+    define inherited_reader: scoped_viewer from parent but not restricted
+    define unscoped_reader: viewer or editor or inherited_reader
+    define scoped_viewer: member from organization and unscoped_reader
+    define can_edit: can_manage or scoped_editor
+    define can_view: can_manage or scoped_viewer
 
 type entity
   relations

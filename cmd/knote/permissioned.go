@@ -11,6 +11,7 @@ import (
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
+	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -69,8 +70,12 @@ func productionTraversalConfig() authorized.TraversalConfig {
 		},
 		Direction: protocol.TraversalOutbound,
 		Limits: protocol.TraversalLimits{
-			MaxDepth: 3, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
-			MaxTotalResources: 10_000, MaxBatchChecks: 512, MaxWallClockMillis: 15_000,
+			MaxDepth:            3,
+			MaxFrontierWidth:    primitive.MaxPrimitiveItems,
+			MaxCandidatesPerHop: primitive.MaxPrimitiveItems,
+			MaxTotalResources:   10_000,
+			MaxBatchChecks:      512,
+			MaxWallClockMillis:  15_000,
 		},
 	}
 }

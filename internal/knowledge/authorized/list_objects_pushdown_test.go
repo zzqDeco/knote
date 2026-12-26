@@ -418,3 +418,149 @@ func TestListObjectsPushdownDirectNonTraversalMode(t *testing.T) {
 		t.Fatalf("unexpected direct evidence items: %+v", res.Evidence.Items)
 	}
 }
+
+type revokingLoadWrapper struct {
+	inner  EvidenceLoader
+	onLoad func()
+}
+
+func (l *revokingLoadWrapper) Load(ctx context.Context, handles []protocol.ResourceHandle) ([]protocol.EvidenceItem, error) {
+	items, err := l.inner.Load(ctx, handles)
+	if err == nil && l.onLoad != nil {
+		fn := l.onLoad
+		l.onLoad = nil
+		fn()
+	}
+	return items, err
+}
+
+func TestTraversalListObjectsPushdownParityLiveFinalGateAndFallback(t *testing.T) {
+	t.Run("exact parity with zero BatchCheck RPCs", func(t *testing.T) {
+		const totalEntities = 120
+		const allowedCount = 40
+		backendPD, loaderPD, localAuthz, _, _, _ := buildPushdownFixture(t, totalEntities, allowedCount)
+		backendBC, loaderBC, _, _, _, _ := buildPushdownFixture(t, totalEntities, allowedCount)
+
+		spyPD := &spyListObjectsAuthorizer{delegate: localAuthz}
+		svcPD, err := New(Options{
+			Backend:                       backendPD,
+			Authorizer:                    spyPD,
+			Loader:                        loaderPD,
+			RetrieveLimit:                 20,
+			EvidenceLimit:                 8,
+			Traversal:                     pushdownTestTraversalConfig(),
+			TraversalListObjectsThreshold: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		spyBC := &spyListObjectsAuthorizer{delegate: localAuthz}
+		svcBC, err := New(Options{
+			Backend:                    backendBC,
+			Authorizer:                 spyBC,
+			Loader:                     loaderBC,
+			RetrieveLimit:              20,
+			EvidenceLimit:              8,
+			Traversal:                  pushdownTestTraversalConfig(),
+			DisableListObjectsPushdown: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := protocol.QueryRequest{
+			Question:      "traversal list objects parity",
+			Authorization: queryTestAuthorization("alice", "req-tr-lo-parity"),
+		}
+		resPD, err := svcPD.RetrieveEvidence(context.Background(), req)
+		if err != nil {
+			t.Fatalf("pushdown RetrieveEvidence: %v", err)
+		}
+		resBC, err := svcBC.RetrieveEvidence(context.Background(), req)
+		if err != nil {
+			t.Fatalf("batch RetrieveEvidence: %v", err)
+		}
+
+		if spyPD.batchCheckCalls != 0 {
+			t.Fatalf("expected 0 BatchCheck RPCs with TraversalListObjectsThreshold=1, got %d", spyPD.batchCheckCalls)
+		}
+		if spyPD.listObjectCalls == 0 {
+			t.Fatalf("expected ListObjects calls, got 0")
+		}
+		if !reflect.DeepEqual(resPD.Evidence.Items, resBC.Evidence.Items) {
+			t.Fatalf("items diverged between pushdown and BatchCheck")
+		}
+		if !reflect.DeepEqual(resPD.Paths, resBC.Paths) {
+			t.Fatalf("paths diverged between pushdown and BatchCheck")
+		}
+		if !reflect.DeepEqual(resPD.Traversal.HopDrops, resBC.Traversal.HopDrops) {
+			t.Fatalf("hop drops diverged: pd=%+v bc=%+v", resPD.Traversal.HopDrops, resBC.Traversal.HopDrops)
+		}
+		if err := resPD.Evidence.ValidateFor(req.Authorization); err != nil {
+			t.Fatalf("pushdown EvidencePackage.ValidateFor: %v", err)
+		}
+	})
+
+	t.Run("mid-query revocation fails closed at live tr-final gate", func(t *testing.T) {
+		backend, baseLoader, localAuthz, _, _, _ := buildPushdownFixture(t, 120, 40)
+		doc := traversalTestResource(0x8003, protocol.ResourceDocument, "parent")
+		revokingLoader := &revokingLoadWrapper{
+			inner: baseLoader,
+			onLoad: func() {
+				_ = localAuthz.RemoveTuple(authz.Tuple{
+					User:     "user:alice",
+					Relation: authz.RelationViewer,
+					Object:   doc.AuthorizationID,
+				})
+			},
+		}
+		spy := &spyListObjectsAuthorizer{delegate: localAuthz}
+		svc, err := New(Options{
+			Backend:                       backend,
+			Authorizer:                    spy,
+			Loader:                        revokingLoader,
+			RetrieveLimit:                 20,
+			EvidenceLimit:                 8,
+			Traversal:                     pushdownTestTraversalConfig(),
+			TraversalListObjectsThreshold: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = svc.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+			Question:      "mid-query revoke",
+			Authorization: queryTestAuthorization("alice", "req-tr-lo-revoke"),
+		})
+		if !errors.Is(err, errNoEvidence) {
+			t.Fatalf("expected mid-query revocation to fail closed with errNoEvidence, got %v", err)
+		}
+	})
+
+	t.Run("falls back safely to BatchCheck when ListObjects is Truncated", func(t *testing.T) {
+		backend, loader, localAuthz, _, _, _ := buildPushdownFixture(t, 120, 40)
+		spy := &spyListObjectsAuthorizer{delegate: localAuthz, forceTruncated: true}
+		svc, err := New(Options{
+			Backend:                       backend,
+			Authorizer:                    spy,
+			Loader:                        loader,
+			RetrieveLimit:                 20,
+			EvidenceLimit:                 8,
+			Traversal:                     pushdownTestTraversalConfig(),
+			TraversalListObjectsThreshold: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := svc.RetrieveEvidence(context.Background(), protocol.QueryRequest{
+			Question:      "truncated traversal fallback",
+			Authorization: queryTestAuthorization("alice", "req-tr-lo-trunc"),
+		})
+		if err != nil {
+			t.Fatalf("truncated fallback failed: %v", err)
+		}
+		if spy.batchCheckCalls == 0 || len(res.Evidence.Items) != 1 {
+			t.Fatalf("expected BatchCheck fallback and 1 item, got batch=%d items=%d", spy.batchCheckCalls, len(res.Evidence.Items))
+		}
+	})
+}

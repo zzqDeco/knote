@@ -518,9 +518,10 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		Loader:           evidenceLoader,
 		Cache:            cache,
 		RetrieverVersion: permissionedRetrieverVersion,
-		RetrieveLimit:    20,
-		EvidenceLimit:    8,
-		Traversal:        productionTraversalConfig(),
+		RetrieveLimit:                 12,
+		EvidenceLimit:                 8,
+		TraversalListObjectsThreshold: 1,
+		Traversal:                     productionTraversalConfig(),
 		Telemetry:        telemetrySink,
 	})
 	if err != nil {

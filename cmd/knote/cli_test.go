@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -279,6 +280,169 @@ func TestServeOnlineDataDirBootstrapAdminAndReadOnly(t *testing.T) {
 	roPutResp.Body.Close()
 	if roPutResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("read-only PUT status=%d, want 403", roPutResp.StatusCode)
+	}
+}
+
+func TestServeOnlineMultiLinkCrossDocRetrievalWithinTraversalBudget(t *testing.T) {
+	clearKnoteEnv(t)
+
+	const (
+		storeID   = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID   = "01GAHCE4YVKPQEKZQHT2R89MQV"
+		jwtSecret = "knote-multilink-budget-test-secret-32-bytes"
+	)
+	localFGA, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fgaSrv := newInMemoryOpenFGAHTTPServer(t, storeID, modelID, localFGA)
+	defer fgaSrv.Close()
+
+	t.Setenv(openFGAEndpointEnv, fgaSrv.URL)
+	t.Setenv(openFGAStoreIDEnv, storeID)
+	t.Setenv(openFGAModelIDEnv, modelID)
+	t.Setenv(authz.APITokenEnv, "test-openfga-token")
+	t.Setenv(mcpJWTSecretEnv, jwtSecret)
+
+	dataDir := t.TempDir()
+	opts, code, err := parseServeFlags([]string{
+		"--data-dir", dataDir,
+		"--tenant", "acme-tenant",
+		"--kb", "EngKB",
+		"--org", "acme",
+		"--bootstrap-admin", "root",
+		"--rate-limit-rpm", "0",
+	}, io.Discard)
+	if err != nil || code != 0 {
+		t.Fatalf("parseServeFlags failed code=%d err=%v", code, err)
+	}
+	rt, err := buildServeRuntime(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+	srv := httptest.NewServer(rt.HTTPHandler)
+	defer srv.Close()
+
+	signTok := func(sub, wm string) string {
+		tok, err := gateway.SignHS256Token([]byte(jwtSecret), gateway.JWTClaims{
+			Subject:           sub,
+			IdentityWatermark: wm,
+			ExpiresAt:         time.Now().Add(time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	rootTok := signTok("root", "wm_root")
+	aliceTok := signTok("alice", "wm_alice")
+
+	doJSON := func(method, url, tok string, body any) (int, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rdr = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, url, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, out
+	}
+
+	if st, b := doJSON(http.MethodPost, srv.URL+"/v1/permissions", rootTok, map[string]any{
+		"target_type": "organization",
+		"target":      "acme",
+		"grants":      []map[string]string{{"relation": "member", "subject": "user:alice"}},
+	}); st != http.StatusOK {
+		t.Fatalf("grant org member status=%d body=%s", st, b)
+	}
+	if st, b := doJSON(http.MethodPost, srv.URL+"/v1/permissions", rootTok, map[string]any{
+		"target_type": "folder",
+		"target":      "eng",
+		"grants":      []map[string]string{{"relation": "editor", "subject": "user:alice"}},
+	}); st != http.StatusOK {
+		t.Fatalf("grant eng editor status=%d body=%s", st, b)
+	}
+	if st, b := doJSON(http.MethodPost, srv.URL+"/v1/permissions", rootTok, map[string]any{
+		"target_type": "folder",
+		"target":      "eng/secret",
+		"grants": []map[string]string{
+			{"relation": "restricted", "subject": "user:*"},
+			{"relation": "editor", "subject": "user:alice"},
+		},
+	}); st != http.StatusOK {
+		t.Fatalf("restrict eng/secret status=%d body=%s", st, b)
+	}
+
+	const count = 24
+	for i := 0; i < count; i++ {
+		nextA := (i + 1) % count
+		nextB := (i + 2) % count
+		content := fmt.Sprintf(
+			"---\ntitle: Service %02d\ndepends_on:\n  - eng/svc_%02d.md\n  - eng/svc_%02d.md\n---\n\n"+
+				"# Service %02d\n\nShared architecture note with SHARED_ARCH_BUDGET_TOKEN. Links [[svc_%02d]] and [[svc_%02d]].\n",
+			i, nextA, nextB, i, nextA, nextB,
+		)
+		if st, b := doJSON(http.MethodPut, fmt.Sprintf("%s/v1/documents/eng/svc_%02d.md", srv.URL, i), aliceTok, map[string]any{
+			"content":     content,
+			"create_only": true,
+		}); st != http.StatusCreated {
+			t.Fatalf("PUT svc_%02d.md status=%d body=%s", i, st, b)
+		}
+	}
+	if st, b := doJSON(http.MethodPut, srv.URL+"/v1/documents/eng/secret/note.md", aliceTok, map[string]any{
+		"content":     "# Secret Note\n\nSECRET_BUDGET_NEEDLE_42 and SHARED_ARCH_BUDGET_TOKEN.\n",
+		"create_only": true,
+	}); st != http.StatusCreated {
+		t.Fatalf("PUT secret note status=%d body=%s", st, b)
+	}
+
+	// Verify broad multi-link query with include_paths=true does not trip traversal budget.
+	for _, query := range []string{"SECRET_BUDGET_NEEDLE_42", "SHARED_ARCH_BUDGET_TOKEN"} {
+		st, raw := doJSON(http.MethodPost, srv.URL+"/mcp", aliceTok, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "knote_retrieve_evidence",
+				"arguments": map[string]any{
+					"query":         query,
+					"include_paths": true,
+				},
+			},
+		})
+		if st != http.StatusOK {
+			t.Fatalf("MCP retrieve %q HTTP %d: %s", query, st, raw)
+		}
+		var rpc struct {
+			Result struct {
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &rpc); err != nil {
+			t.Fatalf("decode MCP response: %v", err)
+		}
+		if rpc.Result.IsError {
+			t.Fatalf("MCP retrieve %q failed unexpectedly: %s", query, raw)
+		}
+		if query == "SECRET_BUDGET_NEEDLE_42" && !strings.Contains(string(raw), "SECRET_BUDGET_NEEDLE_42") {
+			t.Fatalf("MCP retrieve %q missing needle: %s", query, raw)
+		}
 	}
 }
 
