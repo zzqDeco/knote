@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 )
@@ -161,9 +160,6 @@ func TestLocalStoreValidationAndTempCleanup(t *testing.T) {
 }
 
 func TestLocalStoreSymlinkDefense(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation may require elevated privileges on Windows")
-	}
 	ctx := context.Background()
 	tmp := t.TempDir()
 	realRoot := filepath.Join(tmp, "real")
@@ -265,20 +261,18 @@ func TestOpenLocalDSNs(t *testing.T) {
 		t.Fatalf("GetBlob plain = (%q, %v)", got, err)
 	}
 
-	if runtime.GOOS != "windows" {
-		dir2 := filepath.Join(t.TempDir(), "uri")
-		s2, err := Open("file://" + dir2)
-		if err != nil {
-			t.Fatalf("Open(file://): %v", err)
-		}
-		info2, err := PutBytes(ctx, s2, NamespaceBlobs, []byte("uri-ok"))
-		if err != nil {
-			t.Fatalf("PutBytes uri: %v", err)
-		}
-		got2, err := s2.GetBlob(ctx, NamespaceBlobs, info2.Digest)
-		if err != nil || string(got2) != "uri-ok" {
-			t.Fatalf("GetBlob uri = (%q, %v)", got2, err)
-		}
+	dir2 := filepath.Join(t.TempDir(), "uri")
+	s2, err := Open("file://" + dir2)
+	if err != nil {
+		t.Fatalf("Open(file://): %v", err)
+	}
+	info2, err := PutBytes(ctx, s2, NamespaceBlobs, []byte("uri-ok"))
+	if err != nil {
+		t.Fatalf("PutBytes uri: %v", err)
+	}
+	got2, err := s2.GetBlob(ctx, NamespaceBlobs, info2.Digest)
+	if err != nil || string(got2) != "uri-ok" {
+		t.Fatalf("GetBlob uri = (%q, %v)", got2, err)
 	}
 
 	if _, err := Open("gcs://bucket"); !errors.Is(err, ErrInvalidConfig) {

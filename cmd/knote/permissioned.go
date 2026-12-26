@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -23,6 +24,7 @@ const (
 	openFGATimeoutEnv                = "KNOTE_OPENFGA_TIMEOUT"
 	openFGAConsistencyEnv            = "KNOTE_OPENFGA_CONSISTENCY"
 	permissionedTelemetryPathEnv     = "KNOTE_PERMISSIONED_TELEMETRY_PATH"
+	adminTokenEnv                    = "KNOTE_ADMIN_TOKEN"
 
 	permissionedBackendHybrid    = "hybrid"
 	permissionedQueryCacheSize   = 64
@@ -82,4 +84,46 @@ func permissionedFixturePrincipal() (string, error) {
 	default:
 		return "", fmt.Errorf("%s must be %q or %q in fake mode", permissionedPrincipalEnv, fixture.Alice, fixture.Bob)
 	}
+}
+
+func loadServeOpenFGAConfig() (authz.OpenFGAConfig, error) {
+	endpoint, err := requiredPermissionedEnv(openFGAEndpointEnv)
+	if err != nil {
+		return authz.OpenFGAConfig{}, err
+	}
+	storeID, err := requiredPermissionedEnv(openFGAStoreIDEnv)
+	if err != nil {
+		return authz.OpenFGAConfig{}, err
+	}
+	modelID, err := requiredPermissionedEnv(openFGAModelIDEnv)
+	if err != nil {
+		return authz.OpenFGAConfig{}, err
+	}
+	if _, err := requiredPermissionedEnv(authz.APITokenEnv); err != nil {
+		return authz.OpenFGAConfig{}, err
+	}
+	timeout := defaultOpenFGATimeout
+	if value := strings.TrimSpace(os.Getenv(openFGATimeoutEnv)); value != "" {
+		timeout, err = time.ParseDuration(value)
+		if err != nil || timeout <= 0 {
+			return authz.OpenFGAConfig{}, fmt.Errorf("%s must be a positive duration", openFGATimeoutEnv)
+		}
+	}
+	consistency := authz.ConsistencyHigherConsistency
+	if value := strings.TrimSpace(os.Getenv(openFGAConsistencyEnv)); value != "" {
+		switch value {
+		case string(authz.ConsistencyHigherConsistency):
+		case string(authz.ConsistencyMinimizeLatency):
+			consistency = authz.ConsistencyMinimizeLatency
+		default:
+			return authz.OpenFGAConfig{}, fmt.Errorf("%s has unsupported value %q", openFGAConsistencyEnv, value)
+		}
+	}
+	return authz.OpenFGAConfig{
+		Endpoint:             endpoint,
+		StoreID:              storeID,
+		AuthorizationModelID: modelID,
+		Timeout:              timeout,
+		Consistency:          consistency,
+	}, nil
 }

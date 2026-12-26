@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -477,4 +478,36 @@ func (s *LocalStore) DeleteBlob(ctx context.Context, ns Namespace, digest protoc
 		return fmt.Errorf("objectstore: remove blob %q: %w", fullPath, err)
 	}
 	return nil
+}
+
+func openBlobFile(path string) (*os.File, error) {
+	return os.Open(path)
+}
+
+func installBlobFileIfAbsent(source, destination string) (bool, error) {
+	if _, err := os.Lstat(destination); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := os.Rename(source, destination); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func replaceBlobFile(source, destination string) error {
+	return os.Rename(source, destination)
+}
+
+func syncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	directory, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
 }

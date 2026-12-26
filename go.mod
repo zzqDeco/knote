@@ -5,7 +5,6 @@ go 1.24.4
 require (
 	github.com/jackc/pgx/v5 v5.7.4
 	github.com/openfga/go-sdk v0.7.5
-	golang.org/x/sys v0.36.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

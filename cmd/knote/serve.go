@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 import (
@@ -27,8 +29,7 @@ const (
 	mcpJWKSURLEnv     = "KNOTE_MCP_JWKS_URL"
 	mcpJWTIssuerEnv   = "KNOTE_MCP_JWT_ISSUER"
 	mcpJWTAudienceEnv = "KNOTE_MCP_JWT_AUDIENCE"
-	adminTokenEnv          = "KNOTE_ADMIN_TOKEN"
-	adminAuditPathEnv      = "KNOTE_ADMIN_AUDIT_PATH"
+	adminAuditPathEnv = "KNOTE_ADMIN_AUDIT_PATH"
 	metricsTokenEnv        = "KNOTE_METRICS_TOKEN"
 	clusterStatePathEnv    = "KNOTE_CLUSTER_STATE_PATH"
 	clusterRedisURLEnv     = "KNOTE_CLUSTER_REDIS_URL"
@@ -467,46 +468,4 @@ func (w adminAuditFileWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
-}
-
-func loadServeOpenFGAConfig() (authz.OpenFGAConfig, error) {
-	endpoint, err := requiredPermissionedEnv(openFGAEndpointEnv)
-	if err != nil {
-		return authz.OpenFGAConfig{}, err
-	}
-	storeID, err := requiredPermissionedEnv(openFGAStoreIDEnv)
-	if err != nil {
-		return authz.OpenFGAConfig{}, err
-	}
-	modelID, err := requiredPermissionedEnv(openFGAModelIDEnv)
-	if err != nil {
-		return authz.OpenFGAConfig{}, err
-	}
-	if _, err := requiredPermissionedEnv(authz.APITokenEnv); err != nil {
-		return authz.OpenFGAConfig{}, err
-	}
-	timeout := defaultOpenFGATimeout
-	if value := strings.TrimSpace(os.Getenv(openFGATimeoutEnv)); value != "" {
-		timeout, err = time.ParseDuration(value)
-		if err != nil || timeout <= 0 {
-			return authz.OpenFGAConfig{}, fmt.Errorf("%s must be a positive duration", openFGATimeoutEnv)
-		}
-	}
-	consistency := authz.ConsistencyHigherConsistency
-	if value := strings.TrimSpace(os.Getenv(openFGAConsistencyEnv)); value != "" {
-		switch value {
-		case string(authz.ConsistencyHigherConsistency):
-		case string(authz.ConsistencyMinimizeLatency):
-			consistency = authz.ConsistencyMinimizeLatency
-		default:
-			return authz.OpenFGAConfig{}, fmt.Errorf("%s has unsupported value %q", openFGAConsistencyEnv, value)
-		}
-	}
-	return authz.OpenFGAConfig{
-		Endpoint:             endpoint,
-		StoreID:              storeID,
-		AuthorizationModelID: modelID,
-		Timeout:              timeout,
-		Consistency:          consistency,
-	}, nil
 }
