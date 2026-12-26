@@ -26,11 +26,20 @@ func TestGatewayPrometheusMetricsExpositionAndAntiLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loader, err := authorized.NewBundleEvidenceLoader(h.store)
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         h.control,
+		Objects:         h.objects,
+		TenantID:        h.scopeCfg.TenantID,
+		KnowledgeBaseID: h.scopeCfg.KnowledgeBaseID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := hybrid.New(hybrid.Options{Reader: h.store})
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           h.control,
+		TenantID:        h.scopeCfg.TenantID,
+		KnowledgeBaseID: h.scopeCfg.KnowledgeBaseID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

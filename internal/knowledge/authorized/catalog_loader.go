@@ -12,6 +12,15 @@ import (
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
+// ArtifactAuthorizationScope identifies the active tenant, knowledge base,
+// ACL watermark, and projection version bound to the serving catalog.
+type ArtifactAuthorizationScope struct {
+	TenantID          string
+	KnowledgeBaseID   string
+	ACLWatermark      string
+	ProjectionVersion string
+}
+
 // CatalogRevocationEvent describes one controlstore revocation or retirement
 // batch consumed by multi-replica gateway scope synchronization.
 type CatalogRevocationEvent struct {

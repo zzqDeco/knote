@@ -8,22 +8,33 @@ import (
 	"testing"
 )
 
-func TestDirectAgentPackageRemoved(t *testing.T) {
-	if _, err := os.Stat(filepath.Join(repoRoot(), "internal", "agent")); !os.IsNotExist(err) {
-		t.Fatalf("internal/agent should not exist in pure-Go knote, stat err=%v", err)
-	}
-}
-
-func TestTUIAndEinoRemoved(t *testing.T) {
+func TestLegacyOfflineAndPrototypeSurfacesRemoved(t *testing.T) {
 	for _, rel := range []string{
+		filepath.Join("internal", "agent"),
 		filepath.Join("internal", "tui"),
 		filepath.Join("internal", "runtime"),
-		filepath.Join("internal", "runtime", "eino"),
 		filepath.Join("internal", "eino"),
 		filepath.Join("tests", "eino_tools"),
+		filepath.Join("internal", "knowledge", "kag"),
+		"adapters",
+		filepath.Join("internal", "knowledge", "service.go"),
+		filepath.Join("internal", "authz", "reconciliation.go"),
+		filepath.Join("internal", "protocol", "protected_content.go"),
+		filepath.Join("internal", "protocol", "protected_query.go"),
+		filepath.Join("internal", "knowledge", "versioned"),
+		filepath.Join("internal", "repository"),
+		filepath.Join("internal", "repository", "local"),
+		filepath.Join("internal", "catalog"),
+		filepath.Join("internal", "knowledge", "authorized", "bundle_loader.go"),
+		filepath.Join("internal", "knowledge", "authorized", "derived_bundle_loader.go"),
+		filepath.Join("internal", "knowledge", "hybrid", "engine.go"),
+		filepath.Join("internal", "authz", "structural_projection.go"),
+		filepath.Join("internal", "authz", "acl_policy.go"),
+		filepath.Join("internal", "authz", "reconcile_state.go"),
+		filepath.Join("cmd", "knote", "acl.go"),
 	} {
 		if _, err := os.Stat(filepath.Join(repoRoot(), rel)); !os.IsNotExist(err) {
-			t.Fatalf("%s must remain removed in MCP-first pure-Go knote, stat err=%v", rel, err)
+			t.Fatalf("%s must remain removed in pure-online knote, stat err=%v", rel, err)
 		}
 	}
 
@@ -44,117 +55,38 @@ func TestTUIAndEinoRemoved(t *testing.T) {
 	}
 }
 
-func TestKAGAndAdaptersRemoved(t *testing.T) {
-	for _, rel := range []string{
-		filepath.Join("internal", "knowledge", "kag"),
-		filepath.Join("adapters", "kag"),
-		"adapters",
-	} {
-		if _, err := os.Stat(filepath.Join(repoRoot(), rel)); !os.IsNotExist(err) {
-			t.Fatalf("%s must remain removed in pure-Go knote, stat err=%v", rel, err)
-		}
-	}
-}
-
-func TestLegacyPrototypeSurfacesRemoved(t *testing.T) {
-	for _, rel := range []string{
-		filepath.Join("internal", "knowledge", "service.go"),
-		filepath.Join("internal", "catalog", "projection_store.go"),
-		filepath.Join("internal", "authz", "reconciliation.go"),
-		filepath.Join("internal", "protocol", "protected_content.go"),
-		filepath.Join("internal", "protocol", "protected_query.go"),
-	} {
-		if _, err := os.Stat(filepath.Join(repoRoot(), rel)); !os.IsNotExist(err) {
-			t.Fatalf("%s must remain removed in pure-Go knote, stat err=%v", rel, err)
-		}
-	}
-}
-
-func TestCatalogPackageIsPureInMemory(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/catalog")
-	cmd.Dir = repoRoot()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list catalog imports: %v", err)
-	}
-	for _, imp := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		imp = strings.TrimSpace(imp)
-		if imp == "" {
-			continue
-		}
-		if imp == "os" || imp == "syscall" ||
-			strings.HasPrefix(imp, "golang.org/x/sys") ||
-			strings.Contains(imp, "/internal/repository") {
-			t.Fatalf("internal/catalog must stay pure in-memory; forbidden import %q:\n%s", imp, out)
-		}
-	}
-}
-
-func TestVersionedKnowledgePackageImportBoundary(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/knowledge/versioned")
-	cmd.Dir = repoRoot()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list versioned knowledge imports: %v", err)
-	}
-	for _, forbidden := range []string{
-		"/internal/agent",
-		"/internal/runtime",
-		"/internal/tui",
-		"/internal/repository/" + "local",
-	} {
-		if strings.Contains(string(out), forbidden) {
-			t.Fatalf("versioned knowledge imports forbidden package %s:\n%s", forbidden, out)
-		}
-	}
-}
-
 func TestHybridKnowledgePackageImportBoundary(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/knowledge/hybrid")
-	cmd.Dir = repoRoot()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list hybrid imports: %v", err)
-	}
-	for _, forbidden := range []string{
+	assertPackageImportsForbid(t, "./internal/knowledge/hybrid", []string{
 		"/internal/tui",
 		"/internal/runtime",
 		"/internal/knowledge/" + "kag",
-		"/internal/repository/" + "local",
-	} {
-		if strings.Contains(string(out), forbidden) {
-			t.Fatalf("hybrid knowledge imports forbidden package %s:\n%s", forbidden, out)
-		}
-	}
+		"/internal/knowledge/" + "versioned",
+		"/internal/repository",
+		"/internal/catalog",
+	})
 }
 
 func TestGatewayPackageImportBoundary(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/gateway")
-	cmd.Dir = repoRoot()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list gateway imports: %v", err)
-	}
-	for _, forbidden := range []string{
+	assertPackageImportsForbid(t, "./internal/gateway", []string{
 		"/internal/tui",
 		"/internal/runtime",
 		"/internal/eino",
 		"/internal/knowledge/" + "kag",
-		"/internal/repository/" + "local",
-	} {
-		if strings.Contains(string(out), forbidden) {
-			t.Fatalf("gateway imports forbidden package %s:\n%s", forbidden, out)
-		}
-	}
+		"/internal/knowledge/" + "versioned",
+		"/internal/repository",
+		"/internal/catalog",
+	})
 }
 
 func TestAuthorizedKnowledgePackageImportBoundary(t *testing.T) {
 	forbidden := []string{
 		"/internal/knowledge/" + "kag",
+		"/internal/knowledge/" + "versioned",
 		"/internal/tui",
 		"/internal/runtime",
 		"/internal/eino",
-		"/internal/repository/" + "local",
+		"/internal/repository",
+		"/internal/catalog",
 	}
 	for _, pkg := range []string{"./internal/knowledge/authorized", "./internal/knowledge/authorized/fixture"} {
 		assertPackageImportsForbid(t, pkg, forbidden)
@@ -172,6 +104,7 @@ func TestPrimitiveKnowledgePackageImportBoundary(t *testing.T) {
 		"/internal/runtime",
 		"/internal/tui",
 		"/internal/repository",
+		"/internal/catalog",
 	})
 }
 
@@ -219,6 +152,7 @@ func TestControlStorePackageImportBoundary(t *testing.T) {
 		"/internal/gateway",
 		"/internal/knowledge",
 		"/internal/repository",
+		"/internal/catalog",
 		"/internal/objectstore",
 		"/internal/tui",
 		"/internal/runtime",

@@ -19,6 +19,10 @@ services:
   # development reaches OpenFGA over loopback while preserving knote's
   # non-loopback HTTPS enforcement. For remote OpenFGA clusters, remove
   # network_mode, publish port 8090 here, and pass an https:// endpoint.
+  #
+  # For production HA deployments, set:
+  #   KNOTE_DB_URL=postgres://user:pass@postgres:5432/knote?sslmode=verify-full
+  #   KNOTE_OBJECT_STORE=s3://my-bucket/knote?endpoint=https://...&region=...
   knote:
     build:
       context: .
@@ -28,17 +32,24 @@ services:
       openfga:
         condition: service_healthy
     volumes:
-      - ${KNOTE_WORKSPACE_DIR:-./workspace}:/workspace:ro
+      - ${KNOTE_DATA_DIR:-./data}:/data
     environment:
       KNOTE_OPENFGA_ENDPOINT: ${KNOTE_OPENFGA_ENDPOINT:-http://127.0.0.1:8080}
       KNOTE_OPENFGA_API_TOKEN: ${KNOTE_OPENFGA_API_TOKEN:-dev-openfga-token}
       KNOTE_OPENFGA_STORE_ID: ${KNOTE_OPENFGA_STORE_ID:?set KNOTE_OPENFGA_STORE_ID after importing /etc/knote/authorization.fga}
       KNOTE_OPENFGA_MODEL_ID: ${KNOTE_OPENFGA_MODEL_ID:?set KNOTE_OPENFGA_MODEL_ID after importing /etc/knote/authorization.fga}
       KNOTE_MCP_JWT_SECRET: ${KNOTE_MCP_JWT_SECRET:?set KNOTE_MCP_JWT_SECRET (>=16 bytes) or override with KNOTE_MCP_JWKS_URL}
+      KNOTE_DB_URL: ${KNOTE_DB_URL:-}
+      KNOTE_OBJECT_STORE: ${KNOTE_OBJECT_STORE:-}
+      KNOTE_TENANT_ID: ${KNOTE_TENANT_ID:-local}
+      KNOTE_KB_ID: ${KNOTE_KB_ID:-KnoteKB}
+      KNOTE_ORG_ID: ${KNOTE_ORG_ID:-default}
+      KNOTE_BOOTSTRAP_ADMIN: ${KNOTE_BOOTSTRAP_ADMIN:-}
+      KNOTE_READ_ONLY: ${KNOTE_READ_ONLY:-false}
       KNOTE_ADMIN_TOKEN: ${KNOTE_ADMIN_TOKEN:-}
       KNOTE_METRICS_TOKEN: ${KNOTE_METRICS_TOKEN:-}
     command:
       - serve
-      - --workspace=/workspace
+      - --data-dir=/data
       - --listen=0.0.0.0:8090
       - --enable-metrics=true

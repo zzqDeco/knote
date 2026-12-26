@@ -4,9 +4,6 @@ import (
 	"context"
 	"fmt"
 	"testing"
-
-	"github.com/zzqDeco/knote/internal/catalog"
-	"github.com/zzqDeco/knote/internal/protocol"
 )
 
 const (
@@ -17,17 +14,13 @@ const (
 func TestPermissionedAcceptanceEntityVisibleProtectedClaimHidden(t *testing.T) {
 	const invariant = "visible entity must not imply visibility of its protected claim"
 	authorizer := permissionedAcceptanceAuthorizer(t, invariant)
-	entity := permissionedAcceptanceMetadata(t, invariant, protocol.ResourceEntity,
-		"entities/visible", "entity:visible")
-	claim := permissionedAcceptanceMetadata(t, invariant, protocol.ResourceClaim,
-		"claims/protected", "claim:protected")
 
 	decisions, err := authorizer.BatchCheck(context.Background(), BatchCheckRequest{
 		AuthorizationModelID: permissionedAcceptanceModelID,
 		Consistency:          ConsistencyHigherConsistency,
 		Checks: []BatchCheckItem{
-			{CorrelationID: "entity-visible", User: "user:alice", Relation: RelationCanView, Object: entity.AuthorizationObject},
-			{CorrelationID: "claim-protected", User: "user:alice", Relation: RelationCanView, Object: claim.AuthorizationObject},
+			{CorrelationID: "entity-visible", User: "user:alice", Relation: RelationCanView, Object: "entity:visible"},
+			{CorrelationID: "claim-protected", User: "user:alice", Relation: RelationCanView, Object: "claim:protected"},
 		},
 	})
 	permissionedAcceptanceNoError(t, invariant, err)
@@ -120,32 +113,6 @@ func permissionedAcceptanceAuthorizer(t *testing.T, invariant string) *LocalAuth
 	authorizer, err := NewLocalAuthorizer(permissionedAcceptanceModelID, tuples)
 	permissionedAcceptanceNoError(t, invariant, err)
 	return authorizer
-}
-
-func permissionedAcceptanceMetadata(
-	t *testing.T,
-	invariant string,
-	resourceType protocol.ResourceType,
-	sourceKey, authorizationObject string,
-) catalog.ResourceMetadata {
-	t.Helper()
-	metadata, err := catalog.NewResourceMetadata(
-		catalog.Scope{TenantID: "tenant-acceptance", KnowledgeBaseID: "kb-acceptance"},
-		resourceType,
-		sourceKey,
-		authorizationObject,
-		"",
-		protocol.NewContentDigest(sourceKey),
-		protocol.ResourceVersions{
-			Source: "source-acceptance-v2", Content: "content-acceptance-v2",
-			ACL: permissionedAcceptanceModelID, Index: "index-acceptance-v2",
-			Graph: "graph-acceptance-v2", Projection: permissionedAcceptanceProjectionVersion,
-		},
-		catalog.SensitivityRestricted,
-		"repo:knote",
-	)
-	permissionedAcceptanceNoError(t, invariant, err)
-	return metadata
 }
 
 func permissionedAcceptanceAssertDecision(

@@ -10,12 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zzqDeco/knote/internal/controlstore"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
 	"github.com/zzqDeco/knote/internal/knowledge/primitive"
-	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
-	"github.com/zzqDeco/knote/internal/repository"
-	"github.com/zzqDeco/knote/internal/repository/local"
 )
 
 func TestOpenAICompatibleEmbedderConfigValidation(t *testing.T) {
@@ -141,11 +139,89 @@ func TestOpenAICompatibleEmbedderBatchingOrderingAndSecurity(t *testing.T) {
 	}
 }
 
-func TestEnginePreloadedBundleEmbeddingsSkipDocumentReembeddingAndCheckModel(t *testing.T) {
+func TestCatalogEnginePrecomputedChunkVectorsSkipReembeddingAndCheckModel(t *testing.T) {
 	ctx := context.Background()
-	workspace := t.TempDir()
-	mustWriteSource(t, workspace, "alpha.md", "# Alpha Specification\n\nAlpha deterministic vector payload.\n")
-	mustWriteSource(t, workspace, "beta.md", "# Beta Handbook\n\nBeta unrelated notes.\n")
+	scope := controlstore.Scope{
+		TenantID:        "tenant-emb",
+		KnowledgeBaseID: "KnoteKB",
+		OrganizationID:  "acme",
+	}
+	store := controlstore.NewMemoryStore()
+	wm, err := store.EnsureKnowledgeBase(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alphaBody := "# Alpha Specification\n\nAlpha deterministic vector payload.\n"
+	betaBody := "# Beta Handbook\n\nBeta unrelated notes.\n"
+	alphaDigest := protocol.NewContentDigest(strings.TrimSpace(alphaBody))
+	betaDigest := protocol.NewContentDigest(strings.TrimSpace(betaBody))
+
+	if _, err := store.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:          scope,
+		Path:           "alpha.md",
+		RawMarkdown:    alphaBody,
+		EmbeddingModel: "bundle-embed-v1",
+		ChunkVectors: map[protocol.ContentDigest][]float64{
+			alphaDigest: {1, 0},
+		},
+		UpdatedBy: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Persist exact chunk digests as well so CatalogEngine finds them directly.
+	alphaRec, err := store.GetDocumentByPath(ctx, scope.TenantID, scope.KnowledgeBaseID, "alpha.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alphaVecs := make(map[protocol.ContentDigest][]float64, len(alphaRec.Chunks)+1)
+	alphaVecs[protocol.NewContentDigest(alphaRec.Title)] = []float64{1, 0}
+	for _, ch := range alphaRec.Chunks {
+		alphaVecs[ch.ChunkDigest] = []float64{1, 0}
+	}
+	if _, err := store.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:          scope,
+		Path:           "alpha.md",
+		RawMarkdown:    alphaBody,
+		EmbeddingModel: "bundle-embed-v1",
+		ChunkVectors:   alphaVecs,
+		UpdatedBy:      "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:          scope,
+		Path:           "beta.md",
+		RawMarkdown:    betaBody,
+		EmbeddingModel: "bundle-embed-v1",
+		ChunkVectors: map[protocol.ContentDigest][]float64{
+			betaDigest: {0, 1},
+		},
+		UpdatedBy: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	betaRec, err := store.GetDocumentByPath(ctx, scope.TenantID, scope.KnowledgeBaseID, "beta.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaVecs := make(map[protocol.ContentDigest][]float64, len(betaRec.Chunks)+1)
+	betaVecs[protocol.NewContentDigest(betaRec.Title)] = []float64{0, 1}
+	for _, ch := range betaRec.Chunks {
+		betaVecs[ch.ChunkDigest] = []float64{0, 1}
+	}
+	lastRes, err := store.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:          scope,
+		Path:           "beta.md",
+		RawMarkdown:    betaBody,
+		EmbeddingModel: "bundle-embed-v1",
+		ChunkVectors:   betaVecs,
+		UpdatedBy:      "alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wm = lastRes.Watermark
 
 	const semanticQuery = "zxq_pure_semantic_query_no_lexical_tokens"
 	var embedCalls [][]string
@@ -165,30 +241,15 @@ func TestEnginePreloadedBundleEmbeddingsSkipDocumentReembeddingAndCheckModel(t *
 		},
 	}
 
-	store := local.New(workspace)
-	versionedSvc := versioned.New(versioned.Options{
-		Workspace: workspace,
-		Repo:      store,
-		Mode:      versioned.ModeNative,
-		Embedder:  embedder,
-	})
-	if _, err := versionedSvc.Build(ctx); err != nil {
-		t.Fatalf("Build with embedder: %v", err)
-	}
-	scope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Reset embedder calls before online retrieval.
-	embedCalls = nil
 	scorer, err := hybrid.NewEmbeddingVectorScorer(embedder)
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := hybrid.New(hybrid.Options{
-		Reader:       store,
-		VectorScorer: scorer,
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           store,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+		VectorScorer:    scorer,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +264,7 @@ func TestEnginePreloadedBundleEmbeddingsSkipDocumentReembeddingAndCheckModel(t *
 		RequestID:            "req-emb-test-1",
 		AuthorizationModelID: "01GAHCE4YVKPQEKZQHT2R89MQV",
 		IdentityWatermark:    "wm_alice",
-		ACLWatermark:         scope.ACLWatermark,
+		ACLWatermark:         wm.ACLWatermark(),
 		Consistency:          protocol.ConsistencyHigherConsistency,
 	}
 	discovered, err := engine.Discover(ctx, primitive.DiscoverRequest{
@@ -221,7 +282,7 @@ func TestEnginePreloadedBundleEmbeddingsSkipDocumentReembeddingAndCheckModel(t *
 		Limit:            10,
 	})
 	if err != nil {
-		t.Fatalf("Retrieve with precomputed bundle embeddings failed: %v", err)
+		t.Fatalf("Retrieve with precomputed chunk vectors failed: %v", err)
 	}
 	if len(res.Candidates) == 0 {
 		t.Fatal("expected precomputed vector match for zero-lexical-overlap semantic query")
@@ -241,9 +302,11 @@ func TestEnginePreloadedBundleEmbeddingsSkipDocumentReembeddingAndCheckModel(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongEngine, err := hybrid.New(hybrid.Options{
-		Reader:       store,
-		VectorScorer: wrongScorer,
+	wrongEngine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           store,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+		VectorScorer:    wrongScorer,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +317,7 @@ func TestEnginePreloadedBundleEmbeddingsSkipDocumentReembeddingAndCheckModel(t *
 		AllowedResources: discovered.Resources,
 		Limit:            10,
 	}); err == nil {
-		t.Fatal("expected embedding model mismatch between bundle and scorer to fail closed")
+		t.Fatal("expected embedding model mismatch between stored vectors and scorer to fail closed")
 	}
 }
 

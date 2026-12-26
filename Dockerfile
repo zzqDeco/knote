@@ -26,4 +26,4 @@ COPY --from=builder /src/internal/authz/model/authorization.fga /etc/knote/autho
 EXPOSE 8090
 
 ENTRYPOINT ["/knote"]
-CMD ["serve", "--workspace", "/workspace", "--listen", "0.0.0.0:8090"]
+CMD ["serve", "--data-dir", "/data", "--listen", "0.0.0.0:8090"]
