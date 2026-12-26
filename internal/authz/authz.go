@@ -30,10 +30,52 @@ const (
 	TypeOrganization  = "organization"
 	TypeKnowledgeBase = "knowledge_base"
 	TypeFolder        = "folder"
+	TypeFolderD2      = "folder_d2"
+	TypeFolderD3      = "folder_d3"
+	TypeFolderD4      = "folder_d4"
+	TypeFolderD5      = "folder_d5"
+	TypeFolderD6      = "folder_d6"
+	TypeFolderD7      = "folder_d7"
+	TypeFolderD8      = "folder_d8"
 	TypeDocument      = "document"
 	TypeEntity        = "entity"
 	TypeClaim         = "claim"
+
+	// MaxFolderDepth is the maximum supported directory nesting depth under
+	// sources/ in the acyclic stratified OpenFGA 1.1 folder DAG.
+	MaxFolderDepth = 8
 )
+
+var folderTypesByDepth = [MaxFolderDepth]string{
+	TypeFolder,
+	TypeFolderD2,
+	TypeFolderD3,
+	TypeFolderD4,
+	TypeFolderD5,
+	TypeFolderD6,
+	TypeFolderD7,
+	TypeFolderD8,
+}
+
+// FolderTypeForDepth returns the acyclic OpenFGA folder object type for a
+// 1-indexed directory depth under sources/ (1 -> "folder", 2..8 -> "folder_d2".."folder_d8").
+func FolderTypeForDepth(depth int) (string, error) {
+	if depth < 1 || depth > MaxFolderDepth {
+		return "", fmt.Errorf("%w: folder nesting depth %d exceeds max supported depth %d", ErrInvalidRequest, depth, MaxFolderDepth)
+	}
+	return folderTypesByDepth[depth-1], nil
+}
+
+// IsFolderType reports whether typeName is one of the stratified folder types
+// and returns its 1-indexed depth.
+func IsFolderType(typeName string) (int, bool) {
+	for i, ft := range folderTypesByDepth {
+		if typeName == ft {
+			return i + 1, true
+		}
+	}
+	return 0, false
+}
 
 const (
 	RelationMember         = "member"
@@ -363,8 +405,9 @@ func validateToken(name, value string) error {
 }
 
 // CanonicalFolderObject maps a knowledge base identifier and workspace-relative
-// folder path inside sources/ (e.g. "eng/rfcs" or "sources/eng/rfcs/") to a
-// deterministic, collision-free OpenFGA folder object ID.
+// folder path inside sources/ (e.g. "eng" -> "folder:KnoteKB/eng",
+// "eng/rfcs" -> "folder_d2:KnoteKB/eng/rfcs") to a deterministic, collision-free
+// OpenFGA folder object ID in the acyclic stratified folder DAG.
 func CanonicalFolderObject(knowledgeBaseID, rawFolderPath string) (string, error) {
 	if err := validateToken("knowledge_base_id", knowledgeBaseID); err != nil {
 		return "", err
@@ -376,11 +419,16 @@ func CanonicalFolderObject(knowledgeBaseID, rawFolderPath string) (string, error
 	if err != nil {
 		return "", err
 	}
+	depth := strings.Count(relDir, "/") + 1
+	folderType, err := FolderTypeForDepth(depth)
+	if err != nil {
+		return "", err
+	}
 	encoded := encodeFolderPath(relDir)
-	obj := TypeFolder + ":" + knowledgeBaseID + "/" + encoded
+	obj := folderType + ":" + knowledgeBaseID + "/" + encoded
 	if len(obj) > 240 {
 		sum := sha256.Sum256([]byte(knowledgeBaseID + "\x00" + relDir))
-		obj = TypeFolder + ":" + knowledgeBaseID + "/_sha256_" + hex.EncodeToString(sum[:16])
+		obj = folderType + ":" + knowledgeBaseID + "/_sha256_" + hex.EncodeToString(sum[:16])
 	}
 	if err := validateObject("folder_object", obj); err != nil {
 		return "", err

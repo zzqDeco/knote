@@ -53,6 +53,37 @@ func (t Tuple) Validate() error {
 		return err
 	}
 
+	if depth, isFolder := IsFolderType(object.typeName); isFolder {
+		switch t.Relation {
+		case RelationOrganization:
+			if !isDirectType(subject, TypeOrganization) {
+				return invalidTuple(t)
+			}
+		case RelationParent:
+			if depth == 1 {
+				if !isDirectType(subject, TypeKnowledgeBase) {
+					return invalidTuple(t)
+				}
+			} else {
+				wantParentType, err := FolderTypeForDepth(depth - 1)
+				if err != nil || !isDirectType(subject, wantParentType) {
+					return invalidTuple(t)
+				}
+			}
+		case RelationViewer, RelationEditor:
+			if !(isDirectUser(subject) || isGroupMemberset(subject)) {
+				return invalidTuple(t)
+			}
+		case RelationRestricted:
+			if !isRestrictedWildcard(subject) {
+				return invalidTuple(t)
+			}
+		default:
+			return invalidTuple(t)
+		}
+		return nil
+	}
+
 	switch object.typeName {
 	case TypeGroup:
 		if t.Relation != RelationMember || !isDirectUser(subject) {
@@ -75,30 +106,6 @@ func (t Tuple) Validate() error {
 		default:
 			return invalidTuple(t)
 		}
-	case TypeFolder:
-		switch t.Relation {
-		case RelationOrganization:
-			if !isDirectType(subject, TypeOrganization) {
-				return invalidTuple(t)
-			}
-		case RelationParent:
-			if !(isDirectType(subject, TypeKnowledgeBase) || isDirectType(subject, TypeFolder)) {
-				return invalidTuple(t)
-			}
-			if t.User == t.Object {
-				return invalidTuple(t)
-			}
-		case RelationViewer, RelationEditor:
-			if !(isDirectUser(subject) || isGroupMemberset(subject)) {
-				return invalidTuple(t)
-			}
-		case RelationRestricted:
-			if !isRestrictedWildcard(subject) {
-				return invalidTuple(t)
-			}
-		default:
-			return invalidTuple(t)
-		}
 	case TypeDocument:
 		switch t.Relation {
 		case RelationOrganization:
@@ -106,7 +113,7 @@ func (t Tuple) Validate() error {
 				return invalidTuple(t)
 			}
 		case RelationParent:
-			if !(isDirectType(subject, TypeKnowledgeBase) || isDirectType(subject, TypeFolder)) {
+			if !(isDirectType(subject, TypeKnowledgeBase) || isDirectFolderSubject(subject)) {
 				return invalidTuple(t)
 			}
 		case RelationViewer, RelationEditor:
@@ -227,6 +234,11 @@ func isDirectUser(ref reference) bool {
 
 func isDirectType(ref reference, typeName string) bool {
 	return ref.typeName == typeName && ref.id != "*" && ref.relation == ""
+}
+
+func isDirectFolderSubject(ref reference) bool {
+	_, ok := IsFolderType(ref.typeName)
+	return ok && ref.id != "*" && ref.relation == ""
 }
 
 func isGroupMemberset(ref reference) bool {
@@ -465,10 +477,12 @@ func (a *LocalAuthorizer) ListObjects(ctx context.Context, request ListObjectsRe
 	if err := ctx.Err(); err != nil {
 		return empty, contextFailure(err)
 	}
-	switch request.Type {
-	case TypeGroup, TypeOrganization, TypeKnowledgeBase, TypeFolder, TypeDocument, TypeEntity, TypeClaim:
-	default:
-		return empty, fmt.Errorf("%w: unsupported object type %q", ErrInvalidRequest, request.Type)
+	if _, isFolder := IsFolderType(request.Type); !isFolder {
+		switch request.Type {
+		case TypeGroup, TypeOrganization, TypeKnowledgeBase, TypeDocument, TypeEntity, TypeClaim:
+		default:
+			return empty, fmt.Errorf("%w: unsupported object type %q", ErrInvalidRequest, request.Type)
+		}
 	}
 	maxObjects := request.effectiveMaxObjects()
 
@@ -562,6 +576,9 @@ func (a *LocalAuthorizer) evaluateLocked(user, relation, object string, state *e
 	if err != nil {
 		return false, err
 	}
+	if _, isFolder := IsFolderType(objectRef.typeName); isFolder {
+		return a.evaluateFolderLocked(user, relation, object, objectRef.typeName, state)
+	}
 	switch objectRef.typeName {
 	case TypeGroup:
 		if relation != RelationMember {
@@ -575,8 +592,6 @@ func (a *LocalAuthorizer) evaluateLocked(user, relation, object string, state *e
 		return a.directLocked(user, relation, object, state)
 	case TypeKnowledgeBase:
 		return a.evaluateKnowledgeBaseLocked(user, relation, object, state)
-	case TypeFolder:
-		return a.evaluateFolderLocked(user, relation, object, state)
 	case TypeDocument:
 		return a.evaluateDocumentLocked(user, relation, object, state)
 	case TypeEntity:
@@ -607,7 +622,7 @@ func (a *LocalAuthorizer) evaluateKnowledgeBaseLocked(user, relation, object str
 	}
 }
 
-func (a *LocalAuthorizer) evaluateFolderLocked(user, relation, object string, state *evaluationState) (bool, error) {
+func (a *LocalAuthorizer) evaluateFolderLocked(user, relation, object, folderType string, state *evaluationState) (bool, error) {
 	switch relation {
 	case RelationOrganization, RelationParent, RelationViewer, RelationEditor, RelationRestricted:
 		return a.directLocked(user, relation, object, state)
@@ -642,7 +657,7 @@ func (a *LocalAuthorizer) evaluateFolderLocked(user, relation, object string, st
 	case RelationCanEdit:
 		return a.intersectOrganizationLocked(user, relationUnscopedEditor, object, state)
 	default:
-		return false, unsupportedRelation(TypeFolder, relation)
+		return false, unsupportedRelation(folderType, relation)
 	}
 }
 
