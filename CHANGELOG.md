@@ -3,6 +3,38 @@
 This project follows semantic versioning. GitHub Releases remains the source of
 truth for published tags and binary assets.
 
+## [0.9.0] - 2026-12-27
+
+### Added
+
+- **Managed Transactional Control Plane & Content-Addressed ObjectStore (`internal/controlstore`, `internal/objectstore`)**:
+  Added a pure-Go transactional DB control plane (`controlstore.Store`) with zero-dependency `EmbeddedStore`/`MemoryStore` (`--data-dir`) and production `pgx/v5` `PostgresStore` (`--db-url`), deterministic single-document graph/link/tuple-delta planning, dynamic forward/reverse `document_links` cross-document `Claim` resolution, authoritative ACL grant ledger with delete/move direct-ACL lifecycle safety, monotonic `catalog_revision`/`authz_epoch` changelog & revocation log, and OpenFGA outbox synchronization (#153).
+  Added a content-addressed immutable blob data plane (`objectstore.Store`, `PutBytes`, `SliceVerifiedBlob`) with SHA-256 tamper-verified `LocalStore` and zero-SDK pure-Go AWS SigV4 `S3Store` supporting AWS S3, Aliyun OSS, MinIO, and Cloudflare R2 (#151).
+- **Pure In-Memory Markdown Parser, Incremental MVCC Hybrid Engine & Tamper-Verified Catalog Loader (`internal/markdown`, `internal/knowledge/hybrid`, `internal/knowledge/authorized`)**:
+  Extracted pure in-memory structure-aware Markdown parsing (`internal/markdown`, zero I/O/network imports) (#153), added Copy-on-Write incremental MVCC `hybrid.CatalogEngine` driven by `controlstore.LoadCatalogDelta` (#153), and added tamper-verified `authorized.CatalogEvidenceLoader` with per-batch `ContentDigest` `GetBlob` deduplication, `ListRevocationsSince`, `ActiveResourceIDs`, and `ResolveRevocationTargets` (#153, #155, #158).
+- **Hierarchical Delegated OpenFGA 1.1 ReBAC & Online Permission Governance (`internal/authz`, `internal/knowledge/authorized`, `internal/gateway`)**:
+  Extended `internal/authz/model/authorization.fga` with hierarchical delegated `admin`/`manager`/`can_manage` governance across `organization`, `group`, `knowledge_base`, acyclic 8-level `folder`..`folder_d8`, and `document` (`fga model test`: 13/13 scenarios, 104/104 assertions, `HasCycle == false`) (#152).
+  Added online `PermissionManager` (`GetPermissions`, `UpdatePermissions`) with live `can_manage` enforcement, anti-oracle checks before `ErrLastOrganizationAdmin` (`409`) anti-lockout, MCP `knote_{get,update}_permissions`, and HTTP `GET|POST /v1/permissions` (#156).
+- **Account-Aligned Online Document CRUD, Zero-Refresh Multi-Replica HA & Cross-Platform Remote Thin CLI (`internal/knowledge/authorized`, `internal/gateway`, `cmd/knote`)**:
+  Added online `DocumentManager` (`ListDocuments`, `ReadDocument`, `PutDocument`, `DeleteDocument`, `MoveDocument`) with anti-oracle `can_view`/`can_edit`, optimistic concurrency (`If-Match` / `CreateOnly`), heading/line slicing, optional write-time chunk embeddings, and `--read-only` enforcement; auto-syncing `ScopeManager` (`AutoSyncScope` / `SyncNow`) with delete-then-recreate cache regrant; MCP `knote_{list,read,put,delete,move}_document`; HTTP `/v1/documents*`; online `knote serve` flags (`--data-dir`, `--db-url`, `--object-store`, `--tenant`, `--kb`, `--org`, `--bootstrap-admin`, `--read-only`); and cross-platform remote thin CLI (`knote doc`, `knote perm`, `knote sync`, plus remote `--endpoint`/`--token` on `knote retrieve` and `knote status`) (#155, #156).
+
+### Fixed
+
+- **Linear `O(d)` ReBAC Inheritance, Traversal `StreamedListObjects` Pushdown & HA Cluster Epoch Coupling (`internal/authz`, `internal/knowledge/authorized`, `internal/gateway`, `cmd/knote`)**:
+  Decoupled `can_manage`, `scoped_editor`, and `scoped_viewer` into three non-interacting linear `O(d)` parent chains in `authorization.fga` and `LocalAuthorizer`, eliminating cubic `O(d^3)` OpenFGA dispatches while keeping identical Boolean truth tables and `HasCycle == false` (#158).
+  Added opt-in `TraversalListObjectsThreshold` pushdown (enabled in `knote serve`) using parallel OpenFGA `StreamedListObjects` across traversal hops, live post-load `tr-final` gates, and `QueryCache` revalidation with fail-closed `BatchCheck` fallback on `Truncated`/`ErrUnsupported`, aligned production traversal hop bounds (`100`) with `RetrieveLimit` (`12`), and decoupled `StateCoordinator` `ClusterEpoch` from `controlstore` `ACLWatermark` when `AutoSyncScope` is enabled so multi-replica PostgreSQL + coordinator deployments propagate `/v1/admin/revoke` without epoch-regression lockouts (#158).
+  Verified live on Aliyun ECS (`linux/amd64`, 2 vCPU / 1.7 GiB RAM, `PostgreSQL 17.12` + AWS SigV4-verified `S3Store` + live `OpenFGA v1.15.1` + 3 replicas incl. `--read-only` + `FileStateCoordinator`, static binary `13.05 MiB`): single-node `--data-dir` + `--mcp-stdio` + restart persistence `0.62s` (`11` tools); 120-doc `knote sync` `4.98s` (`24.1 docs/s`, repeat no-op `82.6 ms`, `861/861` SigV4 verified, `0` failures); 30 cross-replica `HIGHER_CONSISTENCY` queries `p50 = 153.69 ms` / `p95 = 234.39 ms` (`min = 98.4 ms`, 33x faster than pre-fix `p50 = 5,052 ms`); cross-replica write visibility `217.4 ms` / folder restriction revocation `405.8 ms`; replica RSS `23.1–27.7 MiB` (`openfga` `87.7 MiB`).
+
+### Changed
+
+- **Unix Server & Cross-Platform Thin CLI Platform Scope (`cmd/knote`, `.github/workflows/ci.yml`)**:
+  Scoped `knote serve` to Linux/macOS (`!windows`) with a Windows stub (`serve_windows.go`), removed the `golang.org/x/sys` direct dependency (retaining strictly 3 direct Go dependencies: `github.com/openfga/go-sdk`, `github.com/jackc/pgx/v5`, and `gopkg.in/yaml.v3`), and cross-compiled Windows `amd64`/`arm64` remote CLI binaries in CI (#154).
+
+### Removed
+
+- **Legacy Offline Static Bundle Pipeline (`internal/knowledge/versioned`, `internal/repository`, `internal/catalog`, `internal/knowledge/authorized`, `internal/knowledge/hybrid`, `internal/authz`, `cmd/knote`, `tests/fixtures`)**:
+  Removed all offline static bundle compilation packages, `BundleEvidenceLoader`, derived bundle loader, static `hybrid.Engine`, offline `authz` structural projection / YAML ACL sync / reconcile state, `knote build`/`reconcile`/`acl`, and `tests/fixtures`, permanently locking removals in `tests/boundary/boundary_test.go` (#157).
+
 ## [0.8.0] - 2026-12-26
 
 ### Added
