@@ -220,6 +220,20 @@ func sortTuples(tuples []authz.Tuple) {
 	})
 }
 
+func dedupSortedTuples(tuples []authz.Tuple) []authz.Tuple {
+	if len(tuples) == 0 {
+		return nil
+	}
+	sortTuples(tuples)
+	out := tuples[:1]
+	for i := 1; i < len(tuples); i++ {
+		if tuples[i] != out[len(out)-1] {
+			out = append(out, tuples[i])
+		}
+	}
+	return out
+}
+
 func docOwnedResourceIDs(doc DocumentRecord) []protocol.ResourceID {
 	set := make(map[protocol.ResourceID]struct{}, 2+len(doc.Chunks)*3+len(doc.CrossClaims))
 	set[doc.DocID] = struct{}{}
@@ -683,6 +697,18 @@ func planDeleteDocument(state *kbState, rawPath, ifMatchETag, actor string, now 
 	}
 	writes, deletes := diffTupleSets(beforeTuples, afterTuples)
 
+	var aclRemoved []authz.Tuple
+	for k, g := range state.ACLGrants {
+		if g.ObjectRef == existing.AuthzObject {
+			delete(state.ACLGrants, k)
+			t := authz.Tuple{User: g.SubjectRef, Relation: g.Relation, Object: g.ObjectRef}
+			aclRemoved = append(aclRemoved, t)
+			deletes = append(deletes, t)
+		}
+	}
+	sortTuples(aclRemoved)
+	deletes = dedupSortedTuples(deletes)
+
 	invalidated := sortedResourceIDKeys(invalidatedSet)
 	newRev := state.Watermark.CatalogRevision + 1
 	state.Watermark.CatalogRevision = newRev
@@ -720,6 +746,7 @@ func planDeleteDocument(state *kbState, rawPath, ifMatchETag, actor string, now 
 		UpsertedDocs:         upsertedDocs,
 		UpsertedRawLinks:     upsertedRawLinks,
 		DeletedDocIDs:        []protocol.ResourceID{docID},
+		ACLRemoved:           aclRemoved,
 		Changelog:            &entry,
 		Revocation:           &revEvent,
 		TupleWrites:          writes,
@@ -816,6 +843,41 @@ func planMoveDocument(
 	}
 	writes, deletes := diffTupleSets(beforeTuples, afterTuples)
 
+	var (
+		aclAdded   []ACLGrant
+		aclRemoved []authz.Tuple
+	)
+	for k, g := range state.ACLGrants {
+		if g.ObjectRef == toDoc.AuthzObject {
+			delete(state.ACLGrants, k)
+			t := authz.Tuple{User: g.SubjectRef, Relation: g.Relation, Object: g.ObjectRef}
+			aclRemoved = append(aclRemoved, t)
+			deletes = append(deletes, t)
+		}
+	}
+	for k, g := range state.ACLGrants {
+		if g.ObjectRef != fromDoc.AuthzObject {
+			continue
+		}
+		delete(state.ACLGrants, k)
+		oldTuple := authz.Tuple{User: g.SubjectRef, Relation: g.Relation, Object: fromDoc.AuthzObject}
+		aclRemoved = append(aclRemoved, oldTuple)
+		deletes = append(deletes, oldTuple)
+
+		migrated := g
+		migrated.ObjectRef = toDoc.AuthzObject
+		state.ACLGrants[aclGrantMapKey(migrated.ObjectRef, migrated.Relation, migrated.SubjectRef)] = migrated
+		aclAdded = append(aclAdded, migrated)
+		writes = append(writes, authz.Tuple{User: migrated.SubjectRef, Relation: migrated.Relation, Object: migrated.ObjectRef})
+	}
+	sortTuples(aclRemoved)
+	sort.Slice(aclAdded, func(i, j int) bool {
+		return aclGrantMapKey(aclAdded[i].ObjectRef, aclAdded[i].Relation, aclAdded[i].SubjectRef) <
+			aclGrantMapKey(aclAdded[j].ObjectRef, aclAdded[j].Relation, aclAdded[j].SubjectRef)
+	})
+	writes = dedupSortedTuples(writes)
+	deletes = dedupSortedTuples(deletes)
+
 	affectedSet := map[protocol.ResourceID]struct{}{toDocID: {}}
 	for _, id := range changedLinkDocs {
 		affectedSet[id] = struct{}{}
@@ -860,6 +922,8 @@ func planMoveDocument(
 		UpsertedDocs:         upsertedDocs,
 		UpsertedRawLinks:     upsertedRawLinks,
 		DeletedDocIDs:        []protocol.ResourceID{fromDocID},
+		ACLAdded:             aclAdded,
+		ACLRemoved:           aclRemoved,
 		Changelog:            &entry,
 		Revocation:           &revEvent,
 		TupleWrites:          writes,
@@ -1011,6 +1075,7 @@ func planRevocation(state *kbState, resourceIDs []protocol.ResourceID, retire bo
 		removedClaimIDs []protocol.ResourceID
 		writes          []authz.Tuple
 		deletes         []authz.Tuple
+		aclRemoved      []authz.Tuple
 		entry           *changelogEntry
 		upsertedDocs    []DocumentRecord
 		upsertedLinks   map[protocol.ResourceID][]markdown.RawLink
@@ -1028,6 +1093,21 @@ func planRevocation(state *kbState, resourceIDs []protocol.ResourceID, retire bo
 			return plannedMutation{}, err
 		}
 		writes, deletes = diffTupleSets(beforeTuples, afterTuples)
+
+		retiredObjSet := make(map[string]struct{}, len(retiredDocIDs))
+		for _, docID := range retiredDocIDs {
+			retiredObjSet[authz.TypeDocument+":"+string(docID)] = struct{}{}
+		}
+		for k, g := range state.ACLGrants {
+			if _, ok := retiredObjSet[g.ObjectRef]; ok {
+				delete(state.ACLGrants, k)
+				t := authz.Tuple{User: g.SubjectRef, Relation: g.Relation, Object: g.ObjectRef}
+				aclRemoved = append(aclRemoved, t)
+				deletes = append(deletes, t)
+			}
+		}
+		sortTuples(aclRemoved)
+		deletes = dedupSortedTuples(deletes)
 
 		newRev := state.Watermark.CatalogRevision + 1
 		state.Watermark.CatalogRevision = newRev
@@ -1067,6 +1147,7 @@ func planRevocation(state *kbState, resourceIDs []protocol.ResourceID, retire bo
 		Watermark:            state.Watermark,
 		UpsertedDocs:         upsertedDocs,
 		UpsertedRawLinks:     upsertedLinks,
+		ACLRemoved:           aclRemoved,
 		Changelog:            entry,
 		Revocation:           &revEvent,
 		TupleWrites:          writes,

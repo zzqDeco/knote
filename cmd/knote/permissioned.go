@@ -25,6 +25,8 @@ const (
 	openFGAConsistencyEnv            = "KNOTE_OPENFGA_CONSISTENCY"
 	permissionedTelemetryPathEnv     = "KNOTE_PERMISSIONED_TELEMETRY_PATH"
 	adminTokenEnv                    = "KNOTE_ADMIN_TOKEN"
+	remoteEndpointEnv                = "KNOTE_ENDPOINT"
+	remoteTokenEnv                   = "KNOTE_TOKEN"
 
 	permissionedBackendHybrid    = "hybrid"
 	permissionedQueryCacheSize   = 64

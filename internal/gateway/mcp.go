@@ -37,6 +37,7 @@ type MCPHandler struct {
 	serverVersion string
 	metrics       *Metrics
 	documents     *authorized.DocumentManager
+	permissions   *authorized.PermissionManager
 	readOnly      bool
 }
 
@@ -55,7 +56,17 @@ func (h *MCPHandler) SetDocumentManager(dm *authorized.DocumentManager, readOnly
 		return
 	}
 	h.documents = dm
-	h.readOnly = readOnly
+	h.readOnly = h.readOnly || readOnly
+}
+
+// SetPermissionManager attaches an optional online PermissionManager enabling
+// delegated ReBAC permission inspection and (when !readOnly) update tools.
+func (h *MCPHandler) SetPermissionManager(pm *authorized.PermissionManager, readOnly bool) {
+	if h == nil {
+		return
+	}
+	h.permissions = pm
+	h.readOnly = h.readOnly || readOnly
 }
 
 // NewMCPHandler constructs an MCP protocol handler backed by the Evidence-First
@@ -163,6 +174,18 @@ type moveDocumentArgs struct {
 	FromPath string `json:"from_path"`
 	ToPath   string `json:"to_path"`
 	IfMatch  string `json:"if_match,omitempty"`
+}
+
+type getPermissionsArgs struct {
+	TargetType string `json:"target_type"`
+	Target     string `json:"target,omitempty"`
+}
+
+type updatePermissionsArgs struct {
+	TargetType string                            `json:"target_type"`
+	Target     string                            `json:"target,omitempty"`
+	Grants     []authorized.PermissionGrantInput `json:"grants,omitempty"`
+	Revokes    []authorized.PermissionGrantInput `json:"revokes,omitempty"`
 }
 
 // ServeStdio runs newline-delimited MCP JSON-RPC 2.0 over stdin/stdout using
@@ -474,6 +497,33 @@ func (h *MCPHandler) handleToolCall(
 		}
 		return recordResult(params.Name, h.callMoveDocument(ctx, claims, args)), nil
 
+	case "knote_get_permissions":
+		if h.permissions == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		var args getPermissionsArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.TargetType) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_get_permissions arguments"}
+		}
+		return recordResult(params.Name, h.callGetPermissions(ctx, claims, args)), nil
+
+	case "knote_update_permissions":
+		if h.permissions == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		if h.readOnly {
+			return recordResult(params.Name, mcpToolError(authorized.ErrReadOnlyInstance.Error())), nil
+		}
+		var args updatePermissionsArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.TargetType) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_update_permissions arguments"}
+		}
+		return recordResult(params.Name, h.callUpdatePermissions(ctx, claims, args)), nil
+
 	default:
 		h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
@@ -631,6 +681,50 @@ func (h *MCPHandler) callMoveDocument(ctx context.Context, claims PrincipalClaim
 	return mcpToolSuccess(res)
 }
 
+func (h *MCPHandler) callGetPermissions(ctx context.Context, claims PrincipalClaims, args getPermissionsArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.permissions.GetPermissions(ctx, claims.PrincipalID, authorized.GetPermissionsRequest{
+		TargetType: args.TargetType,
+		Target:     args.Target,
+	})
+	if err != nil {
+		return mcpPermissionError(err)
+	}
+	return mcpToolSuccess(res)
+}
+
+func (h *MCPHandler) callUpdatePermissions(ctx context.Context, claims PrincipalClaims, args updatePermissionsArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.permissions.UpdatePermissions(ctx, claims.PrincipalID, authorized.UpdatePermissionsRequest{
+		TargetType: args.TargetType,
+		Target:     args.Target,
+		Grants:     args.Grants,
+		Revokes:    args.Revokes,
+	})
+	if err != nil {
+		return mcpPermissionError(err)
+	}
+	_ = h.scope.SyncNow(ctx)
+	return mcpToolSuccess(res)
+}
+
+func mcpPermissionError(err error) mcpCallToolResult {
+	switch {
+	case errors.Is(err, authorized.ErrReadOnlyInstance):
+		return mcpToolError(authorized.ErrReadOnlyInstance.Error())
+	case errors.Is(err, authorized.ErrLastOrganizationAdmin):
+		return mcpToolError(authorized.ErrLastOrganizationAdmin.Error())
+	case errors.Is(err, authorized.ErrPermissionInvalidInput):
+		return mcpToolError(err.Error())
+	default:
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+}
+
 func mcpDocumentError(err error) mcpCallToolResult {
 	switch {
 	case errors.Is(err, authorized.ErrReadOnlyInstance):
@@ -646,80 +740,24 @@ func mcpDocumentError(err error) mcpCallToolResult {
 
 func (h *MCPHandler) toolDefinitions() []mcpToolDefinition {
 	defs := mcpToolDefinitions()
-	if h.documents == nil {
-		return defs
-	}
-	defs = append(defs,
-		mcpToolDefinition{
-			Name:        "knote_list_documents",
-			Description: "List authorized folders and Markdown documents visible to the authenticated principal under an optional path prefix.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"path_prefix": map[string]any{
-						"type": "string",
-					},
-				},
-			},
-		},
-		mcpToolDefinition{
-			Name:        "knote_read_document",
-			Description: "Read a digest-verified Markdown document (full text, heading section, or 1-indexed line range) when authorized with can_view.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"path": map[string]any{
-						"type":      "string",
-						"minLength": 1,
-					},
-					"heading": map[string]any{
-						"type": "string",
-					},
-					"start_line": map[string]any{
-						"type":    "integer",
-						"minimum": 1,
-					},
-					"end_line": map[string]any{
-						"type":    "integer",
-						"minimum": 1,
-					},
-				},
-				"required": []string{"path"},
-			},
-		},
-	)
-	if !h.readOnly {
+	if h.documents != nil {
 		defs = append(defs,
 			mcpToolDefinition{
-				Name:        "knote_put_document",
-				Description: "Create or update a Markdown document under the authenticated principal's can_edit permissions with optional optimistic concurrency (if_match / create_only).",
+				Name:        "knote_list_documents",
+				Description: "List authorized folders and Markdown documents visible to the authenticated principal under an optional path prefix.",
 				InputSchema: map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
 					"properties": map[string]any{
-						"path": map[string]any{
-							"type":      "string",
-							"minLength": 1,
-						},
-						"content": map[string]any{
-							"type":      "string",
-							"minLength": 1,
-						},
-						"if_match": map[string]any{
+						"path_prefix": map[string]any{
 							"type": "string",
 						},
-						"create_only": map[string]any{
-							"type": "boolean",
-						},
 					},
-					"required": []string{"path", "content"},
 				},
 			},
 			mcpToolDefinition{
-				Name:        "knote_delete_document",
-				Description: "Delete a Markdown document under the authenticated principal's can_edit permissions with optional optimistic concurrency (if_match).",
+				Name:        "knote_read_document",
+				Description: "Read a digest-verified Markdown document (full text, heading section, or 1-indexed line range) when authorized with can_view.",
 				InputSchema: map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
@@ -728,36 +766,148 @@ func (h *MCPHandler) toolDefinitions() []mcpToolDefinition {
 							"type":      "string",
 							"minLength": 1,
 						},
-						"if_match": map[string]any{
+						"heading": map[string]any{
 							"type": "string",
+						},
+						"start_line": map[string]any{
+							"type":    "integer",
+							"minimum": 1,
+						},
+						"end_line": map[string]any{
+							"type":    "integer",
+							"minimum": 1,
 						},
 					},
 					"required": []string{"path"},
 				},
 			},
-			mcpToolDefinition{
-				Name:        "knote_move_document",
-				Description: "Atomically move or rename a Markdown document when authorized with can_edit on both source and destination.",
+		)
+		if !h.readOnly {
+			defs = append(defs,
+				mcpToolDefinition{
+					Name:        "knote_put_document",
+					Description: "Create or update a Markdown document under the authenticated principal's can_edit permissions with optional optimistic concurrency (if_match / create_only).",
+					InputSchema: map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"path": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+							},
+							"content": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+							},
+							"if_match": map[string]any{
+								"type": "string",
+							},
+							"create_only": map[string]any{
+								"type": "boolean",
+							},
+						},
+						"required": []string{"path", "content"},
+					},
+				},
+				mcpToolDefinition{
+					Name:        "knote_delete_document",
+					Description: "Delete a Markdown document under the authenticated principal's can_edit permissions with optional optimistic concurrency (if_match).",
+					InputSchema: map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"path": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+							},
+							"if_match": map[string]any{
+								"type": "string",
+							},
+						},
+						"required": []string{"path"},
+					},
+				},
+				mcpToolDefinition{
+					Name:        "knote_move_document",
+					Description: "Atomically move or rename a Markdown document when authorized with can_edit on both source and destination.",
+					InputSchema: map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"from_path": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+							},
+							"to_path": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+							},
+							"if_match": map[string]any{
+								"type": "string",
+							},
+						},
+						"required": []string{"from_path", "to_path"},
+					},
+				},
+			)
+		}
+	}
+	if h.permissions != nil {
+		grantItemSchema := map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"relation": map[string]any{"type": "string", "minLength": 1},
+				"subject":  map[string]any{"type": "string", "minLength": 1},
+			},
+			"required": []string{"relation", "subject"},
+		}
+		defs = append(defs, mcpToolDefinition{
+			Name:        "knote_get_permissions",
+			Description: "Inspect direct ReBAC ACL grants on an organization, group, knowledge_base, folder, or document when authorized with can_manage.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"target_type": map[string]any{
+						"type": "string",
+						"enum": []string{"organization", "group", "knowledge_base", "folder", "document"},
+					},
+					"target": map[string]any{
+						"type": "string",
+					},
+				},
+				"required": []string{"target_type"},
+			},
+		})
+		if !h.readOnly {
+			defs = append(defs, mcpToolDefinition{
+				Name:        "knote_update_permissions",
+				Description: "Atomically grant or revoke direct ReBAC ACL entries on an organization, group, knowledge_base, folder, or document when authorized with can_manage.",
 				InputSchema: map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
 					"properties": map[string]any{
-						"from_path": map[string]any{
-							"type":      "string",
-							"minLength": 1,
+						"target_type": map[string]any{
+							"type": "string",
+							"enum": []string{"organization", "group", "knowledge_base", "folder", "document"},
 						},
-						"to_path": map[string]any{
-							"type":      "string",
-							"minLength": 1,
-						},
-						"if_match": map[string]any{
+						"target": map[string]any{
 							"type": "string",
 						},
+						"grants": map[string]any{
+							"type":  "array",
+							"items": grantItemSchema,
+						},
+						"revokes": map[string]any{
+							"type":  "array",
+							"items": grantItemSchema,
+						},
 					},
-					"required": []string{"from_path", "to_path"},
+					"required": []string{"target_type"},
 				},
-			},
-		)
+			})
+		}
 	}
 	return defs
 }

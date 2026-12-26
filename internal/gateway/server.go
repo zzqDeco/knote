@@ -32,6 +32,7 @@ type ServerConfig struct {
 	Service               *authorized.Service
 	Scope                 *ScopeManager
 	Documents             *authorized.DocumentManager
+	Permissions           *authorized.PermissionManager
 	ReadOnly              bool
 	Authenticator         Authenticator
 	AdminToken            string
@@ -66,6 +67,9 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	}
 	if cfg.Documents != nil {
 		mcpHandler.SetDocumentManager(cfg.Documents, cfg.ReadOnly)
+	}
+	if cfg.Permissions != nil {
+		mcpHandler.SetPermissionManager(cfg.Permissions, cfg.ReadOnly)
 	}
 	observeRoute := func(route string, next http.HandlerFunc) http.HandlerFunc {
 		if metrics == nil {
@@ -248,6 +252,9 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 
 	if cfg.Documents != nil {
 		registerDocumentRoutes(mux, cfg, maxBody, observeRoute, guard)
+	}
+	if cfg.Permissions != nil {
+		registerPermissionRoutes(mux, cfg, maxBody, observeRoute, guard)
 	}
 
 	if cfg.AdminToken != "" {

@@ -1121,6 +1121,170 @@ func newInMemoryOpenFGAHTTPServer(t *testing.T, storeID, modelID string, localFG
 	}))
 }
 
+func TestCLIRemoteDocPermSyncRetrieveAndStatusEndToEnd(t *testing.T) {
+	clearKnoteEnv(t)
+
+	const (
+		storeID   = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID   = "01GAHCE4YVKPQEKZQHT2R89MQV"
+		jwtSecret = "knote-remote-cli-e2e-test-secret-32-bytes"
+	)
+	localFGA, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fgaSrv := newInMemoryOpenFGAHTTPServer(t, storeID, modelID, localFGA)
+	defer fgaSrv.Close()
+
+	t.Setenv(openFGAEndpointEnv, fgaSrv.URL)
+	t.Setenv(openFGAStoreIDEnv, storeID)
+	t.Setenv(openFGAModelIDEnv, modelID)
+	t.Setenv(authz.APITokenEnv, "test-openfga-token")
+	t.Setenv(mcpJWTSecretEnv, jwtSecret)
+
+	dataDir := t.TempDir()
+	opts, code, err := parseServeFlags([]string{
+		"--data-dir", dataDir,
+		"--tenant", "acme-tenant",
+		"--kb", "EngKB",
+		"--org", "acme",
+		"--bootstrap-admin", "root",
+	}, io.Discard)
+	if err != nil || code != 0 {
+		t.Fatalf("parseServeFlags code=%d err=%v", code, err)
+	}
+	rt, err := buildServeRuntime(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+	srv := httptest.NewServer(rt.HTTPHandler)
+	defer srv.Close()
+
+	sign := func(sub string) string {
+		tok, err := gateway.SignHS256Token([]byte(jwtSecret), gateway.JWTClaims{
+			Subject:           sub,
+			IdentityWatermark: "wm_" + sub,
+			ExpiresAt:         time.Now().Add(time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	rootTok := sign("root")
+	aliceTok := sign("alice")
+
+	runRemote := func(tok string, args ...string) (int, string, string) {
+		t.Helper()
+		full := append(append([]string{}, args...), "--endpoint", srv.URL, "--token", tok)
+		var out, errBuf bytes.Buffer
+		c := runCLI(full, strings.NewReader(""), &out, &errBuf)
+		return c, out.String(), errBuf.String()
+	}
+
+	// 1. knote perm: root creates group:eng, adds alice, grants org member & eng folder editor.
+	if c, _, e := runRemote(rootTok, "perm", "grant", "--type", "group", "--target", "eng", "--relation", "member", "--subject", "user:alice", "--json"); c != 0 {
+		t.Fatalf("perm grant group member code=%d err=%s", c, e)
+	}
+	if c, _, e := runRemote(rootTok, "perm", "grant", "--type", "organization", "--relation", "member", "--subject", "group:eng#member", "--json"); c != 0 {
+		t.Fatalf("perm grant org member code=%d err=%s", c, e)
+	}
+	if c, _, e := runRemote(rootTok, "perm", "grant", "--type", "folder", "--target", "eng", "--relation", "editor", "--subject", "group:eng#member", "--json"); c != 0 {
+		t.Fatalf("perm grant folder editor code=%d err=%s", c, e)
+	}
+	if c, _, e := runRemote(rootTok, "perm", "restrict", "--type", "folder", "--target", "hr", "--json"); c != 0 {
+		t.Fatalf("perm restrict hr code=%d err=%s", c, e)
+	}
+	if c, out, e := runRemote(rootTok, "perm", "get", "--type", "folder", "--target", "hr", "--json"); c != 0 || !strings.Contains(out, `"restricted": true`) {
+		t.Fatalf("perm get hr code=%d out=%s err=%s", c, out, e)
+	}
+
+	// 2. knote sync: sync local directory into eng/ twice (2nd run unchanged), then delete extra.
+	syncDir := t.TempDir()
+	mustWriteCLIFile(t, filepath.Join(syncDir, "arch.md"), "# Architecture\n\n## Core\n\nREMOTE_SYNC_ARCH_CANARY.\n")
+	mustWriteCLIFile(t, filepath.Join(syncDir, "sub", "guide.md"), "# Guide\n\nSee [[arch]].\n")
+
+	c, out, e := runRemote(aliceTok, "sync", syncDir, "--prefix", "eng", "--json")
+	if c != 0 {
+		t.Fatalf("first sync code=%d err=%s", c, e)
+	}
+	var sync1 syncReport
+	if err := json.Unmarshal([]byte(out), &sync1); err != nil {
+		t.Fatalf("decode sync1: %v\n%s", err, out)
+	}
+	if len(sync1.Created) != 2 || len(sync1.Updated) != 0 || len(sync1.Unchanged) != 0 {
+		t.Fatalf("unexpected sync1: %+v", sync1)
+	}
+
+	c, out, e = runRemote(aliceTok, "sync", syncDir, "--prefix", "eng", "--json")
+	if c != 0 {
+		t.Fatalf("second sync code=%d err=%s", c, e)
+	}
+	var sync2 syncReport
+	if err := json.Unmarshal([]byte(out), &sync2); err != nil {
+		t.Fatalf("decode sync2: %v\n%s", err, out)
+	}
+	if len(sync2.Unchanged) != 2 || len(sync2.Created) != 0 || len(sync2.Updated) != 0 {
+		t.Fatalf("expected 2 unchanged on repeat sync, got %+v", sync2)
+	}
+
+	// Modify arch.md and remove sub/guide.md, then run --delete.
+	mustWriteCLIFile(t, filepath.Join(syncDir, "arch.md"), "# Architecture v2\n\n## Core\n\nREMOTE_SYNC_ARCH_CANARY_V2.\n")
+	if err := os.Remove(filepath.Join(syncDir, "sub", "guide.md")); err != nil {
+		t.Fatal(err)
+	}
+	c, out, e = runRemote(aliceTok, "sync", syncDir, "--prefix", "eng", "--delete", "--json")
+	if c != 0 {
+		t.Fatalf("delete sync code=%d err=%s", c, e)
+	}
+	var sync3 syncReport
+	if err := json.Unmarshal([]byte(out), &sync3); err != nil {
+		t.Fatalf("decode sync3: %v\n%s", err, out)
+	}
+	if len(sync3.Updated) != 1 || len(sync3.Deleted) != 1 {
+		t.Fatalf("unexpected sync3: %+v", sync3)
+	}
+
+	// 3. knote doc list / get / put / mv / rm.
+	c, out, e = runRemote(aliceTok, "doc", "list", "--prefix", "eng", "--json")
+	if c != 0 || !strings.Contains(out, "eng/arch.md") {
+		t.Fatalf("doc list code=%d out=%s err=%s", c, out, e)
+	}
+	c, out, e = runRemote(aliceTok, "doc", "get", "eng/arch.md", "--heading", "Core")
+	if c != 0 || !strings.Contains(out, "REMOTE_SYNC_ARCH_CANARY_V2") {
+		t.Fatalf("doc get heading code=%d out=%q err=%s", c, out, e)
+	}
+	c, out, e = runRemote(aliceTok, "doc", "put", "eng/new.md", "--content", "# New\n\nCLI_PUT_BODY.\n", "--create-only", "--json")
+	if c != 0 {
+		t.Fatalf("doc put code=%d err=%s", c, e)
+	}
+	var putOut struct {
+		ETag string `json:"etag"`
+	}
+	if err := json.Unmarshal([]byte(out), &putOut); err != nil || putOut.ETag == "" {
+		t.Fatalf("decode doc put: %v out=%s", err, out)
+	}
+	c, out, e = runRemote(aliceTok, "doc", "mv", "eng/new.md", "eng/renamed.md", "--if-match", putOut.ETag, "--json")
+	if c != 0 || !strings.Contains(out, "eng/renamed.md") {
+		t.Fatalf("doc mv code=%d out=%s err=%s", c, out, e)
+	}
+	c, _, e = runRemote(aliceTok, "doc", "rm", "eng/renamed.md", "--json")
+	if c != 0 {
+		t.Fatalf("doc rm code=%d err=%s", c, e)
+	}
+
+	// 4. Remote knote retrieve --endpoint and knote status --endpoint.
+	c, out, e = runRemote(aliceTok, "retrieve", "--query", "REMOTE_SYNC_ARCH_CANARY_V2", "--json")
+	if c != 0 || !strings.Contains(out, "REMOTE_SYNC_ARCH_CANARY_V2") {
+		t.Fatalf("remote retrieve code=%d out=%s err=%s", c, out, e)
+	}
+	c, out, e = runRemote(aliceTok, "status", "--json")
+	if c != 0 || !strings.Contains(out, `"projection_ready": true`) || !strings.Contains(out, `"knowledge_base_id": "EngKB"`) {
+		t.Fatalf("remote status code=%d out=%s err=%s", c, out, e)
+	}
+}
+
 func clearKnoteEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
@@ -1157,6 +1321,8 @@ func clearKnoteEnv(t *testing.T) {
 		orgIDEnv,
 		bootstrapAdminEnv,
 		readOnlyEnv,
+		remoteEndpointEnv,
+		remoteTokenEnv,
 		authz.APITokenEnv,
 	} {
 		t.Setenv(name, "")
