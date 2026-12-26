@@ -36,18 +36,12 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runPermCommand(args[1:], stdout, stderr)
 	case "sync":
 		return runSyncCommand(args[1:], stdout, stderr)
-	case "build":
-		return runBuildCommand(args[1:], stdout, stderr)
 	case "retrieve":
 		return runRetrieveCommand(args[1:], stdout, stderr)
-	case "reconcile":
-		return runReconcileCommand(args[1:], stdout, stderr)
-	case "acl":
-		return runACLCommand(args[1:], stdout, stderr)
-	case "revoke":
-		return runRevokeCommand(args[1:], stdout, stderr)
 	case "status":
 		return runStatusCommand(args[1:], stdout, stderr)
+	case "revoke":
+		return runRevokeCommand(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "version=%s commit=%s date=%s\n", version, commit, date)
 		return 0
@@ -93,12 +87,9 @@ func printCLIUsage(w io.Writer) {
   knote doc <cmd> [flags]          Manage remote documents (list, get, put, rm, mv)
   knote perm <cmd> [flags]         Manage remote ReBAC permissions (get, grant, revoke, restrict, unrestrict)
   knote sync [flags] <dir>         Synchronize a local Markdown directory to remote knote server
-  knote retrieve [flags]           Retrieve pre-authorized evidence (remote --endpoint or local)
-  knote status [flags]             Show remote server health/scope status or local workspace status
-  knote revoke [flags]             Revoke resources or refresh bundle on running server
-  knote build [flags]              Build legacy offline immutable knowledge bundle
-  knote reconcile [flags]          Project and reconcile legacy structural OpenFGA tuples
-  knote acl [flags]                Compile and sync legacy .knote/acl.yaml grants
+  knote retrieve [flags]           Retrieve pre-authorized evidence from remote server (or --fake)
+  knote status [flags]             Show remote server health and scope status
+  knote revoke [flags]             Revoke resources or refresh scope on running server
   knote version                    Print version metadata
 `)
 }

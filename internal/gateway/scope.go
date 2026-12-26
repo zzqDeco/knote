@@ -24,9 +24,8 @@ type ScopeProvider interface {
 }
 
 // RevocationPathResolver is optionally implemented by ScopeProvider (such as
-// *authorized.BundleEvidenceLoader or *authorized.CatalogEvidenceLoader) to
-// expand workspace source file paths or folder prefixes into serving resource
-// IDs for revocation/retirement.
+// *authorized.CatalogEvidenceLoader) to expand workspace source file paths or
+// folder prefixes into serving resource IDs for revocation/retirement.
 type RevocationPathResolver interface {
 	ResolveRevocationTargets(ctx context.Context, sourcePaths []string) ([]protocol.ResourceID, error)
 }

@@ -20,6 +20,16 @@ type TupleWriteRequest struct {
 	Deletes              []Tuple `json:"deletes,omitempty"`
 }
 
+func tupleLess(left, right Tuple) bool {
+	if left.Object != right.Object {
+		return left.Object < right.Object
+	}
+	if left.Relation != right.Relation {
+		return left.Relation < right.Relation
+	}
+	return left.User < right.User
+}
+
 func (r TupleWriteRequest) Validate() error {
 	if err := validateStoreID(r.StoreID); err != nil {
 		return err

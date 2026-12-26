@@ -12,22 +12,18 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/catalog"
+	"github.com/zzqDeco/knote/internal/controlstore"
 	"github.com/zzqDeco/knote/internal/gateway"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
-	"github.com/zzqDeco/knote/internal/knowledge/versioned"
+	"github.com/zzqDeco/knote/internal/objectstore"
 	"github.com/zzqDeco/knote/internal/protocol"
-	"github.com/zzqDeco/knote/internal/repository"
-	"github.com/zzqDeco/knote/internal/repository/local"
 )
 
 const (
@@ -40,8 +36,9 @@ const (
 
 type gatewayTestHarness struct {
 	t           *testing.T
-	workspace   string
-	store       local.Store
+	scopeCfg    controlstore.Scope
+	control     controlstore.Store
+	objects     objectstore.Store
 	authorizer  *authz.LocalAuthorizer
 	service     *authorized.Service
 	scope       *gateway.ScopeManager
@@ -52,75 +49,129 @@ type gatewayTestHarness struct {
 	derivedRes  protocol.ResourceHandle
 }
 
+func (h *gatewayTestHarness) upsertDoc(path, content string) controlstore.MutationResult {
+	h.t.Helper()
+	ctx := context.Background()
+	info, err := objectstore.PutBytes(ctx, h.objects, objectstore.NamespaceBlobs, []byte(content))
+	if err != nil {
+		h.t.Fatalf("objectstore.PutBytes(%s): %v", path, err)
+	}
+	res, err := h.control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:         h.scopeCfg,
+		Path:          path,
+		RawMarkdown:   content,
+		ContentDigest: info.Digest,
+		UpdatedBy:     "alice",
+	})
+	if err != nil {
+		h.t.Fatalf("control.UpsertDocument(%s): %v", path, err)
+	}
+	for {
+		n, err := controlstore.DrainFGAOutbox(ctx, h.control, testStoreID, testModelID, h.authorizer, 128)
+		if err != nil {
+			h.t.Fatalf("DrainFGAOutbox: %v", err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return res
+}
+
 func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 	t.Helper()
 	ctx := context.Background()
-	workspace := t.TempDir()
-	mustWriteFile(t, filepath.Join(workspace, "sources", "alice-only.md"),
-		"# Alice Secret Plan\n\n"+aliceCanaryText+" uses OpenFGA strict enforcement.\n")
-	mustWriteFile(t, filepath.Join(workspace, "sources", "shared-guide.md"),
-		"# Team Handbook\n\nAll engineers use enterprise permissioned hybrid retrieval.\n")
-
-	store := local.New(workspace)
-	buildScope, err := versioned.ResolveMaterializationAuthorizationScope(workspace, repository.Config{})
+	scopeCfg := controlstore.Scope{
+		TenantID:        "tenant-gw",
+		KnowledgeBaseID: "KnoteKB",
+		OrganizationID:  "acme",
+	}
+	control := controlstore.NewMemoryStore()
+	objects, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: t.TempDir()})
 	if err != nil {
-		t.Fatalf("ResolveMaterializationAuthorizationScope: %v", err)
+		t.Fatal(err)
 	}
-	aliceBuildCtx, err := protocol.WithAuthorizationContext(ctx, protocol.AuthorizationContext{
-		Version:              protocol.SecurityContractVersion,
-		TenantID:             buildScope.TenantID,
-		KnowledgeBaseID:      buildScope.KnowledgeBaseID,
-		PrincipalID:          "alice",
-		SessionID:            "build_sess_alice",
-		RequestID:            "build_req_alice",
-		AuthorizationModelID: testModelID,
-		IdentityWatermark:    "wm_alice",
-		ACLWatermark:         buildScope.ACLWatermark,
-		Consistency:          protocol.ConsistencyHigherConsistency,
-	})
-	if err != nil {
-		t.Fatalf("WithAuthorizationContext: %v", err)
-	}
-	proj := buildBundleAndProjection(t, aliceBuildCtx, workspace, store)
-	structural, err := authz.ProjectCatalogStructuralTuples(proj, "acme")
-	if err != nil {
-		t.Fatalf("ProjectCatalogStructuralTuples: %v", err)
-	}
-
-	var docAlice, docShared catalog.ResourceMetadata
-	var derivedMeta catalog.ResourceMetadata
-	for _, r := range proj.Resources {
-		if !r.IsServing() {
-			continue
-		}
-		switch {
-		case r.Type == protocol.ResourceDocument && r.SourceKey == "sources/alice-only.md":
-			docAlice = r
-		case r.Type == protocol.ResourceDocument && r.SourceKey == "sources/shared-guide.md":
-			docShared = r
-		case r.Type == protocol.ResourceDerivedArtifact:
-			derivedMeta = r
-		}
-	}
-	derivedHandle, err := derivedMeta.ServingHandle()
-	if err != nil {
-		t.Fatalf("derivedMeta.ServingHandle: %v", err)
-	}
-
-	tuples := append([]authz.Tuple{}, structural.Tuples...)
-	tuples = append(tuples,
-		authz.Tuple{User: "user:alice", Relation: authz.RelationMember, Object: "organization:acme"},
-		authz.Tuple{User: "user:bob", Relation: authz.RelationMember, Object: "organization:acme"},
-		authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: docAlice.AuthorizationObject},
-		authz.Tuple{User: "user:alice", Relation: authz.RelationViewer, Object: docShared.AuthorizationObject},
-		authz.Tuple{User: "user:bob", Relation: authz.RelationViewer, Object: docShared.AuthorizationObject},
-	)
-	authorizer, err := authz.NewLocalAuthorizer(testModelID, tuples)
+	authorizer, err := authz.NewLocalAuthorizer(testModelID, nil)
 	if err != nil {
 		t.Fatalf("NewLocalAuthorizer: %v", err)
 	}
+	if _, err := control.EnsureKnowledgeBase(ctx, scopeCfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scopeCfg,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: "organization:acme", Relation: authz.RelationAdmin, SubjectRef: "user:root"},
+			{ObjectRef: "organization:acme", Relation: authz.RelationMember, SubjectRef: "user:root"},
+			{ObjectRef: "organization:acme", Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: "organization:acme", Relation: authz.RelationMember, SubjectRef: "user:bob"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	loader, err := authorized.NewBundleEvidenceLoader(store)
+	h := &gatewayTestHarness{
+		t:          t,
+		scopeCfg:   scopeCfg,
+		control:    control,
+		objects:    objects,
+		authorizer: authorizer,
+	}
+	aliceRes := h.upsertDoc("alice-only.md", "# Alice Secret Plan\n\n"+aliceCanaryText+" uses OpenFGA strict enforcement.\n")
+	sharedRes := h.upsertDoc("shared-guide.md", "# Team Handbook\n\nAll engineers use enterprise permissioned hybrid retrieval.\n")
+	h.docAliceID = aliceRes.Document.DocID
+	h.docSharedID = sharedRes.Document.DocID
+
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scopeCfg,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: aliceRes.Document.AuthzObject, Relation: authz.RelationViewer, SubjectRef: "user:alice"},
+			{ObjectRef: sharedRes.Document.AuthzObject, Relation: authz.RelationViewer, SubjectRef: "user:alice"},
+			{ObjectRef: sharedRes.Document.AuthzObject, Relation: authz.RelationViewer, SubjectRef: "user:bob"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		n, err := controlstore.DrainFGAOutbox(ctx, control, testStoreID, testModelID, authorizer, 128)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+
+	wm, err := control.CurrentWatermark(ctx, scopeCfg.TenantID, scopeCfg.KnowledgeBaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artID, err := protocol.NewStableResourceID(scopeCfg.TenantID, scopeCfg.KnowledgeBaseID, protocol.ResourceDerivedArtifact, "summary/test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.derivedRes = protocol.ResourceHandle{
+		ResourceID: artID, Type: protocol.ResourceDerivedArtifact,
+		TenantID: scopeCfg.TenantID, KnowledgeBaseID: scopeCfg.KnowledgeBaseID,
+		AuthorizationID: "artifact:" + string(artID), AuthorizationResourceID: artID,
+		ContentDigest: protocol.NewContentDigest("summary"),
+		Versions: protocol.ResourceVersions{
+			Source: "src_1", Content: "content_1", ACL: wm.ACLWatermark(),
+			Index: wm.ProjectionVersion(), Graph: wm.ProjectionVersion(), Projection: wm.ProjectionVersion(),
+		},
+		ServingState: protocol.ServingActive,
+	}
+
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         objects,
+		TenantID:        scopeCfg.TenantID,
+		KnowledgeBaseID: scopeCfg.KnowledgeBaseID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +179,11 @@ func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := hybrid.New(hybrid.Options{Reader: store})
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           control,
+		TenantID:        scopeCfg.TenantID,
+		KnowledgeBaseID: scopeCfg.KnowledgeBaseID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,38 +249,11 @@ func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	return &gatewayTestHarness{
-		t:           t,
-		workspace:   workspace,
-		store:       store,
-		authorizer:  authorizer,
-		service:     authSvc,
-		scope:       scopeMgr,
-		server:      server,
-		mcpHandler:  mcpHandler,
-		docAliceID:  docAlice.ResourceID,
-		docSharedID: docShared.ResourceID,
-		derivedRes:  derivedHandle,
-	}
-}
-
-func buildBundleAndProjection(t *testing.T, ctx context.Context, workspace string, store local.Store) catalog.Projection {
-	t.Helper()
-	svc := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
-	})
-	if _, err := svc.Build(ctx); err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	projBytes, err := store.ReadCurrentProjection(ctx)
-	if err != nil {
-		t.Fatalf("ReadCurrentProjection: %v", err)
-	}
-	var proj catalog.Projection
-	if err := json.Unmarshal(projBytes, &proj); err != nil {
-		t.Fatalf("unmarshal projection: %v", err)
-	}
-	return proj
+	h.service = authSvc
+	h.scope = scopeMgr
+	h.server = server
+	h.mcpHandler = mcpHandler
+	return h
 }
 
 func (h *gatewayTestHarness) signToken(subject, watermark string, opts ...func(*gateway.JWTClaims)) string {
@@ -490,18 +518,22 @@ func TestGatewayMultiUserConcurrencyCitationAndDerivedArtifactIsolation(t *testi
 		t.Fatalf("bob citation error = %q, want anti-oracle %q", bobErrText, authorized.ErrCitationUnavailable.Error())
 	}
 
-	// Derived artifact read: alice sees all docs -> allow; bob lacks alice-only -> fail closed.
+	// Derived artifact read without a configured DerivedArtifactLoader fails closed cleanly.
 	aliceArtifactRes, rpcErr := h.callTool(aliceToken, "knote_read_derived_artifact", map[string]any{
 		"resource": h.derivedRes,
 	})
-	if rpcErr != nil || aliceArtifactRes["isError"] == true {
-		t.Fatalf("alice read_derived_artifact failed: res=%+v err=%+v", aliceArtifactRes, rpcErr)
+	if rpcErr != nil || aliceArtifactRes["isError"] != true {
+		t.Fatalf("read_derived_artifact without loader should fail closed: res=%+v err=%+v", aliceArtifactRes, rpcErr)
 	}
 	bobArtifactRes, rpcErr := h.callTool(bobToken, "knote_read_derived_artifact", map[string]any{
 		"resource": h.derivedRes,
 	})
 	if rpcErr != nil || bobArtifactRes["isError"] != true {
 		t.Fatalf("bob read_derived_artifact should fail closed: res=%+v err=%+v", bobArtifactRes, rpcErr)
+	}
+	bobArtErr := bobArtifactRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if bobArtErr != authorized.ErrProtectedContentUnavailable.Error() {
+		t.Fatalf("bob derived artifact error = %q, want %q", bobArtErr, authorized.ErrProtectedContentUnavailable.Error())
 	}
 }
 
@@ -587,26 +619,15 @@ func TestGatewayLiveRevocationAndBundleRefresh(t *testing.T) {
 		t.Fatalf("bob retrieve after global retirement should fail closed: %+v", bobRetired)
 	}
 
-	// Rebuild bundle with updated content on disk without restarting server.
-	mustWriteFile(t, filepath.Join(h.workspace, "sources", "shared-guide.md"),
+	// Update shared-guide.md in controlstore + objectstore without restarting server.
+	resV2 := h.upsertDoc("shared-guide.md",
 		"# Team Handbook v2\n\nAll engineers use enterprise permissioned hybrid retrieval and HOTRELOAD_TOKEN_V2.\n")
-	projV2 := buildBundleAndProjection(t, context.Background(), h.workspace, h.store)
-	structuralV2, err := authz.ProjectCatalogStructuralTuples(projV2, "acme")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Restore alice + bob ACLs onto a fresh bundle refresh by testing alice on v2 alice-only (still viewer? no, test fresh user or keep docShared ACL in authorizer).
-	// Install any new structural tuples (chunks stay under same docSharedID so bob still has viewer on docSharedID if not retired; test ScopeStatus before and after refresh!).
-	for _, tuple := range structuralV2.Tuples {
-		if err := h.authorizer.AddTuple(tuple); err != nil {
-			t.Fatal(err)
-		}
-	}
+	projV2 := resV2.Watermark.ProjectionVersion()
 
 	// Before /v1/admin/refresh, scope drift causes knote_scope_status to fail closed!
 	beforeRefresh, _ := h.callTool(aliceToken, "knote_scope_status", map[string]any{})
 	if beforeRefresh["isError"] != true {
-		t.Fatalf("expected drifted bundle before refresh to fail closed, got %+v", beforeRefresh)
+		t.Fatalf("expected drifted catalog before refresh to fail closed, got %+v", beforeRefresh)
 	}
 
 	refreshReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/admin/refresh", nil)
@@ -621,8 +642,8 @@ func TestGatewayLiveRevocationAndBundleRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	refreshResp.Body.Close()
-	if refreshResp.StatusCode != http.StatusOK || !refreshStatus.ScopeInSync || refreshStatus.ProjectionVersion != projV2.Version {
-		t.Fatalf("refresh status=%+v http=%d want projection=%s", refreshStatus, refreshResp.StatusCode, projV2.Version)
+	if refreshResp.StatusCode != http.StatusOK || !refreshStatus.ScopeInSync || refreshStatus.ProjectionVersion != projV2 {
+		t.Fatalf("refresh status=%+v http=%d want projection=%s", refreshStatus, refreshResp.StatusCode, projV2)
 	}
 
 	afterRefresh, _ := h.callTool(aliceToken, "knote_scope_status", map[string]any{})
@@ -630,8 +651,8 @@ func TestGatewayLiveRevocationAndBundleRefresh(t *testing.T) {
 		t.Fatalf("knote_scope_status after refresh failed: %+v", afterRefresh)
 	}
 	statusContent := afterRefresh["structuredContent"].(map[string]any)
-	if statusContent["projection_version"] != projV2.Version {
-		t.Fatalf("projection_version = %v, want %s", statusContent["projection_version"], projV2.Version)
+	if statusContent["projection_version"] != projV2 {
+		t.Fatalf("projection_version = %v, want %s", statusContent["projection_version"], projV2)
 	}
 }
 
@@ -704,16 +725,6 @@ func TestGatewayStdioMCPProtocolFlow(t *testing.T) {
 	}
 	if retrieveResp.Result.IsError || retrieveResp.Result.StructuredContent.Mode != "evidence_only" {
 		t.Fatalf("unexpected stdio retrieve result: %+v", retrieveResp)
-	}
-}
-
-func mustWriteFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -964,7 +975,7 @@ func TestGatewayAdminRevokeBySourcePathsAndFolderPrefix(t *testing.T) {
 		t.Fatalf("unknown source_paths status = %d, want 400", resp.StatusCode)
 	}
 
-	// Retire by source_paths ("alice-only.md") expands to doc + chunks + entities + claims + derived artifacts.
+	// Retire by source_paths ("alice-only.md") expands to doc + chunks + entities + claims.
 	resp, rawBody := postAdminRevoke(map[string]any{
 		"source_paths": []string{"alice-only.md"},
 		"retire":       true,

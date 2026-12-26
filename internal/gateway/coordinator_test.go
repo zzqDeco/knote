@@ -250,10 +250,10 @@ func runMultiReplicaCoordinatorSuite(
 		t.Fatalf("replica2 leaked retired document content: %s", body)
 	}
 
-	// 4. Rebuild workspace bundle, call /v1/admin/refresh on Replica 1 -> Replica 2 adopts the new projection version!
-	mustWriteFile(t, filepath.Join(base.workspace, "sources", "shared-guide.md"),
+	// 4. Update document in controlstore, call /v1/admin/refresh on Replica 1 -> Replica 2 adopts the new projection version!
+	resV2 := base.upsertDoc("shared-guide.md",
 		"# Team Handbook v2\n\nUpdated multi-replica cluster refresh guide.\n")
-	newProj := buildBundleAndProjection(t, context.Background(), base.workspace, base.store)
+	newProjVer := resV2.Watermark.ProjectionVersion()
 	refStatus, refBody := doPostJSON(t, replica1.URL+"/v1/admin/refresh", testAdminToken, "")
 	if refStatus != http.StatusOK {
 		t.Fatalf("replica1 /v1/admin/refresh failed: status=%d body=%s", refStatus, refBody)
@@ -261,8 +261,8 @@ func runMultiReplicaCoordinatorSuite(
 
 	scopeReq := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"knote_scope_status","arguments":{}}}`
 	status, body = doPostJSON(t, replica2.URL+"/mcp", aliceJWT, scopeReq)
-	if status != http.StatusOK || !strings.Contains(body, newProj.Version) {
-		t.Fatalf("replica2 did not sync refreshed projection %s: status=%d body=%s", newProj.Version, status, body)
+	if status != http.StatusOK || !strings.Contains(body, newProjVer) {
+		t.Fatalf("replica2 did not sync refreshed projection %s: status=%d body=%s", newProjVer, status, body)
 	}
 
 	// 5. Late-joining Replica 3 bootstraps directly onto ClusterEpoch > 1 with all retired resources enforced!
@@ -270,8 +270,8 @@ func runMultiReplicaCoordinatorSuite(
 	replica3 := buildReplicaServer(t, base, base.authorizer, coord3, lim3, 100)
 	defer replica3.Close()
 	status, body = doPostJSON(t, replica3.URL+"/mcp", aliceJWT, scopeReq)
-	if status != http.StatusOK || !strings.Contains(body, newProj.Version) {
-		t.Fatalf("late-joining replica3 did not bootstrap cluster state %s: status=%d body=%s", newProj.Version, status, body)
+	if status != http.StatusOK || !strings.Contains(body, newProjVer) {
+		t.Fatalf("late-joining replica3 did not bootstrap cluster state %s: status=%d body=%s", newProjVer, status, body)
 	}
 }
 
@@ -284,7 +284,12 @@ func buildReplicaServer(
 	rpm int,
 ) *httptest.Server {
 	t.Helper()
-	loader, err := authorized.NewBundleEvidenceLoader(base.store)
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         base.control,
+		Objects:         base.objects,
+		TenantID:        base.scopeCfg.TenantID,
+		KnowledgeBaseID: base.scopeCfg.KnowledgeBaseID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +297,11 @@ func buildReplicaServer(
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := hybrid.New(hybrid.Options{Reader: base.store})
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           base.control,
+		TenantID:        base.scopeCfg.TenantID,
+		KnowledgeBaseID: base.scopeCfg.KnowledgeBaseID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

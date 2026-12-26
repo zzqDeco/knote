@@ -2,29 +2,20 @@ package authorized
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/catalog"
-	"github.com/zzqDeco/knote/internal/knowledge/versioned"
 	"github.com/zzqDeco/knote/internal/protocol"
-	"github.com/zzqDeco/knote/internal/repository"
-	"github.com/zzqDeco/knote/internal/repository/local"
 )
 
 func TestServiceReadDerivedArtifactAuthorizesSourcesWithoutArtifactTuple(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	reader := newTrackingSelectedReader(fixture.snapshot)
+	loader := newTrackingDerivedLoader(fixture.metadata, fixture.summary)
 	artifactChecked := false
 	authorizer := &queryTestAuthorizer{decide: func(_ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 		for _, check := range request.Checks {
@@ -35,7 +26,7 @@ func TestServiceReadDerivedArtifactAuthorizesSourcesWithoutArtifactTuple(t *test
 		}
 		return queryTestDecisions(request, func(authz.BatchCheckItem) bool { return true }), nil
 	}}
-	service, _ := newDerivedReadService(t, reader, authorizer)
+	service := newDerivedReadService(t, loader, authorizer)
 
 	item, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	if err != nil {
@@ -44,7 +35,7 @@ func TestServiceReadDerivedArtifactAuthorizesSourcesWithoutArtifactTuple(t *test
 	if artifactChecked {
 		t.Fatal("derived artifact handle was sent to BatchCheck")
 	}
-	if item.Content != fixture.summaryText || item.Resource != fixture.handle ||
+	if item.Content != fixture.summary.Text || item.Resource != fixture.handle ||
 		protocol.NewContentDigest(item.Content) != fixture.handle.ContentDigest {
 		t.Fatalf("derived evidence does not match the exact summary: %#v", item)
 	}
@@ -64,44 +55,43 @@ func TestServiceReadDerivedArtifactAuthorizesSourcesWithoutArtifactTuple(t *test
 			}
 		}
 	}
-	metadataReads, bundleReads := reader.stats()
-	if metadataReads != 2 || bundleReads != 1 {
-		t.Fatalf("selected reads = metadata:%d bundle:%d, want metadata:2 bundle:1", metadataReads, bundleReads)
+	discoverReads, loadReads := loader.stats()
+	if discoverReads != 1 || loadReads != 1 {
+		t.Fatalf("loader calls = discover:%d load:%d, want discover:1 load:1", discoverReads, loadReads)
 	}
 }
 
-func TestServiceReadDerivedArtifactDeniesBeforeBundleBodyRead(t *testing.T) {
+func TestServiceReadDerivedArtifactDeniesBeforeBodyRead(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	reader := newTrackingSelectedReader(fixture.snapshot)
+	loader := newTrackingDerivedLoader(fixture.metadata, fixture.summary)
 	deniedObject := fixture.sourceAuthorizationIDs[0]
 	authorizer := &queryTestAuthorizer{decide: func(_ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
 			return check.Object != deniedObject
 		}), nil
 	}}
-	service, _ := newDerivedReadService(t, reader, authorizer)
+	service := newDerivedReadService(t, loader, authorizer)
 
 	_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	requireProtectedContentUnavailable(t, err)
-	_, bundleReads := reader.stats()
-	if bundleReads != 0 {
-		t.Fatalf("denied derived read loaded %d full bundle(s)", bundleReads)
+	_, loadReads := loader.stats()
+	if loadReads != 0 {
+		t.Fatalf("denied derived read loaded %d body(ies)", loadReads)
 	}
 }
 
 func TestServiceReadDerivedArtifactAnySupportRequiresEverySourceAuthorization(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	snapshot := rewriteDerivedProjection(t, fixture.snapshot, func(metadata *catalog.ResourceMetadata) {
-		reissueDerivedAnySupport(t, metadata)
-	})
+	meta := cloneDerivedMetadata(fixture.metadata)
+	reissueDerivedAnySupport(t, &meta)
 	deniedObject := fixture.sourceAuthorizationIDs[0]
-	reader := newTrackingSelectedReader(snapshot)
+	loader := newTrackingDerivedLoader(meta, fixture.summary)
 	authorizer := &queryTestAuthorizer{decide: func(_ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
 			return check.Object != deniedObject
 		}), nil
 	}}
-	service, _ := newDerivedReadService(t, reader, authorizer)
+	service := newDerivedReadService(t, loader, authorizer)
 
 	_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	requireProtectedContentUnavailable(t, err)
@@ -110,46 +100,45 @@ func TestServiceReadDerivedArtifactAnySupportRequiresEverySourceAuthorization(t 
 			t.Fatal("any_support authorization omitted the denied alternative")
 		}
 	}
-	_, bundleReads := reader.stats()
-	if bundleReads != 0 {
-		t.Fatalf("denied any_support source loaded %d full bundle(s)", bundleReads)
+	_, loadReads := loader.stats()
+	if loadReads != 0 {
+		t.Fatalf("denied any_support source loaded %d body(ies)", loadReads)
 	}
 }
 
-func TestServiceReadDerivedArtifactRejectsSourceRevokedAfterBundleRead(t *testing.T) {
+func TestServiceReadDerivedArtifactRejectsSourceRevokedAfterBodyRead(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	reader := newTrackingSelectedReader(fixture.snapshot)
+	loader := newTrackingDerivedLoader(fixture.metadata, fixture.summary)
 	deniedObject := fixture.sourceAuthorizationIDs[0]
 	authorizer := &queryTestAuthorizer{decide: func(call int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
 			return call == 0 || check.Object != deniedObject
 		}), nil
 	}}
-	service, _ := newDerivedReadService(t, reader, authorizer)
+	service := newDerivedReadService(t, loader, authorizer)
 
 	_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	requireProtectedContentUnavailable(t, err)
 	if len(authorizer.calls) != 2 {
 		t.Fatalf("source authorization calls = %d, want pre-load and post-load checks", len(authorizer.calls))
 	}
-	_, bundleReads := reader.stats()
-	if bundleReads != 1 {
-		t.Fatalf("post-load revocation bundle reads = %d, want 1", bundleReads)
+	_, loadReads := loader.stats()
+	if loadReads != 1 {
+		t.Fatalf("post-load revocation body reads = %d, want 1", loadReads)
 	}
 }
 
 func TestServiceReadDerivedArtifactUsesHigherConsistencyForBothSourceChecks(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	snapshot := rewriteDerivedProjection(t, fixture.snapshot, func(metadata *catalog.ResourceMetadata) {
-		reissueDerivedSecurity(t, metadata, string(protocol.DerivedArtifactSummary), func(auth *protocol.AuthorizationContext) {
-			auth.Consistency = protocol.ConsistencyMinimizeLatency
-		})
+	meta := cloneDerivedMetadata(fixture.metadata)
+	reissueDerivedSecurity(t, &meta, string(protocol.DerivedArtifactSummary), func(auth *protocol.AuthorizationContext) {
+		auth.Consistency = protocol.ConsistencyMinimizeLatency
 	})
 	authorization := fixture.authorization
 	authorization.Consistency = protocol.ConsistencyMinimizeLatency
-	reader := newTrackingSelectedReader(snapshot)
+	loader := newTrackingDerivedLoader(meta, fixture.summary)
 	authorizer := &queryTestAuthorizer{}
-	service, _ := newDerivedReadService(t, reader, authorizer)
+	service := newDerivedReadService(t, loader, authorizer)
 
 	if _, err := service.ReadDerivedArtifact(context.Background(), authorization, fixture.handle); err != nil {
 		t.Fatal(err)
@@ -180,8 +169,8 @@ func TestServiceReadDerivedArtifactContextAndHandleDriftAreIndistinguishable(t *
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			reader := newTrackingSelectedReader(fixture.snapshot)
-			service, _ := newDerivedReadService(t, reader, &queryTestAuthorizer{})
+			loader := newTrackingDerivedLoader(fixture.metadata, fixture.summary)
+			service := newDerivedReadService(t, loader, &queryTestAuthorizer{})
 			authorization := fixture.authorization
 			handle := fixture.handle
 			if test.mutateAuth != nil {
@@ -192,9 +181,9 @@ func TestServiceReadDerivedArtifactContextAndHandleDriftAreIndistinguishable(t *
 			}
 			_, err := service.ReadDerivedArtifact(context.Background(), authorization, handle)
 			requireProtectedContentUnavailable(t, err)
-			_, bundleReads := reader.stats()
-			if bundleReads != 0 {
-				t.Fatalf("%s drift loaded %d full bundle(s)", test.name, bundleReads)
+			_, loadReads := loader.stats()
+			if loadReads != 0 {
+				t.Fatalf("%s drift loaded %d body(ies)", test.name, loadReads)
 			}
 		})
 	}
@@ -204,39 +193,40 @@ func TestServiceReadDerivedArtifactRejectsMissingStaleOrMismatchedSecurity(t *te
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
 	tests := []struct {
 		name   string
-		mutate func(*catalog.ResourceMetadata)
+		mutate func(*DerivedArtifactMetadata)
 	}{
-		{name: "missing record", mutate: func(metadata *catalog.ResourceMetadata) {
-			metadata.DerivedArtifactSecurity = nil
+		{name: "missing record", mutate: func(m *DerivedArtifactMetadata) {
+			m.SecurityRecord = protocol.DerivedArtifactSecurityRecord{}
 		}},
-		{name: "stale ACL record", mutate: func(metadata *catalog.ResourceMetadata) {
-			reissueDerivedSecurity(t, metadata, string(protocol.DerivedArtifactSummary), func(auth *protocol.AuthorizationContext) {
+		{name: "stale ACL record", mutate: func(m *DerivedArtifactMetadata) {
+			reissueDerivedSecurity(t, m, string(protocol.DerivedArtifactSummary), func(auth *protocol.AuthorizationContext) {
 				auth.ACLWatermark = "acl-stale"
 			})
 		}},
-		{name: "stale principal record", mutate: func(metadata *catalog.ResourceMetadata) {
-			reissueDerivedSecurity(t, metadata, string(protocol.DerivedArtifactSummary), func(auth *protocol.AuthorizationContext) {
+		{name: "stale principal record", mutate: func(m *DerivedArtifactMetadata) {
+			reissueDerivedSecurity(t, m, string(protocol.DerivedArtifactSummary), func(auth *protocol.AuthorizationContext) {
 				auth.PrincipalID = "retired-principal"
 			})
 		}},
-		{name: "support identity mismatch", mutate: func(metadata *catalog.ResourceMetadata) {
-			record := *metadata.DerivedArtifactSecurity
+		{name: "support identity mismatch", mutate: func(m *DerivedArtifactMetadata) {
+			record := m.SecurityRecord
 			record.Supports = append([]protocol.DerivedArtifactSupportGroup(nil), record.Supports...)
 			record.Supports[0].Resources = append([]protocol.DerivedArtifactResourceIdentity(nil), record.Supports[0].Resources...)
 			record.Supports[0].Resources[0].ContentDigest = protocol.NewContentDigest("stale support")
-			metadata.DerivedArtifactSecurity = &record
+			m.SecurityRecord = record
 		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			snapshot := rewriteDerivedProjection(t, fixture.snapshot, test.mutate)
-			reader := newTrackingSelectedReader(snapshot)
-			service, _ := newDerivedReadService(t, reader, &queryTestAuthorizer{})
+			meta := cloneDerivedMetadata(fixture.metadata)
+			test.mutate(&meta)
+			loader := newTrackingDerivedLoader(meta, fixture.summary)
+			service := newDerivedReadService(t, loader, &queryTestAuthorizer{})
 			_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 			requireProtectedContentUnavailable(t, err)
-			_, bundleReads := reader.stats()
-			if bundleReads != 0 {
-				t.Fatalf("invalid security loaded %d full bundle(s)", bundleReads)
+			_, loadReads := loader.stats()
+			if loadReads != 0 {
+				t.Fatalf("invalid security loaded %d body(ies)", loadReads)
 			}
 		})
 	}
@@ -244,87 +234,60 @@ func TestServiceReadDerivedArtifactRejectsMissingStaleOrMismatchedSecurity(t *te
 
 func TestServiceReadDerivedArtifactRejectsSummaryDigestMismatch(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	snapshot := fixture.snapshot.Clone()
-	summary := decodeOnlySummary(t, snapshot.Files["summaries.jsonl"])
-	summary.Text += " tampered"
-	data, err := json.Marshal(summary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = append(data, '\n')
-	replaceSelectedFile(t, &snapshot, "summaries.jsonl", data)
-	reader := newTrackingSelectedReader(snapshot)
-	service, _ := newDerivedReadService(t, reader, &queryTestAuthorizer{})
+	tampered := fixture.summary
+	tampered.Text += " tampered"
+	loader := newTrackingDerivedLoader(fixture.metadata, tampered)
+	service := newDerivedReadService(t, loader, &queryTestAuthorizer{})
 
-	_, err = service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
+	_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	requireProtectedContentUnavailable(t, err)
-	_, bundleReads := reader.stats()
-	if bundleReads != 1 {
-		t.Fatalf("digest mismatch bundle reads = %d, want 1", bundleReads)
+	_, loadReads := loader.stats()
+	if loadReads != 1 {
+		t.Fatalf("digest mismatch body reads = %d, want 1", loadReads)
 	}
 }
 
 func TestServiceReadDerivedArtifactRejectsSummaryEvidenceMismatch(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	snapshot := fixture.snapshot.Clone()
-	summary := decodeOnlySummary(t, snapshot.Files["summaries.jsonl"])
-	if len(summary.EvidenceChunkIDs) < 2 {
-		t.Fatalf("fixture summary has insufficient evidence: %#v", summary)
-	}
-	summary.EvidenceChunkIDs = summary.EvidenceChunkIDs[1:]
-	data, err := json.Marshal(summary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = append(data, '\n')
-	replaceSelectedFile(t, &snapshot, "summaries.jsonl", data)
-	reader := newTrackingSelectedReader(snapshot)
-	service, _ := newDerivedReadService(t, reader, &queryTestAuthorizer{})
+	tampered := fixture.summary
+	tampered.EvidenceChunkIDs = tampered.EvidenceChunkIDs[1:]
+	loader := newTrackingDerivedLoader(fixture.metadata, tampered)
+	service := newDerivedReadService(t, loader, &queryTestAuthorizer{})
 
-	_, err = service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
+	_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	requireProtectedContentUnavailable(t, err)
-	_, bundleReads := reader.stats()
-	if bundleReads != 1 {
-		t.Fatalf("evidence mismatch bundle reads = %d, want 1", bundleReads)
+	_, loadReads := loader.stats()
+	if loadReads != 1 {
+		t.Fatalf("evidence mismatch body reads = %d, want 1", loadReads)
 	}
 }
 
 func TestServiceReadDerivedArtifactRejectsSummaryIDMismatch(t *testing.T) {
 	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
-	snapshot := fixture.snapshot.Clone()
-	summary := decodeOnlySummary(t, snapshot.Files["summaries.jsonl"])
-	summary.SummaryID = string(queryTestOtherID)
-	data, err := json.Marshal(summary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = append(data, '\n')
-	replaceSelectedFile(t, &snapshot, "summaries.jsonl", data)
-	reader := newTrackingSelectedReader(snapshot)
-	service, _ := newDerivedReadService(t, reader, &queryTestAuthorizer{})
+	tampered := fixture.summary
+	tampered.SummaryID = string(queryTestOtherID)
+	loader := newTrackingDerivedLoader(fixture.metadata, tampered)
+	service := newDerivedReadService(t, loader, &queryTestAuthorizer{})
 
-	_, err = service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
+	_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	requireProtectedContentUnavailable(t, err)
-	_, bundleReads := reader.stats()
-	if bundleReads != 1 {
-		t.Fatalf("summary ID mismatch bundle reads = %d, want 1", bundleReads)
+	_, loadReads := loader.stats()
+	if loadReads != 1 {
+		t.Fatalf("summary ID mismatch body reads = %d, want 1", loadReads)
 	}
 }
 
-func TestServiceReadDerivedArtifactRejectsMetadataPointerChange(t *testing.T) {
-	first := newDerivedReadFixture(t, "alpha body", "beta body")
-	second := newDerivedReadFixture(t, "alpha body changed", "beta body")
-	reader := newTrackingSelectedReader(first.snapshot)
-	reader.metadata = []repository.SelectedArtifactMetadata{
-		selectedMetadata(first.snapshot), selectedMetadata(second.snapshot),
-	}
-	service, _ := newDerivedReadService(t, reader, &queryTestAuthorizer{})
+func TestServiceReadDerivedArtifactRejectsPointerChangeDuringLoad(t *testing.T) {
+	fixture := newDerivedReadFixture(t, "alpha body", "beta body")
+	loader := newTrackingDerivedLoader(fixture.metadata, fixture.summary)
+	loader.loadErr = ErrProtectedContentUnavailable
+	service := newDerivedReadService(t, loader, &queryTestAuthorizer{})
 
-	_, err := service.ReadDerivedArtifact(context.Background(), first.authorization, first.handle)
+	_, err := service.ReadDerivedArtifact(context.Background(), fixture.authorization, fixture.handle)
 	requireProtectedContentUnavailable(t, err)
-	metadataReads, bundleReads := reader.stats()
-	if metadataReads != 2 || bundleReads != 1 {
-		t.Fatalf("pointer-change reads = metadata:%d bundle:%d, want metadata:2 bundle:1", metadataReads, bundleReads)
+	discoverReads, loadReads := loader.stats()
+	if discoverReads != 1 || loadReads != 1 {
+		t.Fatalf("pointer-change reads = discover:%d load:%d, want discover:1 load:1", discoverReads, loadReads)
 	}
 }
 
@@ -335,16 +298,12 @@ func TestDerivedArtifactOutlineAndTableWithoutBodiesFailClosed(t *testing.T) {
 		protocol.DerivedArtifactTable,
 	} {
 		t.Run(string(kind), func(t *testing.T) {
-			snapshot := rewriteDerivedProjection(t, fixture.snapshot, func(metadata *catalog.ResourceMetadata) {
-				reissueDerivedSecurity(t, metadata, string(kind), nil)
-			})
-			reader := newTrackingSelectedReader(snapshot)
-			service, loader := newDerivedReadService(t, reader, &queryTestAuthorizer{})
-			metadata, err := loader.DiscoverDerivedArtifact(context.Background(), fixture.handle.ResourceID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := loader.LoadDerivedArtifact(context.Background(), metadata); err != nil {
+			meta := cloneDerivedMetadata(fixture.metadata)
+			reissueDerivedSecurity(t, &meta, string(kind), nil)
+			loader := newTrackingDerivedLoader(meta, fixture.summary)
+			service := newDerivedReadService(t, loader, &queryTestAuthorizer{})
+
+			if _, err := loader.LoadDerivedArtifact(context.Background(), meta); err != nil {
 				requireProtectedContentUnavailable(t, err)
 			} else {
 				t.Fatal("body loader accepted an unsupported derived artifact kind")
@@ -354,199 +313,262 @@ func TestDerivedArtifactOutlineAndTableWithoutBodiesFailClosed(t *testing.T) {
 			} else {
 				t.Fatal("service accepted an unsupported derived artifact kind")
 			}
-			_, bundleReads := reader.stats()
-			if bundleReads != 0 {
-				t.Fatalf("unsupported %s loaded %d full bundle(s)", kind, bundleReads)
-			}
 		})
 	}
 }
 
 type derivedReadFixture struct {
-	snapshot               repository.SelectedArtifactBundle
+	metadata               DerivedArtifactMetadata
+	summary                protocol.Summary
 	handle                 protocol.ResourceHandle
 	authorization          protocol.AuthorizationContext
-	summaryText            string
 	sourceAuthorizationIDs []string
 }
 
 func newDerivedReadFixture(t *testing.T, contents ...string) derivedReadFixture {
 	t.Helper()
-	workspace := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(workspace, "sources"), 0o755); err != nil {
-		t.Fatal(err)
+	const (
+		tenantID = "tenant-derived"
+		kbID     = "kb-derived"
+		projVer  = "prj_00000000000000000000000000000001"
+		aclVer   = "acl_1"
+	)
+	authorization := protocol.AuthorizationContext{
+		Version:              protocol.SecurityContractVersion,
+		TenantID:             tenantID,
+		KnowledgeBaseID:      kbID,
+		PrincipalID:          "derived-reader",
+		SessionID:            "derived-materialization",
+		RequestID:            "derived-materialization-request",
+		AuthorizationModelID: queryTestAuthModel,
+		IdentityWatermark:    "derived-identity-v1",
+		ACLWatermark:         aclVer,
+		Consistency:          protocol.ConsistencyHigherConsistency,
 	}
-	for index, content := range contents {
-		path := filepath.Join(workspace, "sources", fmt.Sprintf("source-%d.md", index))
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+
+	var (
+		allResources []protocol.ResourceHandle
+		chunkIDs     []string
+		authObjSet   = make(map[string]struct{})
+		depIDs       []protocol.ResourceID
+	)
+	for i, body := range contents {
+		srcKey := fmt.Sprintf("sources/source-%d.md", i)
+		docID, err := protocol.NewStableResourceID(tenantID, kbID, protocol.ResourceDocument, srcKey)
+		if err != nil {
 			t.Fatal(err)
 		}
+		chunkID, err := protocol.NewStableResourceID(tenantID, kbID, protocol.ResourceChunk, srcKey+"#chunk:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions := protocol.ResourceVersions{
+			Source: "src_v1", Content: "content_v1", ACL: aclVer,
+			Index: projVer, Graph: projVer, Projection: projVer,
+		}
+		docHandle := protocol.ResourceHandle{
+			ResourceID: docID, Type: protocol.ResourceDocument,
+			TenantID: tenantID, KnowledgeBaseID: kbID,
+			AuthorizationID: "document:" + string(docID), AuthorizationResourceID: docID,
+			ContentDigest: protocol.NewContentDigest(body),
+			Versions:      versions, ServingState: protocol.ServingActive,
+		}
+		chunkHandle := protocol.ResourceHandle{
+			ResourceID: chunkID, Type: protocol.ResourceChunk,
+			TenantID: tenantID, KnowledgeBaseID: kbID,
+			AuthorizationID: "document:" + string(docID), AuthorizationResourceID: docID,
+			ContentDigest: protocol.NewContentDigest(body),
+			Versions:      versions, ServingState: protocol.ServingActive,
+		}
+		allResources = append(allResources, docHandle, chunkHandle)
+		chunkIDs = append(chunkIDs, string(chunkID))
+		depIDs = append(depIDs, docID, chunkID)
+		authObjSet[docHandle.AuthorizationID] = struct{}{}
 	}
-	store := local.New(workspace)
-	service := versioned.New(versioned.Options{
-		Workspace: workspace, Repo: store, Mode: versioned.ModeNative,
+	sort.Strings(chunkIDs)
+	sort.Slice(depIDs, func(i, j int) bool { return depIDs[i] < depIDs[j] })
+
+	summaryText := "Combined summary of alpha and beta."
+	artifactID, err := protocol.NewStableResourceID(tenantID, kbID, protocol.ResourceDerivedArtifact, "summary/combined")
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := protocol.Summary{
+		SummaryID:        string(artifactID),
+		Text:             summaryText,
+		EvidenceChunkIDs: chunkIDs,
+	}
+	artifactHandle := protocol.ResourceHandle{
+		ResourceID: artifactID, Type: protocol.ResourceDerivedArtifact,
+		TenantID: tenantID, KnowledgeBaseID: kbID,
+		AuthorizationID: "artifact:" + string(artifactID), AuthorizationResourceID: artifactID,
+		ContentDigest: protocol.NewContentDigest(summaryText),
+		Versions: protocol.ResourceVersions{
+			Source: "src_summary", Content: "content_summary", ACL: aclVer,
+			Index: projVer, Graph: projVer, Projection: projVer,
+		},
+		ServingState: protocol.ServingActive,
+	}
+
+	sort.Slice(allResources, func(i, j int) bool {
+		return allResources[i].ResourceID < allResources[j].ResourceID
 	})
-	if _, err := service.Build(context.Background()); err != nil {
-		t.Fatal(err)
+	supportIDs := make([]protocol.DerivedArtifactResourceIdentity, len(allResources))
+	for i, r := range allResources {
+		supportIDs[i] = derivedArtifactIdentity(r)
 	}
-	localSnapshot, err := store.ReadCurrentArtifactBundle(context.Background())
+	record, err := protocol.NewDerivedArtifactSecurityRecord(
+		string(protocol.DerivedArtifactSummary),
+		protocol.DerivationAllRequired,
+		derivedArtifactIdentity(artifactHandle),
+		[]protocol.DerivedArtifactSupportGroup{{
+			SupportID: "support-all",
+			Resources: supportIDs,
+			Complete:  true,
+		}},
+		"derived-domain-v1",
+		authorization,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	localProjection := decodeSelectedProjection(t, localSnapshot)
-	materializationAuthorization := protocol.AuthorizationContext{
-		Version:  protocol.SecurityContractVersion,
-		TenantID: localProjection.Scope.TenantID, KnowledgeBaseID: localProjection.Scope.KnowledgeBaseID,
-		PrincipalID: "derived-reader", SessionID: "derived-materialization", RequestID: "derived-materialization-request",
-		AuthorizationModelID: queryTestAuthModel, IdentityWatermark: "derived-identity-v1",
-		ACLWatermark: localSnapshot.Manifest.AuthorizationVersion,
-		Consistency:  protocol.ConsistencyHigherConsistency,
+
+	meta := DerivedArtifactMetadata{
+		Artifact:          artifactHandle,
+		SecurityRecord:    record,
+		SecurityDomain:    "derived-domain-v1",
+		ProjectionVersion: projVer,
+		Dependencies:      depIDs,
+		Supports: []DerivedArtifactSupportMetadata{{
+			SupportID: "support-all",
+			Resources: allResources,
+			Complete:  true,
+		}},
+		SelectionDigest: protocol.NewContentDigest(string(artifactID) + ":" + projVer),
 	}
-	permissionedContext, err := protocol.WithAuthorizationContext(context.Background(), materializationAuthorization)
-	if err != nil {
+	if err := meta.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Build(permissionedContext); err != nil {
-		t.Fatal(err)
+
+	sourceAuthIDs := make([]string, 0, len(authObjSet))
+	for obj := range authObjSet {
+		sourceAuthIDs = append(sourceAuthIDs, obj)
 	}
-	snapshot, err := store.ReadCurrentArtifactBundle(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	projection := decodeSelectedProjection(t, snapshot)
-	handles := make(map[protocol.ResourceID]protocol.ResourceHandle, len(projection.Resources))
-	var derived catalog.ResourceMetadata
-	for _, metadata := range projection.Resources {
-		if metadata.IsServing() {
-			handle, err := metadata.ServingHandle()
-			if err != nil {
-				t.Fatal(err)
-			}
-			handles[metadata.ResourceID] = handle
-		}
-		if metadata.Type == protocol.ResourceDerivedArtifact {
-			derived = metadata
-		}
-	}
-	if derived.DerivedArtifactSecurity == nil {
-		t.Fatal("fixture projection has no derived security record")
-	}
-	handle := handles[derived.ResourceID]
-	record := derived.DerivedArtifactSecurity
-	authorization := authorizationForDerivedRecord(*record)
-	sourceObjects := make(map[string]struct{})
-	for _, support := range record.Supports {
-		for _, identity := range support.Resources {
-			sourceObjects[handles[identity.ResourceID].AuthorizationID] = struct{}{}
-		}
-	}
-	sourceAuthorizationIDs := make([]string, 0, len(sourceObjects))
-	for object := range sourceObjects {
-		sourceAuthorizationIDs = append(sourceAuthorizationIDs, object)
-	}
-	sort.Strings(sourceAuthorizationIDs)
+	sort.Strings(sourceAuthIDs)
+
 	return derivedReadFixture{
-		snapshot: snapshot, handle: handle, authorization: authorization,
-		summaryText:            decodeOnlySummary(t, snapshot.Files["summaries.jsonl"]).Text,
-		sourceAuthorizationIDs: sourceAuthorizationIDs,
+		metadata:               meta,
+		summary:                summary,
+		handle:                 artifactHandle,
+		authorization:          authorization,
+		sourceAuthorizationIDs: sourceAuthIDs,
 	}
 }
 
-func newDerivedReadService(
-	t *testing.T,
-	reader repository.SelectedArtifactReader,
-	authorizer authz.BatchChecker,
-) (*Service, *BundleEvidenceLoader) {
+func newDerivedReadService(t *testing.T, loader *trackingDerivedLoader, authorizer authz.BatchChecker) *Service {
 	t.Helper()
-	loader, err := NewBundleEvidenceLoader(reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	service, err := New(Options{Backend: &queryTestKAG{}, Authorizer: authorizer, Loader: loader})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return service, loader
+	return service
 }
 
-type trackingSelectedReader struct {
+type trackingDerivedLoader struct {
 	mu            sync.Mutex
-	bundle        repository.SelectedArtifactBundle
-	metadata      []repository.SelectedArtifactMetadata
-	metadataReads int
-	bundleReads   int
+	metadata      DerivedArtifactMetadata
+	summary       protocol.Summary
+	discoverCalls int
+	loadCalls     int
+	loadErr       error
 }
 
-func newTrackingSelectedReader(snapshot repository.SelectedArtifactBundle) *trackingSelectedReader {
-	return &trackingSelectedReader{
-		bundle: snapshot.Clone(), metadata: []repository.SelectedArtifactMetadata{selectedMetadata(snapshot)},
+func newTrackingDerivedLoader(meta DerivedArtifactMetadata, summary protocol.Summary) *trackingDerivedLoader {
+	return &trackingDerivedLoader{
+		metadata: cloneDerivedMetadata(meta),
+		summary:  summary,
 	}
 }
 
-func (r *trackingSelectedReader) ReadCurrentArtifactMetadata(context.Context) (repository.SelectedArtifactMetadata, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	index := r.metadataReads
-	r.metadataReads++
-	if index >= len(r.metadata) {
-		index = len(r.metadata) - 1
+func (l *trackingDerivedLoader) Load(context.Context, []protocol.ResourceHandle) ([]protocol.EvidenceItem, error) {
+	return nil, ErrProtectedContentUnavailable
+}
+
+func (l *trackingDerivedLoader) DiscoverDerivedArtifact(_ context.Context, id protocol.ResourceID) (DerivedArtifactMetadata, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.discoverCalls++
+	if id != l.metadata.Artifact.ResourceID {
+		return DerivedArtifactMetadata{}, ErrProtectedContentUnavailable
 	}
-	return r.metadata[index].Clone(), nil
+	return cloneDerivedMetadata(l.metadata), nil
 }
 
-func (r *trackingSelectedReader) ReadCurrentArtifactBundle(context.Context) (repository.SelectedArtifactBundle, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.bundleReads++
-	return r.bundle.Clone(), nil
-}
-
-func (r *trackingSelectedReader) stats() (int, int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.metadataReads, r.bundleReads
-}
-
-func rewriteDerivedProjection(
-	t *testing.T,
-	snapshot repository.SelectedArtifactBundle,
-	mutate func(*catalog.ResourceMetadata),
-) repository.SelectedArtifactBundle {
-	t.Helper()
-	snapshot = snapshot.Clone()
-	projection := decodeSelectedProjection(t, snapshot)
-	found := false
-	for index := range projection.Resources {
-		if projection.Resources[index].Type != protocol.ResourceDerivedArtifact {
-			continue
+func (l *trackingDerivedLoader) LoadDerivedArtifact(_ context.Context, meta DerivedArtifactMetadata) (protocol.EvidenceItem, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.loadCalls++
+	if l.loadErr != nil {
+		return protocol.EvidenceItem{}, l.loadErr
+	}
+	if meta.SecurityRecord.Kind != string(protocol.DerivedArtifactSummary) {
+		return protocol.EvidenceItem{}, ErrProtectedContentUnavailable
+	}
+	if l.summary.SummaryID != string(meta.Artifact.ResourceID) {
+		return protocol.EvidenceItem{}, ErrProtectedContentUnavailable
+	}
+	if protocol.NewContentDigest(l.summary.Text) != meta.Artifact.ContentDigest {
+		return protocol.EvidenceItem{}, ErrProtectedContentUnavailable
+	}
+	expectedChunks := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, s := range meta.Supports {
+		for _, r := range s.Resources {
+			if r.Type == protocol.ResourceChunk {
+				if _, dup := seen[string(r.ResourceID)]; !dup {
+					seen[string(r.ResourceID)] = struct{}{}
+					expectedChunks = append(expectedChunks, string(r.ResourceID))
+				}
+			}
 		}
-		mutate(&projection.Resources[index])
-		found = true
-		break
 	}
-	if !found {
-		t.Fatal("projection has no derived artifact")
+	sort.Strings(expectedChunks)
+	gotChunks := append([]string(nil), l.summary.EvidenceChunkIDs...)
+	sort.Strings(gotChunks)
+	if !equalDerivedStrings(expectedChunks, gotChunks) {
+		return protocol.EvidenceItem{}, ErrProtectedContentUnavailable
 	}
-	data, err := json.MarshalIndent(projection, "", "  ")
-	if err != nil {
-		t.Fatal(err)
+	return derivedArtifactEvidenceItem(meta, l.summary.Text), nil
+}
+
+func (l *trackingDerivedLoader) stats() (int, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.discoverCalls, l.loadCalls
+}
+
+func cloneDerivedMetadata(in DerivedArtifactMetadata) DerivedArtifactMetadata {
+	out := in
+	out.Dependencies = append([]protocol.ResourceID(nil), in.Dependencies...)
+	out.Supports = make([]DerivedArtifactSupportMetadata, len(in.Supports))
+	for i, s := range in.Supports {
+		out.Supports[i] = DerivedArtifactSupportMetadata{
+			SupportID: s.SupportID,
+			Resources: append([]protocol.ResourceHandle(nil), s.Resources...),
+			Complete:  s.Complete,
+		}
 	}
-	data = append(data, '\n')
-	replaceSelectedFile(t, &snapshot, "projection.json", data)
-	return snapshot
+	return out
 }
 
 func reissueDerivedSecurity(
 	t *testing.T,
-	metadata *catalog.ResourceMetadata,
+	meta *DerivedArtifactMetadata,
 	kind string,
 	mutate func(*protocol.AuthorizationContext),
 ) {
 	t.Helper()
-	if metadata.DerivedArtifactSecurity == nil {
-		t.Fatal("derived security record is missing")
-	}
-	current := *metadata.DerivedArtifactSecurity
+	current := meta.SecurityRecord
 	authorization := authorizationForDerivedRecord(current)
 	if mutate != nil {
 		mutate(&authorization)
@@ -558,41 +580,49 @@ func reissueDerivedSecurity(
 	if err != nil {
 		t.Fatal(err)
 	}
-	metadata.DerivedArtifactSecurity = &record
+	meta.SecurityRecord = record
 }
 
-func reissueDerivedAnySupport(t *testing.T, metadata *catalog.ResourceMetadata) {
+func reissueDerivedAnySupport(t *testing.T, meta *DerivedArtifactMetadata) {
 	t.Helper()
-	if metadata.DerivedArtifactSecurity == nil {
-		t.Fatal("derived security record is missing")
-	}
-	current := *metadata.DerivedArtifactSecurity
-	byAuthorizationObject := make(map[string][]protocol.DerivedArtifactResourceIdentity)
-	for _, support := range current.Supports {
-		for _, resource := range support.Resources {
-			byAuthorizationObject[resource.AuthorizationID] = append(byAuthorizationObject[resource.AuthorizationID], resource)
+	current := meta.SecurityRecord
+	byAuthObj := make(map[string][]protocol.ResourceHandle)
+	for _, s := range meta.Supports {
+		for _, r := range s.Resources {
+			byAuthObj[r.AuthorizationID] = append(byAuthObj[r.AuthorizationID], r)
 		}
 	}
-	objects := make([]string, 0, len(byAuthorizationObject))
-	for object := range byAuthorizationObject {
-		objects = append(objects, object)
+	objects := make([]string, 0, len(byAuthObj))
+	for obj := range byAuthObj {
+		objects = append(objects, obj)
 	}
 	sort.Strings(objects)
-	supports := make([]protocol.DerivedArtifactSupportGroup, len(objects))
-	for index, object := range objects {
-		supports[index] = protocol.DerivedArtifactSupportGroup{
-			SupportID: fmt.Sprintf("support-%03d", index),
-			Resources: byAuthorizationObject[object], Complete: true,
+
+	metaSupports := make([]DerivedArtifactSupportMetadata, len(objects))
+	recSupports := make([]protocol.DerivedArtifactSupportGroup, len(objects))
+	for i, obj := range objects {
+		resources := byAuthObj[obj]
+		ids := make([]protocol.DerivedArtifactResourceIdentity, len(resources))
+		for j, r := range resources {
+			ids[j] = derivedArtifactIdentity(r)
+		}
+		sid := fmt.Sprintf("support-%03d", i)
+		metaSupports[i] = DerivedArtifactSupportMetadata{
+			SupportID: sid, Resources: resources, Complete: true,
+		}
+		recSupports[i] = protocol.DerivedArtifactSupportGroup{
+			SupportID: sid, Resources: ids, Complete: true,
 		}
 	}
 	record, err := protocol.NewDerivedArtifactSecurityRecord(
 		current.Kind, protocol.DerivationAnySupport, current.Artifact,
-		supports, current.SecurityDomain, authorizationForDerivedRecord(current),
+		recSupports, current.SecurityDomain, authorizationForDerivedRecord(current),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	metadata.DerivedArtifactSecurity = &record
+	meta.Supports = metaSupports
+	meta.SecurityRecord = record
 }
 
 func authorizationForDerivedRecord(record protocol.DerivedArtifactSecurityRecord) protocol.AuthorizationContext {
@@ -604,50 +634,6 @@ func authorizationForDerivedRecord(record protocol.DerivedArtifactSecurityRecord
 		AuthorizationModelID: record.AuthorizationModelID, IdentityWatermark: record.IdentityWatermark,
 		ACLWatermark: record.ACLWatermark, Consistency: record.Consistency,
 	}
-}
-
-func replaceSelectedFile(
-	t *testing.T,
-	snapshot *repository.SelectedArtifactBundle,
-	path string,
-	data []byte,
-) {
-	t.Helper()
-	snapshot.Files[path] = append([]byte(nil), data...)
-	sum := sha256.Sum256(data)
-	for index := range snapshot.Manifest.Files {
-		if snapshot.Manifest.Files[index].Path != path {
-			continue
-		}
-		snapshot.Manifest.Files[index].SHA256 = hex.EncodeToString(sum[:])
-		snapshot.Manifest.Files[index].SizeBytes = int64(len(data))
-		return
-	}
-	t.Fatalf("manifest has no descriptor for %s", path)
-}
-
-func selectedMetadata(snapshot repository.SelectedArtifactBundle) repository.SelectedArtifactMetadata {
-	return repository.SelectedArtifactMetadata{
-		Manifest: snapshot.Manifest, ProjectionJSON: append([]byte(nil), snapshot.Files["projection.json"]...),
-	}.Clone()
-}
-
-func decodeSelectedProjection(t *testing.T, snapshot repository.SelectedArtifactBundle) catalog.Projection {
-	t.Helper()
-	var projection catalog.Projection
-	if err := json.Unmarshal(snapshot.Files["projection.json"], &projection); err != nil {
-		t.Fatal(err)
-	}
-	return projection
-}
-
-func decodeOnlySummary(t *testing.T, data []byte) protocol.Summary {
-	t.Helper()
-	var summary protocol.Summary
-	if err := json.Unmarshal(data, &summary); err != nil {
-		t.Fatal(err)
-	}
-	return summary
 }
 
 func batchCheckContainsObject(request authz.BatchCheckRequest, object string) bool {

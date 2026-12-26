@@ -25,7 +25,6 @@ import (
 	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/objectstore"
 	"github.com/zzqDeco/knote/internal/protocol"
-	"github.com/zzqDeco/knote/internal/repository/local"
 )
 
 const (
@@ -55,7 +54,6 @@ const (
 )
 
 type serveOptions struct {
-	Workspace      string
 	DataDir        string
 	DBURL          string
 	ObjectStore    string
@@ -188,7 +186,6 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		defaultReadOnly = parsed
 	}
 
-	workspace := fs.String("workspace", ".", "legacy offline bundle workspace path")
 	dataDir := fs.String("data-dir", strings.TrimSpace(os.Getenv(dataDirEnv)), "managed local data directory for embedded controlstore and objectstore")
 	dbURL := fs.String("db-url", strings.TrimSpace(os.Getenv(dbURLEnv)), "controlstore DSN (postgres://..., file://..., memory://)")
 	objectStore := fs.String("object-store", strings.TrimSpace(os.Getenv(objectStoreEnv)), "objectstore DSN (s3://..., file://..., or local directory)")
@@ -227,7 +224,6 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		}
 	}
 	return serveOptions{
-		Workspace:      *workspace,
 		DataDir:        strings.TrimSpace(*dataDir),
 		DBURL:          strings.TrimSpace(*dbURL),
 		ObjectStore:    strings.TrimSpace(*objectStore),
@@ -260,10 +256,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 	if opts.MaxConcurrent < 0 {
 		return nil, fmt.Errorf("max-concurrent must be >= 0")
-	}
-	workspace, err := filepath.Abs(opts.Workspace)
-	if err != nil {
-		return nil, fmt.Errorf("resolve workspace path: %w", err)
 	}
 	backendName := permissionedBackendHybrid
 
@@ -397,8 +389,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		embeddingModel = embedder.Model()
 	}
 
-	onlineStorageMode := opts.DataDir != "" || opts.DBURL != "" || opts.ObjectStore != ""
-
 	var (
 		primitiveBackend primitive.Backend
 		evidenceLoader   authorized.EvidenceLoader
@@ -408,7 +398,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		ctrlStore        controlstore.Store
 		outboxCancel     context.CancelFunc
 		outboxDone       chan struct{}
-		autoSyncScope    bool
 	)
 	closeOnlineOnErr := true
 	defer func() {
@@ -426,120 +415,102 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		}
 	}()
 
-	if onlineStorageMode {
-		dbDSN, objDSN, err := resolveOnlineStorageDSNs(opts)
-		if err != nil {
-			return nil, err
-		}
-		scope := controlstore.Scope{
-			TenantID:        opts.TenantID,
-			KnowledgeBaseID: opts.KBID,
-			OrganizationID:  opts.OrgID,
-		}
-		if scope.TenantID == "" {
-			scope.TenantID = "local"
-		}
-		if scope.KnowledgeBaseID == "" {
-			scope.KnowledgeBaseID = "KnoteKB"
-		}
-		if scope.OrganizationID == "" {
-			scope.OrganizationID = "default"
-		}
-		if err := scope.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid managed storage scope: %w", err)
-		}
-
-		ctrlStore, err = controlstore.Open(ctx, dbDSN)
-		if err != nil {
-			return nil, fmt.Errorf("open controlstore: %w", err)
-		}
-		objStore, err := objectstore.Open(objDSN)
-		if err != nil {
-			return nil, fmt.Errorf("open objectstore: %w", err)
-		}
-		if _, err := ctrlStore.EnsureKnowledgeBase(ctx, scope); err != nil {
-			return nil, fmt.Errorf("ensure knowledge base: %w", err)
-		}
-		if opts.BootstrapAdmin != "" {
-			if err := applyBootstrapAdminGrant(ctx, ctrlStore, scope, opts.BootstrapAdmin); err != nil {
-				return nil, fmt.Errorf("apply bootstrap admin grant: %w", err)
-			}
-		}
-		if err := drainControlstoreOutbox(ctx, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer); err != nil {
-			return nil, fmt.Errorf("drain initial OpenFGA outbox: %w", err)
-		}
-
-		outboxCtx, cancel := context.WithCancel(context.Background())
-		outboxCancel = cancel
-		outboxDone = make(chan struct{})
-		go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer)
-
-		catalogEngine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
-			Store:           ctrlStore,
-			TenantID:        scope.TenantID,
-			KnowledgeBaseID: scope.KnowledgeBaseID,
-			VectorScorer:    vectorScorer,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("initialize catalog hybrid engine: %w", err)
-		}
-		catalogLoader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
-			Control:         ctrlStore,
-			Objects:         objStore,
-			TenantID:        scope.TenantID,
-			KnowledgeBaseID: scope.KnowledgeBaseID,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("initialize catalog evidence loader: %w", err)
-		}
-		docMgr, err = authorized.NewDocumentManager(authorized.DocumentManagerOptions{
-			Control:              ctrlStore,
-			Objects:              objStore,
-			Authorizer:           authorizer,
-			TupleWriter:          authorizer,
-			Scope:                scope,
-			StoreID:              openFGA.StoreID,
-			AuthorizationModelID: openFGA.AuthorizationModelID,
-			Embedder:             docEmbedder,
-			ReadOnly:             opts.ReadOnly,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("initialize document manager: %w", err)
-		}
-		permMgr, err = authorized.NewPermissionManager(authorized.PermissionManagerOptions{
-			Control:              ctrlStore,
-			Authorizer:           authorizer,
-			TupleWriter:          authorizer,
-			Scope:                scope,
-			StoreID:              openFGA.StoreID,
-			AuthorizationModelID: openFGA.AuthorizationModelID,
-			ReadOnly:             opts.ReadOnly,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("initialize permission manager: %w", err)
-		}
-
-		primitiveBackend = catalogEngine
-		evidenceLoader = catalogLoader
-		scopeProvider = catalogLoader
-		autoSyncScope = true
-	} else {
-		repo := local.New(workspace)
-		bundleLoader, err := authorized.NewBundleEvidenceLoader(repo)
-		if err != nil {
-			return nil, err
-		}
-		bundleEngine, err := hybrid.New(hybrid.Options{
-			Reader:       repo,
-			VectorScorer: vectorScorer,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("initialize hybrid engine: %w", err)
-		}
-		primitiveBackend = bundleEngine
-		evidenceLoader = bundleLoader
-		scopeProvider = bundleLoader
+	dbDSN, objDSN, err := resolveOnlineStorageDSNs(opts)
+	if err != nil {
+		return nil, err
 	}
+	scope := controlstore.Scope{
+		TenantID:        opts.TenantID,
+		KnowledgeBaseID: opts.KBID,
+		OrganizationID:  opts.OrgID,
+	}
+	if scope.TenantID == "" {
+		scope.TenantID = "local"
+	}
+	if scope.KnowledgeBaseID == "" {
+		scope.KnowledgeBaseID = "KnoteKB"
+	}
+	if scope.OrganizationID == "" {
+		scope.OrganizationID = "default"
+	}
+	if err := scope.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid managed storage scope: %w", err)
+	}
+
+	ctrlStore, err = controlstore.Open(ctx, dbDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open controlstore: %w", err)
+	}
+	objStore, err := objectstore.Open(objDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open objectstore: %w", err)
+	}
+	if _, err := ctrlStore.EnsureKnowledgeBase(ctx, scope); err != nil {
+		return nil, fmt.Errorf("ensure knowledge base: %w", err)
+	}
+	if opts.BootstrapAdmin != "" {
+		if err := applyBootstrapAdminGrant(ctx, ctrlStore, scope, opts.BootstrapAdmin); err != nil {
+			return nil, fmt.Errorf("apply bootstrap admin grant: %w", err)
+		}
+	}
+	if err := drainControlstoreOutbox(ctx, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer); err != nil {
+		return nil, fmt.Errorf("drain initial OpenFGA outbox: %w", err)
+	}
+
+	outboxCtx, cancel := context.WithCancel(context.Background())
+	outboxCancel = cancel
+	outboxDone = make(chan struct{})
+	go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer)
+
+	catalogEngine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           ctrlStore,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+		VectorScorer:    vectorScorer,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize catalog hybrid engine: %w", err)
+	}
+	catalogLoader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         ctrlStore,
+		Objects:         objStore,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize catalog evidence loader: %w", err)
+	}
+	docMgr, err = authorized.NewDocumentManager(authorized.DocumentManagerOptions{
+		Control:              ctrlStore,
+		Objects:              objStore,
+		Authorizer:           authorizer,
+		TupleWriter:          authorizer,
+		Scope:                scope,
+		StoreID:              openFGA.StoreID,
+		AuthorizationModelID: openFGA.AuthorizationModelID,
+		Embedder:             docEmbedder,
+		ReadOnly:             opts.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize document manager: %w", err)
+	}
+	permMgr, err = authorized.NewPermissionManager(authorized.PermissionManagerOptions{
+		Control:              ctrlStore,
+		Authorizer:           authorizer,
+		TupleWriter:          authorizer,
+		Scope:                scope,
+		StoreID:              openFGA.StoreID,
+		AuthorizationModelID: openFGA.AuthorizationModelID,
+		ReadOnly:             opts.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize permission manager: %w", err)
+	}
+
+	primitiveBackend = catalogEngine
+	evidenceLoader = catalogLoader
+	scopeProvider = catalogLoader
+	autoSyncScope := true
 
 	service, err := authorized.New(authorized.Options{
 		Backend:          primitiveBackend,
@@ -650,6 +621,9 @@ func resolveOnlineStorageDSNs(opts serveOptions) (dbDSN, objDSN string, err erro
 	objDSN = opts.ObjectStore
 	if objDSN == "" && absDataDir != "" {
 		objDSN = filepath.Join(absDataDir, "objects")
+	}
+	if dbDSN == "" && objDSN == "" {
+		return "", "", fmt.Errorf("--data-dir (or --db-url and --object-store) is required")
 	}
 	if dbDSN == "" {
 		return "", "", fmt.Errorf("--db-url or --data-dir is required in managed storage mode")
