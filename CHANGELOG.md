@@ -3,6 +3,27 @@
 This project follows semantic versioning. GitHub Releases remains the source of
 truth for published tags and binary assets.
 
+## [0.8.0] - 2026-12-26
+
+### Added
+
+- **Structure-Aware Markdown Compiler, Cross-Doc Claim Graph, Citation Metadata & Query Scoping (`internal/protocol`, `internal/knowledge/versioned`, `internal/knowledge/authorized`, `internal/gateway`, `cmd/knote`)**:
+  Added pure-Go Markdown parsing (`internal/knowledge/versioned/markdown.go`) supporting YAML frontmatter (`title`, `depends_on`, `derived_from`, `supports`, `related_to`), heading hierarchy breadcrumbs (`H1 > H2 > H3`), fenced code-block protection, exact byte `span` & 1-indexed `line_span` on `protocol.Chunk`, full-chunk `Statement` entity indexing (removing 180-rune truncation), and deterministic Markdown link / `[[WikiLink]]` / frontmatter cross-document `Claim` & `Relation` graph extraction across `depends_on`, `derived_from`, `part_of`, `related_to`, and `supports` (#147).
+  Added value-comparable `EvidenceMetadata` (`source_path`, `title`, `heading_path`, `span`, `line_span`) on authorized `EvidenceItem`s and fail-closed `top_k` / segment-boundary `path_prefix` scoping (enforced post-discovery for anti-oracle parity and isolated in `QueryCache` keys) across `authorized.Service`, MCP `knote_retrieve_evidence` (`-32602` on invalid parameters), and `knote retrieve --top-k / --path-prefix` (#147).
+- **Acyclic 8-Level Folder ReBAC DAG, Declarative `knote acl` & Source-Path Revocation (`internal/authz`, `internal/knowledge/authorized`, `internal/gateway`, `cmd/knote`)**:
+  Extended the OpenFGA 1.1 schema (`internal/authz/model/authorization.fga`) with a strictly acyclic 8-level stratified folder DAG (`knowledge_base -> folder -> folder_d2 -> ... -> folder_d8 -> document`, `MaxFolderDepth = 8`) so `TypeSystem.HasCycle` stays `false` and OpenFGA `StreamedListObjects` remains on the `O(authorized)` `ReverseExpand` fast path without hitting default `listObjects-deadline` truncation, with transparent `CanonicalFolderObject` mapping, `LocalAuthorizer` evaluation/`ListObjects`, and nested structural projection in `ProjectCatalogStructuralTuples` while keeping flat top-level `sources/` compatibility (#148, #149).
+  Added declarative workspace ACL compilation and stateful delta sync (`knote acl` over `.knote/acl.yaml` + `.knote/openfga_acl_state.json`, strictly forbidding structural relations and validating folder/document existence against the published Catalog projection), plus workspace source-path & folder-prefix revocation (`BundleEvidenceLoader.ResolveRevocationTargets`, `POST /v1/admin/revoke` `source_paths`, and `knote revoke --source`) (#148).
+
+### Changed
+
+- **Direct In-Memory Catalog Projection & Atomic Bundle CAS (`internal/catalog`, `internal/knowledge/versioned`, `internal/repository/local`)**:
+  Replaced filesystem `ProjectionStore` WAL/journals (`.knote/projections`) and flat `v1` artifact exports with pure in-memory Catalog graph projection and direct `StageArtifacts` + locked `PublishArtifacts` CAS, cutting Aliyun ECS 600-doc cold/incremental builds from `15.6s`/`122.5s` (`v0.7.0`) to `1.0s`/`3.0s` (15.4x–40.4x faster) and shrinking workspace disk usage by 89.9% (`181.1 MB` → `18.3 MB`, `0` projection journals) while reducing static `linux/amd64` binary size to `13.32 MiB` (#145).
+
+### Removed
+
+- **Unused Legacy Reconciliation, Projection WAL & TUI/Inner-LLM Surfaces (`internal/authz`, `internal/catalog`, `internal/protocol`, `internal/knowledge`, `internal/repository`)**:
+  Removed the unused `TupleReconciler` / Claim-only reconciliation track (`internal/authz/reconciliation.go`), `ProjectionStore` filesystem journal layer (`internal/catalog/projection_store.go`), flat `v1` artifact exports, and legacy TUI replay / inner-LLM generation contracts (`internal/protocol/protected_content.go`, `internal/protocol/protected_query.go`), trimming over `12,700` net lines across `#144`–`#149` while preserving strictly 3 direct external dependencies in `go.mod` (#144, #145, #146).
+
 ## [0.7.0] - 2026-12-25
 
 ### Added
