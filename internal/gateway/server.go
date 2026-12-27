@@ -56,6 +56,7 @@ type ServerConfig struct {
 	Permissions           *authorized.PermissionManager
 	Reconciler            TupleReconciler
 	BlobGC                *authorized.BlobGarbageCollector
+	OutboxStatsFunc       func(ctx context.Context) (OutboxMetricsSnapshot, error)
 	ReadOnly              bool
 	Authenticator         Authenticator
 	AdminToken            string
@@ -170,6 +171,13 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			var scopePtr *ScopeStatus
 			if status, err := cfg.Scope.Status(r.Context()); err == nil {
 				scopePtr = &status
+			}
+			if cfg.OutboxStatsFunc != nil {
+				statsCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				if snap, err := cfg.OutboxStatsFunc(statsCtx); err == nil {
+					metrics.SetOutboxBacklog(snap.PendingCount, time.Duration(snap.OldestAgeSeconds*float64(time.Second)))
+				}
+				cancel()
 			}
 			var payload bytes.Buffer
 			if err := metrics.WritePrometheus(&payload, scopePtr); err != nil {
@@ -516,6 +524,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				})
 				if err != nil {
 					metrics.RecordAdminAction("gc", "error")
+					metrics.RecordBlobGC("manual", "error", 0, 0)
 					audit.emit(AdminAuditEvent{Action: "gc", Status: "error"})
 					if errors.Is(err, authorized.ErrReadOnlyInstance) {
 						writeJSONError(w, http.StatusForbidden, "read_only")
@@ -529,6 +538,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 					return
 				}
 				metrics.RecordAdminAction("gc", "ok")
+				metrics.RecordBlobGC("manual", "ok", result.DeletedBlobs, result.ReclaimedBytes)
 				audit.emit(AdminAuditEvent{
 					Action: "gc",
 					Status: "ok",

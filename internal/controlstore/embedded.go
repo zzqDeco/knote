@@ -761,6 +761,28 @@ func (s *EmbeddedStore) AckFGAOutbox(ctx context.Context, id int64) error {
 	return nil
 }
 
+func (s *EmbeddedStore) OutboxStats(ctx context.Context) (OutboxStats, error) {
+	if err := checkCtx(ctx); err != nil {
+		return OutboxStats{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.outbox) == 0 {
+		return OutboxStats{}, nil
+	}
+	oldest := s.outbox[0].CreatedAt.UTC()
+	for _, e := range s.outbox[1:] {
+		ts := e.CreatedAt.UTC()
+		if !ts.IsZero() && (oldest.IsZero() || ts.Before(oldest)) {
+			oldest = ts
+		}
+	}
+	return OutboxStats{
+		PendingCount: int64(len(s.outbox)),
+		OldestAt:     oldest,
+	}, nil
+}
+
 func (s *EmbeddedStore) AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err

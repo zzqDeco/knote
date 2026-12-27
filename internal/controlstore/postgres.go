@@ -1815,6 +1815,23 @@ WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3 AND revision = $4
 	return r, nil
 }
 
+func (s *PostgresStore) OutboxStats(ctx context.Context) (OutboxStats, error) {
+	if err := checkCtx(ctx); err != nil {
+		return OutboxStats{}, err
+	}
+	var count int64
+	var oldest *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*), MIN(created_at) FROM knote_fga_outbox`).Scan(&count, &oldest); err != nil {
+		return OutboxStats{}, fmt.Errorf("controlstore: query outbox stats: %w", err)
+	}
+	var st OutboxStats
+	st.PendingCount = count
+	if oldest != nil && !oldest.IsZero() {
+		st.OldestAt = oldest.UTC()
+	}
+	return st, nil
+}
+
 func (s *PostgresStore) ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err

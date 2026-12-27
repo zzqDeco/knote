@@ -47,30 +47,35 @@ const (
 	orgIDEnv          = "KNOTE_ORG_ID"
 	bootstrapAdminEnv = "KNOTE_BOOTSTRAP_ADMIN"
 	readOnlyEnv       = "KNOTE_READ_ONLY"
+	gcIntervalEnv     = "KNOTE_GC_INTERVAL"
+	gcMinAgeEnv       = "KNOTE_GC_MIN_AGE"
 
 	defaultServeRateLimitRPM  = 300
 	defaultServeMaxConcurrent = 64
 	defaultOutboxRetryPeriod  = 2 * time.Second
+	defaultScheduledGCTimeout = 5 * time.Minute
 )
 
 type serveOptions struct {
-	DataDir        string
-	DBURL          string
-	ObjectStore    string
+	DataDir          string
+	DBURL            string
+	ObjectStore      string
 	TenantID         string
 	KBID             string
 	OrgID            string
 	OpenFGAStoreName string
 	BootstrapAdmin   string
 	ReadOnly         bool
-	ListenAddr     string
-	MCPStdio       bool
-	AllowedOrigins []string
-	JWTIssuer      string
-	JWTAudience    string
-	RateLimitRPM   int
-	MaxConcurrent  int
-	DisableMetrics bool
+	ListenAddr       string
+	MCPStdio         bool
+	AllowedOrigins   []string
+	JWTIssuer        string
+	JWTAudience      string
+	RateLimitRPM     int
+	MaxConcurrent    int
+	GCInterval       time.Duration
+	GCMinAge         time.Duration
+	DisableMetrics   bool
 }
 
 type serveRuntime struct {
@@ -85,11 +90,19 @@ type serveRuntime struct {
 	controlStore   controlstore.Store
 	outboxCancel   context.CancelFunc
 	outboxDone     chan struct{}
+	gcCancel       context.CancelFunc
+	gcDone         chan struct{}
 }
 
 func (r *serveRuntime) Close() error {
 	if r == nil {
 		return nil
+	}
+	if r.gcCancel != nil {
+		r.gcCancel()
+		if r.gcDone != nil {
+			<-r.gcDone
+		}
 	}
 	if r.outboxCancel != nil {
 		r.outboxCancel()
@@ -201,8 +214,27 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	originsRaw := fs.String("allowed-origins", "", "comma-separated allowlisted Origin headers")
 	jwtIssuer := fs.String("jwt-issuer", strings.TrimSpace(os.Getenv(mcpJWTIssuerEnv)), "required JWT iss claim")
 	jwtAudience := fs.String("jwt-audience", strings.TrimSpace(os.Getenv(mcpJWTAudienceEnv)), "required JWT aud claim")
+	defaultGCInterval := time.Duration(0)
+	if rawGCInt := strings.TrimSpace(os.Getenv(gcIntervalEnv)); rawGCInt != "" {
+		parsed, err := time.ParseDuration(rawGCInt)
+		if err != nil || parsed < 0 {
+			return serveOptions{}, 2, fmt.Errorf("%s must be a non-negative Go duration", gcIntervalEnv)
+		}
+		defaultGCInterval = parsed
+	}
+	defaultGCMinAge := authorized.DefaultGCMinAge
+	if rawGCAge := strings.TrimSpace(os.Getenv(gcMinAgeEnv)); rawGCAge != "" {
+		parsed, err := time.ParseDuration(rawGCAge)
+		if err != nil || parsed < 0 {
+			return serveOptions{}, 2, fmt.Errorf("%s must be a non-negative Go duration", gcMinAgeEnv)
+		}
+		defaultGCMinAge = parsed
+	}
+
 	rateLimitRPM := fs.Int("rate-limit-rpm", defaultServeRateLimitRPM, "per-principal request rate limit per minute (0 disables)")
 	maxConcurrent := fs.Int("max-concurrent", defaultServeMaxConcurrent, "maximum concurrent HTTP MCP requests (0 disables)")
+	gcInterval := fs.Duration("gc-interval", defaultGCInterval, "optional periodic background orphan blob GC interval (0 disables)")
+	gcMinAge := fs.Duration("gc-min-age", defaultGCMinAge, "minimum orphan blob age before scheduled GC sweeps it")
 	enableMetrics := fs.Bool("enable-metrics", true, "expose content-free Prometheus metrics at GET /metrics")
 
 	if err := fs.Parse(args); err != nil {
@@ -217,6 +249,12 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	if *maxConcurrent < 0 {
 		return serveOptions{}, 2, fmt.Errorf("--max-concurrent must be >= 0")
 	}
+	if *gcInterval < 0 {
+		return serveOptions{}, 2, fmt.Errorf("--gc-interval must be >= 0")
+	}
+	if *gcMinAge < 0 {
+		return serveOptions{}, 2, fmt.Errorf("--gc-min-age must be >= 0")
+	}
 
 	var allowedOrigins []string
 	for _, part := range strings.Split(*originsRaw, ",") {
@@ -226,23 +264,25 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		}
 	}
 	return serveOptions{
-		DataDir:        strings.TrimSpace(*dataDir),
-		DBURL:          strings.TrimSpace(*dbURL),
-		ObjectStore:    strings.TrimSpace(*objectStore),
+		DataDir:          strings.TrimSpace(*dataDir),
+		DBURL:            strings.TrimSpace(*dbURL),
+		ObjectStore:      strings.TrimSpace(*objectStore),
 		TenantID:         strings.TrimSpace(*tenantID),
 		KBID:             strings.TrimSpace(*kbID),
 		OrgID:            strings.TrimSpace(*orgID),
 		OpenFGAStoreName: strings.TrimSpace(*openFGAStoreName),
 		BootstrapAdmin:   strings.TrimSpace(*bootstrapAdmin),
-		ReadOnly:       *readOnly,
-		ListenAddr:     strings.TrimSpace(*listen),
-		MCPStdio:       *mcpStdio,
-		AllowedOrigins: allowedOrigins,
-		JWTIssuer:      strings.TrimSpace(*jwtIssuer),
-		JWTAudience:    strings.TrimSpace(*jwtAudience),
-		RateLimitRPM:   *rateLimitRPM,
-		MaxConcurrent:  *maxConcurrent,
-		DisableMetrics: !*enableMetrics,
+		ReadOnly:         *readOnly,
+		ListenAddr:       strings.TrimSpace(*listen),
+		MCPStdio:         *mcpStdio,
+		AllowedOrigins:   allowedOrigins,
+		JWTIssuer:        strings.TrimSpace(*jwtIssuer),
+		JWTAudience:      strings.TrimSpace(*jwtAudience),
+		RateLimitRPM:     *rateLimitRPM,
+		MaxConcurrent:    *maxConcurrent,
+		GCInterval:       *gcInterval,
+		GCMinAge:         *gcMinAge,
+		DisableMetrics:   !*enableMetrics,
 	}, 0, nil
 }
 
@@ -259,6 +299,12 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 	if opts.MaxConcurrent < 0 {
 		return nil, fmt.Errorf("max-concurrent must be >= 0")
+	}
+	if opts.GCInterval < 0 {
+		return nil, fmt.Errorf("gc-interval must be >= 0")
+	}
+	if opts.GCMinAge < 0 {
+		return nil, fmt.Errorf("gc-min-age must be >= 0")
 	}
 	backendName := permissionedBackendHybrid
 
@@ -428,11 +474,19 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		ctrlStore        controlstore.Store
 		outboxCancel     context.CancelFunc
 		outboxDone       chan struct{}
+		gcCancel         context.CancelFunc
+		gcDone           chan struct{}
 	)
 	closeOnlineOnErr := true
 	defer func() {
 		if !closeOnlineOnErr {
 			return
+		}
+		if gcCancel != nil {
+			gcCancel()
+			if gcDone != nil {
+				<-gcDone
+			}
 		}
 		if outboxCancel != nil {
 			outboxCancel()
@@ -489,7 +543,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	outboxCtx, cancel := context.WithCancel(context.Background())
 	outboxCancel = cancel
 	outboxDone = make(chan struct{})
-	go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer)
+	go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, gatewayMetrics)
 
 	catalogEngine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
 		Store:           ctrlStore,
@@ -611,6 +665,29 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if err != nil {
 		return nil, fmt.Errorf("initialize blob garbage collector: %w", err)
 	}
+	if opts.GCInterval > 0 && !opts.ReadOnly {
+		gcCtx, cancelGC := context.WithCancel(context.Background())
+		gcCancel = cancelGC
+		gcDone = make(chan struct{})
+		go runScheduledGCLoop(gcCtx, gcDone, opts.GCInterval, opts.GCMinAge, blobGC, gatewayMetrics)
+	}
+	outboxStatsFn := func(statsCtx context.Context) (gateway.OutboxMetricsSnapshot, error) {
+		st, err := ctrlStore.OutboxStats(statsCtx)
+		if err != nil {
+			return gateway.OutboxMetricsSnapshot{}, err
+		}
+		var oldestAge float64
+		if !st.OldestAt.IsZero() {
+			oldestAge = time.Since(st.OldestAt).Seconds()
+			if oldestAge < 0 {
+				oldestAge = 0
+			}
+		}
+		return gateway.OutboxMetricsSnapshot{
+			PendingCount:     st.PendingCount,
+			OldestAgeSeconds: oldestAge,
+		}, nil
+	}
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
 		Service:               service,
 		Scope:                 scopeMgr,
@@ -618,6 +695,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		Permissions:           permMgr,
 		Reconciler:            reconciler,
 		BlobGC:                blobGC,
+		OutboxStatsFunc:       outboxStatsFn,
 		ReadOnly:              opts.ReadOnly,
 		Authenticator:         authBackend,
 		AdminToken:            adminToken,
@@ -649,6 +727,8 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		controlStore:   ctrlStore,
 		outboxCancel:   outboxCancel,
 		outboxDone:     outboxDone,
+		gcCancel:       gcCancel,
+		gcDone:         gcDone,
 	}, nil
 }
 
@@ -764,6 +844,7 @@ func runOutboxRetryLoop(
 	store controlstore.Store,
 	storeID, modelID string,
 	writer authz.TupleWriter,
+	metrics *gateway.Metrics,
 ) {
 	defer close(done)
 	ticker := time.NewTicker(defaultOutboxRetryPeriod)
@@ -774,8 +855,47 @@ func runOutboxRetryLoop(
 			return
 		case <-ticker.C:
 			drainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, _ = controlstore.DrainFGAOutbox(drainCtx, store, storeID, modelID, writer, 128)
+			_, err := controlstore.DrainFGAOutbox(drainCtx, store, storeID, modelID, writer, 128)
+			metrics.RecordOutboxDrain(err == nil)
+			if st, statsErr := store.OutboxStats(drainCtx); statsErr == nil {
+				var age time.Duration
+				if !st.OldestAt.IsZero() {
+					age = time.Since(st.OldestAt)
+				}
+				metrics.SetOutboxBacklog(st.PendingCount, age)
+			}
 			cancel()
+		}
+	}
+}
+
+func runScheduledGCLoop(
+	ctx context.Context,
+	done chan<- struct{},
+	interval time.Duration,
+	minAge time.Duration,
+	gc *authorized.BlobGarbageCollector,
+	metrics *gateway.Metrics,
+) {
+	defer close(done)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runCtx, cancel := context.WithTimeout(ctx, defaultScheduledGCTimeout)
+			res, err := gc.Collect(runCtx, authorized.BlobGCOptions{
+				DryRun: false,
+				MinAge: minAge,
+			})
+			cancel()
+			if err != nil {
+				metrics.RecordBlobGC("scheduled", "error", 0, 0)
+			} else {
+				metrics.RecordBlobGC("scheduled", "ok", res.DeletedBlobs, res.ReclaimedBytes)
+			}
 		}
 	}
 }

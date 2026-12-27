@@ -594,4 +594,26 @@ func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scop
 	if _, ok := refsAfterDel[newestDigest]; ok {
 		t.Fatalf("deleted doc digest %s should no longer be in ReferencedBlobs", newestDigest)
 	}
+
+	// 11. OutboxStats reflects pending backlog before drain and zeroes cleanly after drain.
+	if _, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope: scope, Path: "eng/outbox-stats.md", RawMarkdown: "# Outbox Stats\n\nPending tuple check.\n", UpdatedBy: "alice",
+	}); err != nil {
+		t.Fatalf("outbox stats upsert: %v", err)
+	}
+	pendingStats, err := store.OutboxStats(ctx)
+	if err != nil {
+		t.Fatalf("OutboxStats pending: %v", err)
+	}
+	if pendingStats.PendingCount < 1 || pendingStats.OldestAt.IsZero() {
+		t.Fatalf("expected non-empty outbox stats before drain, got %+v", pendingStats)
+	}
+	drain(t)
+	emptyStats, err := store.OutboxStats(ctx)
+	if err != nil {
+		t.Fatalf("OutboxStats drained: %v", err)
+	}
+	if emptyStats.PendingCount != 0 || !emptyStats.OldestAt.IsZero() {
+		t.Fatalf("expected empty outbox stats after drain, got %+v", emptyStats)
+	}
 }

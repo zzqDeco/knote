@@ -243,6 +243,12 @@ type ChangelogDelta struct {
 	RemovedDocIDs []protocol.ResourceID `json:"removed_doc_ids,omitempty"`
 }
 
+// OutboxStats summarizes pending OpenFGA outbox depth and oldest entry age.
+type OutboxStats struct {
+	PendingCount int64     `json:"pending_count"`
+	OldestAt     time.Time `json:"oldest_at,omitempty"`
+}
+
 // Store is the transactional relational control plane backing online document
 // CRUD, dynamic cross-document graph maintenance, ACL ledgers, OpenFGA outbox
 // synchronization, and multi-replica incremental index feeds.
@@ -273,6 +279,7 @@ type Store interface {
 
 	PendingFGAOutbox(ctx context.Context, limit int) ([]FGAOutboxEntry, error)
 	AckFGAOutbox(ctx context.Context, id int64) error
+	OutboxStats(ctx context.Context) (OutboxStats, error)
 
 	AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error)
 	ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error)
