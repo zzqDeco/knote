@@ -25,15 +25,79 @@ import (
 )
 
 const (
-	defaultRemoteEndpoint = "http://127.0.0.1:8090"
-	defaultRemoteTimeout  = 30 * time.Second
-	maxRemoteResponseSize = 16 << 20 // 16 MiB
+	defaultRemoteEndpoint          = "http://127.0.0.1:8090"
+	defaultRemoteTimeout           = 30 * time.Second
+	defaultSyncTimeout             = 15 * time.Minute
+	defaultSyncRateLimitRetries    = 5
+	defaultRateLimitInitialBackoff = 1 * time.Second
+	defaultRateLimitMinRetryWait   = 100 * time.Millisecond
+	defaultRateLimitMaxRetryWait   = 65 * time.Second
+	maxRemoteResponseSize          = 16 << 20 // 16 MiB
+)
+
+var (
+	remoteSleep = sleepWithContext
+	remoteNow   = time.Now
 )
 
 type remoteClient struct {
-	baseURL string
-	token   string
-	client  *http.Client
+	baseURL             string
+	token               string
+	client              *http.Client
+	maxRateLimitRetries int
+	maxRetryWait        time.Duration
+	rateLimitRetries    int
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	raw := strings.TrimSpace(header)
+	if raw == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		return t.Sub(now), true
+	}
+	return 0, false
+}
+
+func rateLimitRetryDelay(retryAfterHeader string, attempt int, now time.Time, maxWait time.Duration) time.Duration {
+	if maxWait <= 0 {
+		maxWait = defaultRateLimitMaxRetryWait
+	}
+	var wait time.Duration
+	if d, ok := parseRetryAfter(retryAfterHeader, now); ok {
+		wait = d
+	} else {
+		shift := attempt
+		if shift < 0 {
+			shift = 0
+		}
+		if shift > 6 {
+			shift = 6
+		}
+		wait = defaultRateLimitInitialBackoff << shift
+	}
+	if wait < defaultRateLimitMinRetryWait {
+		wait = defaultRateLimitMinRetryWait
+	}
+	if wait > maxWait {
+		wait = maxWait
+	}
+	return wait
 }
 
 func newRemoteClient(endpoint, token string, timeout time.Duration, requireToken bool) (*remoteClient, error) {
@@ -78,38 +142,48 @@ func (c *remoteClient) do(
 	if len(query) > 0 {
 		fullURL += "?" + query.Encode()
 	}
-	var rdr io.Reader
-	if body != nil {
-		rdr = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, rdr)
-	if err != nil {
-		return 0, nil, err
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	for k, v := range headers {
-		if strings.TrimSpace(v) != "" {
-			req.Header.Set(k, v)
+	for attempt := 0; ; attempt++ {
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
 		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, rdr)
+		if err != nil {
+			return 0, nil, err
+		}
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for k, v := range headers {
+			if strings.TrimSpace(v) != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRemoteResponseSize))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return resp.StatusCode, nil, readErr
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < c.maxRateLimitRetries {
+			wait := rateLimitRetryDelay(resp.Header.Get("Retry-After"), attempt, remoteNow(), c.maxRetryWait)
+			c.rateLimitRetries++
+			if err := remoteSleep(ctx, wait); err != nil {
+				return resp.StatusCode, data, fmt.Errorf("rate limited (HTTP 429) while waiting to retry: %w", err)
+			}
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return resp.StatusCode, data, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		}
+		return resp.StatusCode, data, nil
 	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteResponseSize))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, data, fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
-	}
-	return resp.StatusCode, data, nil
 }
 
 func (c *remoteClient) callMCPTool(ctx context.Context, toolName string, arguments any, out any) error {
@@ -885,12 +959,13 @@ func runPermMutate(args []string, isGrant bool, isRestrictShortcut bool, stdout,
 }
 
 type syncReport struct {
-	Prefix    string   `json:"prefix,omitempty"`
-	DryRun    bool     `json:"dry_run"`
-	Created   []string `json:"created"`
-	Updated   []string `json:"updated"`
-	Unchanged []string `json:"unchanged"`
-	Deleted   []string `json:"deleted"`
+	Prefix           string   `json:"prefix,omitempty"`
+	DryRun           bool     `json:"dry_run"`
+	Created          []string `json:"created"`
+	Updated          []string `json:"updated"`
+	Unchanged        []string `json:"unchanged"`
+	Deleted          []string `json:"deleted"`
+	RateLimitRetries int      `json:"rate_limit_retries,omitempty"`
 }
 
 type localSyncFile struct {
@@ -960,8 +1035,10 @@ func runSyncCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.maxRateLimitRetries = defaultSyncRateLimitRetries
+	client.maxRetryWait = defaultRateLimitMaxRetryWait
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSyncTimeout)
 	defer cancel()
 
 	q := url.Values{}
@@ -1062,8 +1139,14 @@ func runSyncCommand(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	report.RateLimitRetries = client.rateLimitRetries
 	if *jsonOut {
 		return writeCLIJSON(stdout, stderr, report)
+	}
+	if report.RateLimitRetries > 0 {
+		fmt.Fprintf(stdout, "created=%d updated=%d unchanged=%d deleted=%d dry_run=%t retries=%d\n",
+			len(report.Created), len(report.Updated), len(report.Unchanged), len(report.Deleted), report.DryRun, report.RateLimitRetries)
+		return 0
 	}
 	fmt.Fprintf(stdout, "created=%d updated=%d unchanged=%d deleted=%d dry_run=%t\n",
 		len(report.Created), len(report.Updated), len(report.Unchanged), len(report.Deleted), report.DryRun)
