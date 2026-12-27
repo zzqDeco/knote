@@ -17,6 +17,8 @@ import (
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/gateway"
+	"github.com/zzqDeco/knote/internal/knowledge/authorized"
+	"github.com/zzqDeco/knote/internal/protocol"
 )
 
 func TestCLIVersionAndUnknownCommandCompatibility(t *testing.T) {
@@ -1179,4 +1181,251 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Patched final body via CLI.") {
 		t.Fatalf("patched content missing in doc get output:\n%s", stdout.String())
 	}
+}
+
+func TestRateLimitRetryDelay(t *testing.T) {
+	now := time.Date(2026, 12, 27, 4, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		header  string
+		attempt int
+		maxWait time.Duration
+		want    time.Duration
+	}{
+		{name: "delta seconds", header: "12", attempt: 0, maxWait: 65 * time.Second, want: 12 * time.Second},
+		{name: "delta zero clamps to min", header: "0", attempt: 0, maxWait: 65 * time.Second, want: 100 * time.Millisecond},
+		{name: "delta large clamps to max", header: "120", attempt: 0, maxWait: 65 * time.Second, want: 65 * time.Second},
+		{name: "http date future", header: now.Add(9 * time.Second).Format(http.TimeFormat), attempt: 0, maxWait: 65 * time.Second, want: 9 * time.Second},
+		{name: "http date past clamps to min", header: now.Add(-5 * time.Second).Format(http.TimeFormat), attempt: 0, maxWait: 65 * time.Second, want: 100 * time.Millisecond},
+		{name: "empty header exp backoff 0", header: "", attempt: 0, maxWait: 65 * time.Second, want: 1 * time.Second},
+		{name: "empty header exp backoff 1", header: "", attempt: 1, maxWait: 65 * time.Second, want: 2 * time.Second},
+		{name: "negative delta falls back", header: "-3", attempt: 2, maxWait: 65 * time.Second, want: 4 * time.Second},
+		{name: "malformed header falls back and clamps", header: "not-a-delay", attempt: 10, maxWait: 30 * time.Second, want: 30 * time.Second},
+		{name: "maxWait smaller than minWait", header: "0", attempt: 0, maxWait: 50 * time.Millisecond, want: 50 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rateLimitRetryDelay(tc.header, tc.attempt, now, tc.maxWait)
+			if got != tc.want {
+				t.Fatalf("rateLimitRetryDelay(%q, %d) = %v, want %v", tc.header, tc.attempt, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSyncRetriesOnHTTP429WithRetryAfter(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 27, 4, 0, 0, 0, time.UTC)
+	origSleep := remoteSleep
+	origNow := remoteNow
+	t.Cleanup(func() {
+		remoteSleep = origSleep
+		remoteNow = origNow
+	})
+
+	var mu sync.Mutex
+	var sleeps []time.Duration
+	remoteNow = func() time.Time { return fixedNow }
+	remoteSleep = func(_ context.Context, d time.Duration) error {
+		mu.Lock()
+		sleeps = append(sleeps, d)
+		mu.Unlock()
+		return nil
+	}
+
+	syncDir := t.TempDir()
+	newContent := "# New Doc\n\nSYNC_RETRY_CREATE_BODY.\n"
+	updatedContent := "# Existing Doc v2\n\nSYNC_RETRY_UPDATE_BODY.\n"
+	mustWriteCLIFile(t, filepath.Join(syncDir, "a_new.md"), newContent)
+	mustWriteCLIFile(t, filepath.Join(syncDir, "b_existing.md"), updatedContent)
+
+	var (
+		getCalls    int
+		createCalls int
+		updateCalls int
+		deleteCalls int
+		retriedBody []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/documents":
+			getCalls++
+			if getCalls == 1 {
+				w.Header().Set("Retry-After", "7")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(authorized.ListDocumentsResult{
+				Documents: []authorized.DocumentSummary{
+					{
+						Path:          "eng/b_existing.md",
+						ETag:          "etag-old",
+						ContentDigest: string(protocol.NewContentDigest("# Existing Doc v1\n")),
+					},
+					{
+						Path:          "eng/c_obsolete.md",
+						ETag:          "etag-del",
+						ContentDigest: string(protocol.NewContentDigest("# Obsolete\n")),
+					},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/documents/eng/a_new.md":
+			body, _ := io.ReadAll(r.Body)
+			createCalls++
+			if createCalls == 1 {
+				w.Header().Set("Retry-After", fixedNow.Add(5*time.Second).Format(http.TimeFormat))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+				return
+			}
+			retriedBody = body
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"path":"eng/a_new.md","etag":"etag-new"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/documents/eng/b_existing.md":
+			updateCalls++
+			if updateCalls == 1 {
+				// No Retry-After header -> exponential backoff starting at 1s.
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"path":"eng/b_existing.md","etag":"etag-v2"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/documents/eng/c_obsolete.md":
+			deleteCalls++
+			if deleteCalls == 1 {
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := runSyncCommand([]string{
+		syncDir,
+		"--prefix", "eng",
+		"--delete",
+		"--endpoint", srv.URL,
+		"--token", "test-tok",
+		"--json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("runSyncCommand failed: code=%d stderr=%s", code, stderr.String())
+	}
+
+	var report syncReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode syncReport: %v\n%s", err, stdout.String())
+	}
+	if len(report.Created) != 1 || report.Created[0] != "eng/a_new.md" ||
+		len(report.Updated) != 1 || report.Updated[0] != "eng/b_existing.md" ||
+		len(report.Deleted) != 1 || report.Deleted[0] != "eng/c_obsolete.md" ||
+		report.RateLimitRetries != 4 {
+		t.Fatalf("unexpected syncReport: %+v", report)
+	}
+
+	var createPayload struct {
+		Content    string `json:"content"`
+		CreateOnly bool   `json:"create_only"`
+	}
+	if err := json.Unmarshal(retriedBody, &createPayload); err != nil {
+		t.Fatalf("decode retried PUT body %q: %v", string(retriedBody), err)
+	}
+	if !createPayload.CreateOnly || createPayload.Content != newContent {
+		t.Fatalf("retried PUT payload corrupted: %+v", createPayload)
+	}
+
+	wantSleeps := []time.Duration{7 * time.Second, 5 * time.Second, 1 * time.Second, 3 * time.Second}
+	if len(sleeps) != len(wantSleeps) {
+		t.Fatalf("sleeps=%v, want %v", sleeps, wantSleeps)
+	}
+	for i := range wantSleeps {
+		if sleeps[i] != wantSleeps[i] {
+			t.Fatalf("sleeps[%d]=%v, want %v (full=%v)", i, sleeps[i], wantSleeps[i], sleeps)
+		}
+	}
+}
+
+func TestSyncRateLimitExhaustedAndNonRetryableErrors(t *testing.T) {
+	origSleep := remoteSleep
+	t.Cleanup(func() { remoteSleep = origSleep })
+
+	syncDir := t.TempDir()
+	mustWriteCLIFile(t, filepath.Join(syncDir, "doc.md"), "# Doc\n\nBody.\n")
+
+	t.Run("exhausts retries on persistent 429", func(t *testing.T) {
+		var sleeps []time.Duration
+		remoteSleep = func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runSyncCommand([]string{syncDir, "--endpoint", srv.URL, "--token", "tok"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit when 429 retries are exhausted")
+		}
+		if !strings.Contains(stderr.String(), "HTTP 429") {
+			t.Fatalf("expected HTTP 429 in stderr, got %q", stderr.String())
+		}
+		if len(sleeps) != defaultSyncRateLimitRetries {
+			t.Fatalf("sleeps=%d, want %d", len(sleeps), defaultSyncRateLimitRetries)
+		}
+	})
+
+	t.Run("does not retry non-429 status", func(t *testing.T) {
+		var sleeps int
+		remoteSleep = func(_ context.Context, _ time.Duration) error {
+			sleeps++
+			return nil
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runSyncCommand([]string{syncDir, "--endpoint", srv.URL, "--token", "tok"}, &stdout, &stderr)
+		if code == 0 || sleeps != 0 || !strings.Contains(stderr.String(), "HTTP 403") {
+			t.Fatalf("unexpected non-retryable result: code=%d sleeps=%d stderr=%q", code, sleeps, stderr.String())
+		}
+	})
+
+	t.Run("aborts promptly on context cancel during backoff", func(t *testing.T) {
+		remoteSleep = func(_ context.Context, _ time.Duration) error {
+			return context.Canceled
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runSyncCommand([]string{syncDir, "--endpoint", srv.URL, "--token", "tok"}, &stdout, &stderr)
+		if code == 0 || !strings.Contains(stderr.String(), "HTTP 429") || !strings.Contains(stderr.String(), "context canceled") {
+			t.Fatalf("unexpected cancel result: code=%d stderr=%q", code, stderr.String())
+		}
+	})
 }
