@@ -254,6 +254,7 @@ type OutboxStats struct {
 // synchronization, and multi-replica incremental index feeds.
 type Store interface {
 	EnsureKnowledgeBase(ctx context.Context, scope Scope) (Watermark, error)
+	ListKnowledgeBases(ctx context.Context, tenantID string) ([]Scope, error)
 	CurrentWatermark(ctx context.Context, tenantID, kbID string) (Watermark, error)
 
 	UpsertDocument(ctx context.Context, req UpsertDocumentRequest) (MutationResult, error)

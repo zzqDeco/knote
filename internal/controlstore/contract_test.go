@@ -616,4 +616,22 @@ func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scop
 	if emptyStats.PendingCount != 0 || !emptyStats.OldestAt.IsZero() {
 		t.Fatalf("expected empty outbox stats after drain, got %+v", emptyStats)
 	}
+
+	// 12. ListKnowledgeBases scopes by tenant and sorts deterministically.
+	scope2 := Scope{TenantID: scope.TenantID, KnowledgeBaseID: "AAA-kb", OrganizationID: scope.OrganizationID}
+	otherTenant := Scope{TenantID: scope.TenantID + "-other", KnowledgeBaseID: "other-kb", OrganizationID: "other-org"}
+	if _, err := store.EnsureKnowledgeBase(ctx, scope2); err != nil {
+		t.Fatalf("EnsureKnowledgeBase(scope2): %v", err)
+	}
+	if _, err := store.EnsureKnowledgeBase(ctx, otherTenant); err != nil {
+		t.Fatalf("EnsureKnowledgeBase(otherTenant): %v", err)
+	}
+	drain(t)
+	listedKBs, err := store.ListKnowledgeBases(ctx, scope.TenantID)
+	if err != nil {
+		t.Fatalf("ListKnowledgeBases: %v", err)
+	}
+	if len(listedKBs) != 2 || listedKBs[0].KnowledgeBaseID != scope2.KnowledgeBaseID || listedKBs[1].KnowledgeBaseID != scope.KnowledgeBaseID {
+		t.Fatalf("ListKnowledgeBases(%s) = %+v, want [%s, %s]", scope.TenantID, listedKBs, scope2.KnowledgeBaseID, scope.KnowledgeBaseID)
+	}
 }

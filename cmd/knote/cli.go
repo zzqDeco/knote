@@ -24,6 +24,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv(remoteEndpointEnv)), "remote knote server base URL (default KNOTE_ENDPOINT or http://127.0.0.1:8090)")
 	token := fs.String("token", strings.TrimSpace(os.Getenv(remoteTokenEnv)), "bearer JWT token for remote server (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	query := fs.String("query", "", "retrieval query")
 	fakeFlag := fs.Bool("fake", false, "run against built-in deterministic fake fixture")
 	includePaths := fs.Bool("include-paths", false, "include graph traversal paths")
@@ -58,6 +59,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
+		client.kb = resolveKBFlag(*kb)
 		toolArgs := map[string]any{
 			"query": *query,
 		}
@@ -170,6 +172,7 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "http://127.0.0.1:8090", "knote serve base URL")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	resourcesRaw := fs.String("resource", "", "comma-separated resource_ids to revoke")
 	sourcesRaw := fs.String("source", "", "comma-separated source file paths or folder prefixes to revoke")
 	retire := fs.Bool("retire", false, "globally retire resources in addition to cache epoch invalidation")
@@ -268,6 +271,9 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	req.Header.Set("Authorization", "Bearer "+adminToken)
+	if resolvedKB := resolveKBFlag(*kb); resolvedKB != "" {
+		req.Header.Set("X-Knote-KB", resolvedKB)
+	}
 	if len(bodyBytes) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -378,6 +384,7 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv(remoteEndpointEnv)), "remote knote server base URL (default KNOTE_ENDPOINT or http://127.0.0.1:8090)")
 	token := fs.String("token", strings.TrimSpace(os.Getenv(remoteTokenEnv)), "optional bearer JWT token for remote scope details (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -391,6 +398,7 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
 	defer cancel()
 	_, rawHealth, err := client.do(ctx, http.MethodGet, "/healthz", nil, "", nil, nil)

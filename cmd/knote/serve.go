@@ -44,6 +44,7 @@ const (
 	objectStoreEnv    = "KNOTE_OBJECT_STORE"
 	tenantIDEnv       = "KNOTE_TENANT_ID"
 	kbIDEnv           = "KNOTE_KB_ID"
+	kbsEnv            = "KNOTE_KBS"
 	orgIDEnv          = "KNOTE_ORG_ID"
 	bootstrapAdminEnv = "KNOTE_BOOTSTRAP_ADMIN"
 	readOnlyEnv       = "KNOTE_READ_ONLY"
@@ -62,6 +63,7 @@ type serveOptions struct {
 	ObjectStore      string
 	TenantID         string
 	KBID             string
+	AdditionalKBs    string
 	OrgID            string
 	OpenFGAStoreName string
 	BootstrapAdmin   string
@@ -87,6 +89,7 @@ type serveRuntime struct {
 	ClusterMode    string
 	ReadOnly       bool
 	coordinator    gateway.StateCoordinator
+	kbManager      *kbRuntimeManager
 	controlStore   controlstore.Store
 	outboxCancel   context.CancelFunc
 	outboxDone     chan struct{}
@@ -111,6 +114,11 @@ func (r *serveRuntime) Close() error {
 		}
 	}
 	var firstErr error
+	if r.kbManager != nil {
+		if err := r.kbManager.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if r.controlStore != nil {
 		if err := r.controlStore.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -205,6 +213,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	objectStore := fs.String("object-store", strings.TrimSpace(os.Getenv(objectStoreEnv)), "objectstore DSN (s3://..., file://..., or local directory)")
 	tenantID := fs.String("tenant", envOrDefault(tenantIDEnv, "local"), "tenant identifier for managed online storage")
 	kbID := fs.String("kb", envOrDefault(kbIDEnv, "KnoteKB"), "knowledge base identifier for managed online storage")
+	additionalKBs := fs.String("kbs", strings.TrimSpace(os.Getenv(kbsEnv)), "comma-separated additional knowledge base IDs (optional kb@org syntax)")
 	orgID := fs.String("org", envOrDefault(orgIDEnv, "default"), "organization identifier for managed online storage")
 	openFGAStoreName := fs.String("openfga-store-name", strings.TrimSpace(os.Getenv(openFGAStoreNameEnv)), "OpenFGA store name used for auto-bootstrap when KNOTE_OPENFGA_STORE_ID is unset")
 	bootstrapAdmin := fs.String("bootstrap-admin", strings.TrimSpace(os.Getenv(bootstrapAdminEnv)), "initial organization admin user ID (idempotent)")
@@ -269,6 +278,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		ObjectStore:      strings.TrimSpace(*objectStore),
 		TenantID:         strings.TrimSpace(*tenantID),
 		KBID:             strings.TrimSpace(*kbID),
+		AdditionalKBs:    strings.TrimSpace(*additionalKBs),
 		OrgID:            strings.TrimSpace(*orgID),
 		OpenFGAStoreName: strings.TrimSpace(*openFGAStoreName),
 		BootstrapAdmin:   strings.TrimSpace(*bootstrapAdmin),
@@ -468,10 +478,8 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	var (
 		primitiveBackend primitive.Backend
 		evidenceLoader   authorized.EvidenceLoader
-		scopeProvider    gateway.ScopeProvider
-		docMgr           *authorized.DocumentManager
-		permMgr          *authorized.PermissionManager
 		ctrlStore        controlstore.Store
+		kbMgr            *kbRuntimeManager
 		outboxCancel     context.CancelFunc
 		outboxDone       chan struct{}
 		gcCancel         context.CancelFunc
@@ -493,6 +501,9 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 			if outboxDone != nil {
 				<-outboxDone
 			}
+		}
+		if kbMgr != nil {
+			_ = kbMgr.Close()
 		}
 		if ctrlStore != nil {
 			_ = ctrlStore.Close()
@@ -540,77 +551,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		}
 	}
 
-	outboxCtx, cancel := context.WithCancel(context.Background())
-	outboxCancel = cancel
-	outboxDone = make(chan struct{})
-	go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, gatewayMetrics)
-
-	catalogEngine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
-		Store:           ctrlStore,
-		TenantID:        scope.TenantID,
-		KnowledgeBaseID: scope.KnowledgeBaseID,
-		VectorScorer:    vectorScorer,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("initialize catalog hybrid engine: %w", err)
-	}
-	catalogLoader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
-		Control:         ctrlStore,
-		Objects:         objStore,
-		TenantID:        scope.TenantID,
-		KnowledgeBaseID: scope.KnowledgeBaseID,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("initialize catalog evidence loader: %w", err)
-	}
-	docMgr, err = authorized.NewDocumentManager(authorized.DocumentManagerOptions{
-		Control:              ctrlStore,
-		Objects:              objStore,
-		Authorizer:           authorizer,
-		TupleWriter:          authorizer,
-		Scope:                scope,
-		StoreID:              openFGA.StoreID,
-		AuthorizationModelID: openFGA.AuthorizationModelID,
-		Embedder:             docEmbedder,
-		ReadOnly:             opts.ReadOnly,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("initialize document manager: %w", err)
-	}
-	permMgr, err = authorized.NewPermissionManager(authorized.PermissionManagerOptions{
-		Control:              ctrlStore,
-		Authorizer:           authorizer,
-		TupleWriter:          authorizer,
-		Scope:                scope,
-		StoreID:              openFGA.StoreID,
-		AuthorizationModelID: openFGA.AuthorizationModelID,
-		ReadOnly:             opts.ReadOnly,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("initialize permission manager: %w", err)
-	}
-
-	primitiveBackend = catalogEngine
-	evidenceLoader = catalogLoader
-	scopeProvider = catalogLoader
-	autoSyncScope := true
-
-	service, err := authorized.New(authorized.Options{
-		Backend:          primitiveBackend,
-		Authorizer:       authorizer,
-		Loader:           evidenceLoader,
-		Cache:            cache,
-		RetrieverVersion: permissionedRetrieverVersion,
-		RetrieveLimit:                 12,
-		EvidenceLimit:                 8,
-		TraversalListObjectsThreshold: 1,
-		Traversal:                     productionTraversalConfig(),
-		Telemetry:        telemetrySink,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("initialize authorized service: %w", err)
-	}
-
 	coordinator, distributedLimiter, clusterMode, err := loadOptionalClusterCoordinator(openFGA, opts.RateLimitRPM)
 	if err != nil {
 		return nil, err
@@ -622,45 +562,71 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		}
 	}()
 
-	scopeMgr, err := gateway.NewScopeManager(ctx, gateway.ScopeManagerOptions{
-		StoreID:              openFGA.StoreID,
-		AuthorizationModelID: openFGA.AuthorizationModelID,
-		BackendName:          backendName,
-		Cache:                cache,
-		ScopeProvider:        scopeProvider,
-		Coordinator:          coordinator,
-		AutoSyncScope:        autoSyncScope,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("initialize gateway scope manager: %w", err)
+	kbMgr = &kbRuntimeManager{
+		mounted:        make(map[string]*gateway.KBRuntime),
+		ctrlStore:      ctrlStore,
+		objStore:       objStore,
+		authorizer:     authorizer,
+		openFGA:        openFGA,
+		storeCreated:   bootstrapRes.StoreCreated,
+		vectorScorer:   vectorScorer,
+		docEmbedder:    docEmbedder,
+		telemetrySink:  telemetrySink,
+		backendName:    backendName,
+		tenantID:       scope.TenantID,
+		defaultKBID:    scope.KnowledgeBaseID,
+		defaultOrgID:   scope.OrganizationID,
+		bootstrapAdmin: opts.BootstrapAdmin,
+		readOnly:       opts.ReadOnly,
+		rateLimitRPM:   opts.RateLimitRPM,
+		defaultCoord:   coordinator,
 	}
 
-	mcpHandler, err := gateway.NewMCPHandler(service, scopeMgr, version)
+	defaultRT, err := kbMgr.mountKB(ctx, scope, true)
+	if err != nil {
+		return nil, err
+	}
+	extraSpecs, err := parseAdditionalKBSpecs(opts.AdditionalKBs, scope.OrganizationID)
+	if err != nil {
+		return nil, err
+	}
+	for _, spec := range extraSpecs {
+		if _, err := kbMgr.mountKB(ctx, controlstore.Scope{
+			TenantID:        scope.TenantID,
+			KnowledgeBaseID: spec.KBID,
+			OrganizationID:  spec.OrgID,
+		}, spec.KBID == scope.KnowledgeBaseID); err != nil {
+			return nil, err
+		}
+	}
+	if existingKBs, err := ctrlStore.ListKnowledgeBases(ctx, scope.TenantID); err == nil {
+		for _, sc := range existingKBs {
+			if _, err := kbMgr.mountKB(ctx, sc, sc.KnowledgeBaseID == scope.KnowledgeBaseID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	_ = primitiveBackend
+	_ = evidenceLoader
+	_ = cache
+
+	outboxCtx, cancel := context.WithCancel(context.Background())
+	outboxCancel = cancel
+	outboxDone = make(chan struct{})
+	go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, gatewayMetrics)
+
+	mcpHandler, err := gateway.NewMCPHandler(defaultRT.Service, defaultRT.Scope, version)
 	if err != nil {
 		return nil, err
 	}
 	if gatewayMetrics != nil {
 		mcpHandler.SetMetrics(gatewayMetrics)
 	}
-	if docMgr != nil {
-		mcpHandler.SetDocumentManager(docMgr, opts.ReadOnly)
-	}
-	if permMgr != nil {
-		mcpHandler.SetPermissionManager(permMgr, opts.ReadOnly)
-	}
-	reconciler := gateway.TupleReconcilerFunc(func(callCtx context.Context, prune bool) (gateway.ReconcileResult, error) {
-		res, err := controlstore.ReconcileOpenFGA(
-			callCtx, ctrlStore, scope, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, authorizer, prune,
-		)
-		if err != nil {
-			return gateway.ReconcileResult{}, err
-		}
-		return gateway.ReconcileResult{
-			AuthoritativeCount: res.AuthoritativeCount,
-			WrittenCount:       res.WrittenCount,
-			DeletedCount:       res.DeletedCount,
-		}, nil
-	})
+	mcpHandler.SetDocumentManager(defaultRT.Documents, opts.ReadOnly)
+	mcpHandler.SetPermissionManager(defaultRT.Permissions, opts.ReadOnly)
+	mcpHandler.SetKBResolver(kbMgr)
+
 	blobGC, err := authorized.NewBlobGarbageCollector(ctrlStore, objStore, opts.ReadOnly)
 	if err != nil {
 		return nil, fmt.Errorf("initialize blob garbage collector: %w", err)
@@ -689,11 +655,12 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		}, nil
 	}
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
-		Service:               service,
-		Scope:                 scopeMgr,
-		Documents:             docMgr,
-		Permissions:           permMgr,
-		Reconciler:            reconciler,
+		Service:               defaultRT.Service,
+		Scope:                 defaultRT.Scope,
+		Documents:             defaultRT.Documents,
+		Permissions:           defaultRT.Permissions,
+		Reconciler:            defaultRT.Reconciler,
+		KBResolver:            kbMgr,
 		BlobGC:                blobGC,
 		OutboxStatsFunc:       outboxStatsFn,
 		ReadOnly:              opts.ReadOnly,
@@ -724,6 +691,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		ClusterMode:    clusterMode,
 		ReadOnly:       opts.ReadOnly,
 		coordinator:    coordinator,
+		kbManager:      kbMgr,
 		controlStore:   ctrlStore,
 		outboxCancel:   outboxCancel,
 		outboxDone:     outboxDone,

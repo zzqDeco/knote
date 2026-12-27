@@ -32,6 +32,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runServeCommand(args[1:], stdin, stdout, stderr)
 	case "doc":
 		return runDocCommand(args[1:], stdin, stdout, stderr)
+	case "kb":
+		return runKBCommand(args[1:], stdout, stderr)
 	case "perm":
 		return runPermCommand(args[1:], stdout, stderr)
 	case "sync":
@@ -86,7 +88,8 @@ func runRootFlags(args []string, stdout, stderr io.Writer) int {
 func printCLIUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   knote serve [flags]              Run online Streamable HTTP / stdio MCP gateway (Linux/macOS)
-  knote doc <cmd> [flags]          Manage remote documents (list, get, put, patch, rm, mv)
+  knote doc <cmd> [flags]          Manage remote documents (list, get, history, restore, put, patch, rm, mv)
+  knote kb <cmd> [flags]           Manage remote knowledge bases (list, create)
   knote perm <cmd> [flags]         Manage remote ReBAC permissions (get, grant, revoke, restrict, unrestrict)
   knote sync [flags] <dir>         Synchronize a local Markdown directory to remote knote server
   knote retrieve [flags]           Retrieve pre-authorized evidence from remote server (or --fake)

@@ -10,6 +10,7 @@ import (
 func registerPermissionRoutes(
 	mux *http.ServeMux,
 	cfg ServerConfig,
+	resolver KBResolver,
 	maxBody int64,
 	observeRoute func(route string, next http.HandlerFunc) http.HandlerFunc,
 	guard requestGuardFunc,
@@ -28,9 +29,19 @@ func registerPermissionRoutes(
 		}
 		defer release()
 
+		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		if err != nil || rt.Permissions == nil {
+			if r.Method == http.MethodGet {
+				writeJSONError(w, http.StatusNotFound, "not_found")
+			} else {
+				writeJSONError(w, http.StatusForbidden, "forbidden")
+			}
+			return
+		}
+
 		if r.Method == http.MethodGet {
 			q := r.URL.Query()
-			res, err := cfg.Permissions.GetPermissions(r.Context(), claims.PrincipalID, authorized.GetPermissionsRequest{
+			res, err := rt.Permissions.GetPermissions(r.Context(), claims.PrincipalID, authorized.GetPermissionsRequest{
 				TargetType: q.Get("target_type"),
 				Target:     q.Get("target"),
 			})
@@ -60,12 +71,12 @@ func registerPermissionRoutes(
 			writeJSONError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
-		res, err := cfg.Permissions.UpdatePermissions(r.Context(), claims.PrincipalID, req)
+		res, err := rt.Permissions.UpdatePermissions(r.Context(), claims.PrincipalID, req)
 		if err != nil {
 			writePermissionError(w, err)
 			return
 		}
-		_ = cfg.Scope.SyncNow(r.Context())
+		_ = rt.Scope.SyncNow(r.Context())
 		writeJSONResponse(w, http.StatusOK, res)
 	}))
 }

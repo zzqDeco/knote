@@ -296,6 +296,29 @@ func (s *EmbeddedStore) EnsureKnowledgeBase(ctx context.Context, scope Scope) (W
 	return st.Watermark, nil
 }
 
+func (s *EmbeddedStore) ListKnowledgeBases(ctx context.Context, tenantID string) ([]Scope, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Scope, 0, len(s.kbs))
+	for _, st := range s.kbs {
+		sc := st.Watermark.Scope
+		if tenantID != "" && sc.TenantID != tenantID {
+			continue
+		}
+		out = append(out, sc)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TenantID != out[j].TenantID {
+			return out[i].TenantID < out[j].TenantID
+		}
+		return out[i].KnowledgeBaseID < out[j].KnowledgeBaseID
+	})
+	return out, nil
+}
+
 func (s *EmbeddedStore) CurrentWatermark(ctx context.Context, tenantID, kbID string) (Watermark, error) {
 	if err := checkCtx(ctx); err != nil {
 		return Watermark{}, err
