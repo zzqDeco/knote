@@ -84,9 +84,11 @@ type ListDocumentsResult struct {
 	Documents  []DocumentSummary `json:"documents"`
 }
 
-// ReadDocumentRequest requests a full document or a heading/line slice.
+// ReadDocumentRequest requests a full document (or a historical revision when
+// Revision > 0) or a heading/line slice.
 type ReadDocumentRequest struct {
 	Path      string `json:"path"`
+	Revision  int64  `json:"revision,omitempty"`
 	Heading   string `json:"heading,omitempty"`
 	StartLine int    `json:"start_line,omitempty"`
 	EndLine   int    `json:"end_line,omitempty"`
@@ -98,6 +100,7 @@ type ReadDocumentResult struct {
 	Path          string               `json:"path"`
 	SourceKey     string               `json:"source_key"`
 	DocID         string               `json:"doc_id"`
+	Revision      int64                `json:"revision,omitempty"`
 	Title         string               `json:"title"`
 	ETag          string               `json:"etag"`
 	ContentDigest string               `json:"content_digest"`
@@ -109,6 +112,36 @@ type ReadDocumentResult struct {
 	Frontmatter   markdown.Frontmatter `json:"frontmatter,omitempty"`
 	UpdatedBy     string               `json:"updated_by,omitempty"`
 	UpdatedAt     time.Time            `json:"updated_at"`
+}
+
+// DocumentRevisionSummary is the authorized metadata for one retained snapshot
+// returned by ListRevisions.
+type DocumentRevisionSummary struct {
+	Revision      int64     `json:"revision"`
+	DocID         string    `json:"doc_id"`
+	Path          string    `json:"path"`
+	Title         string    `json:"title"`
+	ETag          string    `json:"etag"`
+	ContentDigest string    `json:"content_digest"`
+	SizeBytes     int64     `json:"size_bytes"`
+	Operation     string    `json:"operation"`
+	UpdatedBy     string    `json:"updated_by,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// ListRevisionsResult returns retained document revisions newest-first.
+type ListRevisionsResult struct {
+	Path      string                    `json:"path"`
+	DocID     string                    `json:"doc_id"`
+	Revisions []DocumentRevisionSummary `json:"revisions"`
+}
+
+// RestoreDocumentRequest rolls an active document back to a retained historical
+// revision by writing a new forward revision with verified CAS content.
+type RestoreDocumentRequest struct {
+	Path        string `json:"path"`
+	Revision    int64  `json:"revision"`
+	IfMatchETag string `json:"if_match,omitempty"`
 }
 
 // PutDocumentRequest creates or updates a managed Markdown document.
@@ -371,6 +404,9 @@ func (m *DocumentManager) ReadDocument(
 	if err != nil {
 		return ReadDocumentResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
 	}
+	if req.Revision < 0 {
+		return ReadDocumentResult{}, fmt.Errorf("%w: revision must be non-negative", ErrDocumentInvalidInput)
+	}
 	heading := strings.TrimSpace(req.Heading)
 	if req.StartLine < 0 || req.EndLine < 0 {
 		return ReadDocumentResult{}, fmt.Errorf("%w: start_line and end_line must be non-negative", ErrDocumentInvalidInput)
@@ -398,13 +434,51 @@ func (m *DocumentManager) ReadDocument(
 	if err != nil {
 		return ReadDocumentResult{}, ErrProtectedContentUnavailable
 	}
-	rawBytes, err := m.objects.GetBlob(ctx, objectstore.NamespaceBlobs, doc.ContentDigest)
+
+	readRevision := int64(0)
+	digest := doc.ContentDigest
+	etag := doc.ETag
+	title := doc.Title
+	sizeBytes := doc.SizeBytes
+	updatedBy := doc.UpdatedBy
+	updatedAt := doc.UpdatedAt
+	chunks := doc.Chunks
+	frontmatter := doc.Frontmatter
+	if req.Revision > 0 {
+		rev, err := m.control.GetDocumentRevision(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey, req.Revision)
+		if err != nil {
+			return ReadDocumentResult{}, ErrProtectedContentUnavailable
+		}
+		readRevision = rev.Revision
+		digest = rev.ContentDigest
+		etag = rev.ETag
+		title = rev.Title
+		sizeBytes = rev.SizeBytes
+		updatedBy = rev.UpdatedBy
+		updatedAt = rev.CreatedAt
+	}
+
+	rawBytes, err := m.objects.GetBlob(ctx, objectstore.NamespaceBlobs, digest)
 	if err != nil {
 		return ReadDocumentResult{}, ErrProtectedContentUnavailable
 	}
 	raw := string(rawBytes)
-	if protocol.NewContentDigest(raw) != doc.ContentDigest {
+	if protocol.NewContentDigest(raw) != digest {
 		return ReadDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	if req.Revision > 0 {
+		parsed := markdown.Parse(raw, sourceKey, markdown.DefaultChunkLimit)
+		frontmatter = parsed.Frontmatter
+		chunks = make([]controlstore.ChunkRecord, len(parsed.Chunks))
+		for i, ch := range parsed.Chunks {
+			chunks[i] = controlstore.ChunkRecord{
+				Ordinal:     i,
+				HeadingPath: ch.HeadingPath,
+				Span:        ch.Span,
+				LineSpan:    ch.LineSpan,
+				Text:        ch.Text,
+			}
+		}
 	}
 
 	lines := splitDocumentLines(raw)
@@ -412,13 +486,13 @@ func (m *DocumentManager) ReadDocument(
 	if totalLines == 0 {
 		totalLines = 1
 	}
-	headings := uniqueDocumentHeadings(doc.Chunks)
+	headings := uniqueDocumentHeadings(chunks)
 
 	content := raw
 	lineSpan := [2]int{1, totalLines}
 	switch {
 	case heading != "":
-		sliced, span, ok := sliceDocumentByHeading(raw, doc.Chunks, heading)
+		sliced, span, ok := sliceDocumentByHeading(raw, chunks, heading)
 		if !ok {
 			return ReadDocumentResult{}, fmt.Errorf("%w: heading %q not found", ErrDocumentInvalidInput, heading)
 		}
@@ -444,18 +518,182 @@ func (m *DocumentManager) ReadDocument(
 		Path:          doc.DisplayPath,
 		SourceKey:     doc.SourceKey,
 		DocID:         string(doc.DocID),
-		Title:         doc.Title,
-		ETag:          doc.ETag,
-		ContentDigest: string(doc.ContentDigest),
-		SizeBytes:     doc.SizeBytes,
+		Revision:      readRevision,
+		Title:         title,
+		ETag:          etag,
+		ContentDigest: string(digest),
+		SizeBytes:     sizeBytes,
 		TotalLines:    totalLines,
 		LineSpan:      lineSpan,
 		Headings:      headings,
 		Content:       content,
-		Frontmatter:   doc.Frontmatter,
-		UpdatedBy:     doc.UpdatedBy,
-		UpdatedAt:     doc.UpdatedAt,
+		Frontmatter:   frontmatter,
+		UpdatedBy:     updatedBy,
+		UpdatedAt:     updatedAt,
 	}, nil
+}
+
+// ListRevisions checks live can_view permission BEFORE touching controlstore,
+// then returns retained historical snapshots for the active document newest-first.
+func (m *DocumentManager) ListRevisions(
+	ctx context.Context,
+	principalID string,
+	rawPath string,
+	limit int,
+) (ListRevisionsResult, error) {
+	if m == nil || ctx == nil {
+		return ListRevisionsResult{}, ErrProtectedContentUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return ListRevisionsResult{}, err
+	}
+	userRef, err := validatePrincipalUserRef(principalID)
+	if err != nil {
+		return ListRevisionsResult{}, ErrProtectedContentUnavailable
+	}
+	if limit < 0 {
+		return ListRevisionsResult{}, fmt.Errorf("%w: limit must be non-negative", ErrDocumentInvalidInput)
+	}
+	sourceKey, _, _, err := controlstore.NormalizeDocumentPath(rawPath)
+	if err != nil {
+		return ListRevisionsResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
+	}
+	docID, err := protocol.NewStableResourceID(m.scope.TenantID, m.scope.KnowledgeBaseID, protocol.ResourceDocument, sourceKey)
+	if err != nil {
+		return ListRevisionsResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
+	}
+	docObj := authz.TypeDocument + ":" + string(docID)
+
+	// Fail closed BEFORE touching controlstore (anti-oracle).
+	allowed, err := m.checkSingle(ctx, userRef, authz.RelationCanView, docObj)
+	if err != nil || !allowed {
+		return ListRevisionsResult{}, ErrProtectedContentUnavailable
+	}
+
+	doc, err := m.control.GetDocumentByPath(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey)
+	if err != nil {
+		return ListRevisionsResult{}, ErrProtectedContentUnavailable
+	}
+	revs, err := m.control.ListDocumentRevisions(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey, limit)
+	if err != nil {
+		return ListRevisionsResult{}, ErrProtectedContentUnavailable
+	}
+	out := make([]DocumentRevisionSummary, len(revs))
+	for i, r := range revs {
+		out[i] = DocumentRevisionSummary{
+			Revision:      r.Revision,
+			DocID:         string(r.DocID),
+			Path:          doc.DisplayPath,
+			Title:         r.Title,
+			ETag:          r.ETag,
+			ContentDigest: string(r.ContentDigest),
+			SizeBytes:     r.SizeBytes,
+			Operation:     r.Operation,
+			UpdatedBy:     r.UpdatedBy,
+			CreatedAt:     r.CreatedAt,
+		}
+	}
+	return ListRevisionsResult{
+		Path:      doc.DisplayPath,
+		DocID:     string(doc.DocID),
+		Revisions: out,
+	}, nil
+}
+
+// RestoreDocument checks live can_edit permission BEFORE evaluating If-Match or
+// revision existence, verifies the historical CAS blob, and commits the restored
+// content as a new forward revision (never rewriting history).
+func (m *DocumentManager) RestoreDocument(
+	ctx context.Context,
+	principalID string,
+	req RestoreDocumentRequest,
+) (PutDocumentResult, error) {
+	if m == nil || ctx == nil {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	if m.readOnly {
+		return PutDocumentResult{}, ErrReadOnlyInstance
+	}
+	if err := ctx.Err(); err != nil {
+		return PutDocumentResult{}, err
+	}
+	userRef, err := validatePrincipalUserRef(principalID)
+	if err != nil {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	if req.Revision <= 0 {
+		return PutDocumentResult{}, fmt.Errorf("%w: revision must be positive", ErrDocumentInvalidInput)
+	}
+	sourceKey, displayPath, _, err := controlstore.NormalizeDocumentPath(req.Path)
+	if err != nil {
+		return PutDocumentResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
+	}
+	docID, err := protocol.NewStableResourceID(m.scope.TenantID, m.scope.KnowledgeBaseID, protocol.ResourceDocument, sourceKey)
+	if err != nil {
+		return PutDocumentResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
+	}
+	docObj := authz.TypeDocument + ":" + string(docID)
+
+	// Fail closed BEFORE touching controlstore/objectstore or checking ETag (anti-oracle).
+	allowed, err := m.checkSingle(ctx, userRef, authz.RelationCanEdit, docObj)
+	if err != nil || !allowed {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+
+	existing, err := m.control.GetDocumentByPath(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey)
+	if err != nil {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	ifMatch := strings.TrimSpace(req.IfMatchETag)
+	if ifMatch != "" && existing.ETag != ifMatch {
+		return PutDocumentResult{}, fmt.Errorf("%w: document %q etag mismatch", ErrDocumentConflict, displayPath)
+	}
+
+	rev, err := m.control.GetDocumentRevision(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey, req.Revision)
+	if err != nil {
+		if errors.Is(err, controlstore.ErrNotFound) {
+			return PutDocumentResult{}, fmt.Errorf("%w: revision %d not found for document %q", ErrDocumentInvalidInput, req.Revision, displayPath)
+		}
+		return PutDocumentResult{}, mapControlError(err, ErrProtectedContentUnavailable)
+	}
+
+	rawBytes, err := m.objects.GetBlob(ctx, objectstore.NamespaceBlobs, rev.ContentDigest)
+	if err != nil {
+		return PutDocumentResult{}, fmt.Errorf("load revision blob: %w", err)
+	}
+	restored := string(rawBytes)
+	if protocol.NewContentDigest(restored) != rev.ContentDigest {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+
+	var (
+		embeddingModel string
+		chunkVectors   map[protocol.ContentDigest][]float64
+	)
+	if m.embedder != nil {
+		embeddingModel, chunkVectors, err = m.embedDocumentChunksWithReuse(ctx, sourceKey, restored, &existing)
+		if err != nil {
+			return PutDocumentResult{}, fmt.Errorf("embed restored document chunks: %w", err)
+		}
+	}
+
+	res, err := m.control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:          m.scope,
+		Path:           sourceKey,
+		RawMarkdown:    restored,
+		ContentDigest:  rev.ContentDigest,
+		IfMatchETag:    existing.ETag,
+		EmbeddingModel: embeddingModel,
+		ChunkVectors:   chunkVectors,
+		UpdatedBy:      principalID,
+	})
+	if err != nil {
+		return PutDocumentResult{}, mapControlError(err, ErrProtectedContentUnavailable)
+	}
+	if err := m.drainOutbox(ctx); err != nil {
+		return PutDocumentResult{}, fmt.Errorf("sync authorization tuples: %w", err)
+	}
+	return putResultFromMutation(false, res), nil
 }
 
 // PutDocument authorizes can_edit BEFORE conflict checks (existing document

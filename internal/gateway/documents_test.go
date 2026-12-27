@@ -346,8 +346,10 @@ func TestOnlineMCPDocumentCRUDAndImmediateCrossDocRetrieval(t *testing.T) {
 		"knote_scope_status",
 		"knote_list_documents",
 		"knote_read_document",
+		"knote_list_revisions",
 		"knote_put_document",
 		"knote_patch_document",
+		"knote_restore_document",
 		"knote_delete_document",
 		"knote_move_document",
 	} {
@@ -548,18 +550,18 @@ func TestOnlineReadOnlyGatewayHidesAndRejectsWriteOperations(t *testing.T) {
 		t.Fatalf("seed PUT status = %d", resp.StatusCode)
 	}
 
-	// Read-only tools/list exposes 5 tools (no put/delete/move).
+	// Read-only tools/list exposes 6 tools (no put/patch/restore/delete/move).
 	code, listResp := ro.callMCP(aliceTok, "tools/list", nil)
 	if code != http.StatusOK {
 		t.Fatalf("ro tools/list HTTP=%d", code)
 	}
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 5 {
-		t.Fatalf("expected 5 tools in read-only mode, got %d: %+v", len(tools), tools)
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools in read-only mode, got %d: %+v", len(tools), tools)
 	}
 	for _, raw := range tools {
 		name := raw.(map[string]any)["name"].(string)
-		if name == "knote_put_document" || name == "knote_patch_document" || name == "knote_delete_document" || name == "knote_move_document" {
+		if name == "knote_put_document" || name == "knote_patch_document" || name == "knote_restore_document" || name == "knote_delete_document" || name == "knote_move_document" {
 			t.Fatalf("read-only gateway exposed write tool %q", name)
 		}
 	}
@@ -571,6 +573,7 @@ func TestOnlineReadOnlyGatewayHidesAndRejectsWriteOperations(t *testing.T) {
 	}{
 		{"knote_put_document", map[string]any{"path": "eng/x.md", "content": "# X\n"}},
 		{"knote_patch_document", map[string]any{"path": "eng/doc.md", "heading": "Doc", "content": "X"}},
+		{"knote_restore_document", map[string]any{"path": "eng/doc.md", "revision": 1}},
 		{"knote_delete_document", map[string]any{"path": "eng/doc.md"}},
 		{"knote_move_document", map[string]any{"from_path": "eng/doc.md", "to_path": "eng/doc2.md"}},
 	} {
@@ -588,6 +591,10 @@ func TestOnlineReadOnlyGatewayHidesAndRejectsWriteOperations(t *testing.T) {
 	resp, _ = ro.doHTTP(http.MethodPatch, "/v1/documents/eng/doc.md", aliceTok, "application/json", []byte(`{"heading":"Doc","content":"X"}`))
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("ro PATCH status = %d, want 403", resp.StatusCode)
+	}
+	resp, _ = ro.doHTTP(http.MethodPost, "/v1/documents:restore", aliceTok, "application/json", []byte(`{"path":"eng/doc.md","revision":1}`))
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ro restore status = %d, want 403", resp.StatusCode)
 	}
 	resp, _ = ro.doHTTP(http.MethodDelete, "/v1/documents/eng/doc.md", aliceTok, "", nil)
 	if resp.StatusCode != http.StatusForbidden {

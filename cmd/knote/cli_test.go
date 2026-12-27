@@ -1096,7 +1096,8 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 		t.Fatalf("unexpected reconcile result after clean heal: %+v", recOut)
 	}
 
-	// 5. Overwrite runbook.md so v1 blob becomes an orphan, then run `knote gc --dry-run` and `knote gc --min-age 0s`.
+	// 5. Overwrite runbook.md: verify revision history protects v1 blob from GC,
+	//    read & restore v1 via CLI, then delete an ephemeral doc and sweep its orphan blob.
 	putReq2, _ := http.NewRequest(http.MethodPut, srv2.URL+"/v1/documents/eng/runbook.md", strings.NewReader("# Runbook v2\n\nUpdated body.\n"))
 	putReq2.Header.Set("Authorization", "Bearer "+aliceTok)
 	putReq2.Header.Set("Content-Type", "text/markdown")
@@ -1105,6 +1106,74 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 		t.Fatalf("PUT runbook v2 failed: resp=%v err=%v", putResp2, err)
 	}
 	_ = putResp2.Body.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "history", "eng/runbook.md", "--endpoint", srv2.URL, "--token", aliceTok, "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote doc history failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var histOut struct {
+		Revisions []struct {
+			Revision  int64  `json:"revision"`
+			Operation string `json:"operation"`
+		} `json:"revisions"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &histOut); err != nil || len(histOut.Revisions) != 2 {
+		t.Fatalf("decode doc history %q: err=%v len=%d", stdout.String(), err, len(histOut.Revisions))
+	}
+	v1Rev := histOut.Revisions[1].Revision
+
+	// GC dry-run sees 0 orphans while v1 is protected by revision history.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"gc", "--endpoint", srv2.URL, "--dry-run", "--min-age", "0s", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote gc --dry-run (history protected) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var gcProtected struct {
+		ScannedBlobs int `json:"scanned_blobs"`
+		OrphanBlobs  int `json:"orphan_blobs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &gcProtected); err != nil {
+		t.Fatalf("decode gc protected output %q: %v", stdout.String(), err)
+	}
+	if gcProtected.ScannedBlobs != 2 || gcProtected.OrphanBlobs != 0 {
+		t.Fatalf("expected v1 blob protected by revision history, got %+v", gcProtected)
+	}
+
+	// Read historical v1 and restore it as a new forward revision.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "get", "eng/runbook.md", "--revision", fmt.Sprintf("%d", v1Rev), "--endpoint", srv2.URL, "--token", aliceTok}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote doc get --revision failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Auto-bootstrap works.") {
+		t.Fatalf("expected v1 body from --revision %d, got:\n%s", v1Rev, stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "restore", "eng/runbook.md", "--revision", fmt.Sprintf("%d", v1Rev), "--endpoint", srv2.URL, "--token", aliceTok}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote doc restore failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "restored eng/runbook.md") {
+		t.Fatalf("unexpected doc restore output: %q", stdout.String())
+	}
+
+	// Create and delete an ephemeral doc so its blob becomes a genuine orphan for GC.
+	putEph, _ := http.NewRequest(http.MethodPut, srv2.URL+"/v1/documents/eng/ephemeral.md", strings.NewReader("# Ephemeral\n\nTemporary orphan body.\n"))
+	putEph.Header.Set("Authorization", "Bearer "+aliceTok)
+	putEph.Header.Set("Content-Type", "text/markdown")
+	ephResp, err := http.DefaultClient.Do(putEph)
+	if err != nil || ephResp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT ephemeral.md failed: resp=%v err=%v", ephResp, err)
+	}
+	_ = ephResp.Body.Close()
+	delEph, _ := http.NewRequest(http.MethodDelete, srv2.URL+"/v1/documents/eng/ephemeral.md", nil)
+	delEph.Header.Set("Authorization", "Bearer "+aliceTok)
+	delResp, err := http.DefaultClient.Do(delEph)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE ephemeral.md failed: resp=%v err=%v", delResp, err)
+	}
+	_ = delResp.Body.Close()
 
 	stdout.Reset()
 	stderr.Reset()
@@ -1120,7 +1189,7 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &gcDry); err != nil {
 		t.Fatalf("decode gc dry-run output %q: %v", stdout.String(), err)
 	}
-	if !gcDry.DryRun || gcDry.ScannedBlobs != 2 || gcDry.OrphanBlobs != 1 || gcDry.DeletedBlobs != 0 {
+	if !gcDry.DryRun || gcDry.ScannedBlobs != 3 || gcDry.OrphanBlobs != 1 || gcDry.DeletedBlobs != 0 {
 		t.Fatalf("unexpected gc dry-run result: %+v", gcDry)
 	}
 
@@ -1148,7 +1217,7 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 	if code := runCLI([]string{
 		"doc", "patch", "eng/runbook.md",
 		"--endpoint", srv2.URL, "--token", aliceTok,
-		"--heading", "Runbook v2", "--content", "Patched section body via CLI.", "--json",
+		"--heading", "Runbook", "--content", "Patched section body via CLI.", "--json",
 	}, nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("knote doc patch --heading failed: code=%d stderr=%s", code, stderr.String())
 	}

@@ -24,13 +24,14 @@ type changelogEntry struct {
 }
 
 type kbState struct {
-	Watermark   Watermark                                  `json:"watermark"`
-	Folders     map[string]FolderRecord                    `json:"folders"`
-	Documents   map[protocol.ResourceID]DocumentRecord     `json:"documents"`
-	RawLinks    map[protocol.ResourceID][]markdown.RawLink `json:"raw_links"`
-	ACLGrants   map[string]ACLGrant                        `json:"acl_grants"`
-	Changelog   []changelogEntry                           `json:"changelog"`
-	Revocations []RevocationEvent                          `json:"revocations"`
+	Watermark   Watermark                                     `json:"watermark"`
+	Folders     map[string]FolderRecord                       `json:"folders"`
+	Documents   map[protocol.ResourceID]DocumentRecord        `json:"documents"`
+	RawLinks    map[protocol.ResourceID][]markdown.RawLink    `json:"raw_links"`
+	ACLGrants   map[string]ACLGrant                           `json:"acl_grants"`
+	Revisions   map[protocol.ResourceID][]DocumentRevisionRecord `json:"revisions,omitempty"`
+	Changelog   []changelogEntry                              `json:"changelog"`
+	Revocations []RevocationEvent                             `json:"revocations"`
 }
 
 func newKBState(scope Scope, now time.Time) *kbState {
@@ -45,7 +46,54 @@ func newKBState(scope Scope, now time.Time) *kbState {
 		Documents: make(map[protocol.ResourceID]DocumentRecord),
 		RawLinks:  make(map[protocol.ResourceID][]markdown.RawLink),
 		ACLGrants: make(map[string]ACLGrant),
+		Revisions: make(map[protocol.ResourceID][]DocumentRevisionRecord),
 	}
+}
+
+func newDocumentRevisionRecord(doc DocumentRecord, revision int64, op string, createdAt time.Time) DocumentRevisionRecord {
+	return DocumentRevisionRecord{
+		Revision:      revision,
+		DocID:         doc.DocID,
+		SourceKey:     doc.SourceKey,
+		DisplayPath:   doc.DisplayPath,
+		Title:         doc.Title,
+		ContentDigest: doc.ContentDigest,
+		SizeBytes:     doc.SizeBytes,
+		ETag:          doc.ETag,
+		Operation:     op,
+		UpdatedBy:     doc.UpdatedBy,
+		CreatedAt:     createdAt.UTC(),
+	}
+}
+
+func appendDocumentRevision(state *kbState, rec DocumentRevisionRecord, maxKeep int) {
+	if state.Revisions == nil {
+		state.Revisions = make(map[protocol.ResourceID][]DocumentRevisionRecord)
+	}
+	if maxKeep <= 0 {
+		maxKeep = DefaultMaxDocumentRevisions
+	}
+	existing := state.Revisions[rec.DocID]
+	updated := make([]DocumentRevisionRecord, 0, len(existing)+1)
+	replaced := false
+	for _, r := range existing {
+		if r.Revision == rec.Revision {
+			updated = append(updated, rec)
+			replaced = true
+		} else {
+			updated = append(updated, r)
+		}
+	}
+	if !replaced {
+		updated = append(updated, rec)
+	}
+	sort.Slice(updated, func(i, j int) bool {
+		return updated[i].Revision > updated[j].Revision
+	})
+	if len(updated) > maxKeep {
+		updated = updated[:maxKeep]
+	}
+	state.Revisions[rec.DocID] = updated
 }
 
 type plannedMutation struct {
@@ -59,6 +107,10 @@ type plannedMutation struct {
 	DeletedDocIDs        []protocol.ResourceID
 	ACLAdded             []ACLGrant
 	ACLRemoved           []authz.Tuple
+	RevisionRecord       *DocumentRevisionRecord
+	RevisionMigrateFrom  protocol.ResourceID
+	RevisionMigrateTo    protocol.ResourceID
+	RevisionDeleteDocID  protocol.ResourceID
 	Changelog            *changelogEntry
 	Revocation           *RevocationEvent
 	TupleWrites          []authz.Tuple
@@ -663,6 +715,13 @@ func planUpsertDocument(state *kbState, req UpsertDocumentRequest, now time.Time
 	}
 	state.Changelog = append(state.Changelog, entry)
 
+	revOp := "create"
+	if existingActive {
+		revOp = "update"
+	}
+	revRec := newDocumentRevisionRecord(state.Documents[docID], newRev, revOp, now)
+	appendDocumentRevision(state, revRec, DefaultMaxDocumentRevisions)
+
 	upsertedDocs := make([]DocumentRecord, 0, len(affectedDocIDs))
 	upsertedRawLinks := make(map[protocol.ResourceID][]markdown.RawLink, len(affectedDocIDs))
 	for _, id := range affectedDocIDs {
@@ -676,6 +735,7 @@ func planUpsertDocument(state *kbState, req UpsertDocumentRequest, now time.Time
 		NewFolders:           newFolders,
 		UpsertedDocs:         upsertedDocs,
 		UpsertedRawLinks:     upsertedRawLinks,
+		RevisionRecord:       &revRec,
 		Changelog:            &entry,
 		Revocation:           revEvent,
 		TupleWrites:          writes,
@@ -712,6 +772,7 @@ func planDeleteDocument(state *kbState, rawPath, ifMatchETag, actor string, now 
 
 	delete(state.Documents, docID)
 	delete(state.RawLinks, docID)
+	delete(state.Revisions, docID)
 
 	changedLinkDocs, removedClaimIDs, err := resolveAllCrossClaims(state)
 	if err != nil {
@@ -776,6 +837,7 @@ func planDeleteDocument(state *kbState, rawPath, ifMatchETag, actor string, now 
 		UpsertedRawLinks:     upsertedRawLinks,
 		DeletedDocIDs:        []protocol.ResourceID{docID},
 		ACLRemoved:           aclRemoved,
+		RevisionDeleteDocID:  docID,
 		Changelog:            &entry,
 		Revocation:           &revEvent,
 		TupleWrites:          writes,
@@ -937,6 +999,23 @@ func planMoveDocument(
 	}
 	state.Changelog = append(state.Changelog, entry)
 
+	if state.Revisions == nil {
+		state.Revisions = make(map[protocol.ResourceID][]DocumentRevisionRecord)
+	}
+	if prior := state.Revisions[fromDocID]; len(prior) > 0 {
+		migratedRevs := make([]DocumentRevisionRecord, len(prior))
+		for i, r := range prior {
+			r.DocID = toDocID
+			migratedRevs[i] = r
+		}
+		state.Revisions[toDocID] = migratedRevs
+	} else {
+		delete(state.Revisions, toDocID)
+	}
+	delete(state.Revisions, fromDocID)
+	moveRevRec := newDocumentRevisionRecord(state.Documents[toDocID], newRev, "move", now)
+	appendDocumentRevision(state, moveRevRec, DefaultMaxDocumentRevisions)
+
 	upsertedDocs := make([]DocumentRecord, 0, len(affectedDocIDs))
 	upsertedRawLinks := make(map[protocol.ResourceID][]markdown.RawLink, len(affectedDocIDs))
 	for _, id := range affectedDocIDs {
@@ -953,6 +1032,9 @@ func planMoveDocument(
 		DeletedDocIDs:        []protocol.ResourceID{fromDocID},
 		ACLAdded:             aclAdded,
 		ACLRemoved:           aclRemoved,
+		RevisionRecord:       &moveRevRec,
+		RevisionMigrateFrom:  fromDocID,
+		RevisionMigrateTo:    toDocID,
 		Changelog:            &entry,
 		Revocation:           &revEvent,
 		TupleWrites:          writes,

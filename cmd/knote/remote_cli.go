@@ -299,6 +299,10 @@ func runDocCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 		return runDocList(rest, stdout, stderr)
 	case "get", "read":
 		return runDocGet(rest, stdout, stderr)
+	case "history", "revisions":
+		return runDocHistory(rest, stdout, stderr)
+	case "restore":
+		return runDocRestore(rest, stdout, stderr)
 	case "put", "write":
 		return runDocPut(rest, stdin, stdout, stderr)
 	case "patch":
@@ -317,7 +321,9 @@ func runDocCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 func printDocUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   knote doc list [--prefix <path>] [--endpoint URL] [--token TOK] [--json]
-  knote doc get <path> [--heading H] [--start-line N] [--end-line M] [--endpoint URL] [--token TOK] [--json]
+  knote doc get <path> [--revision N] [--heading H] [--start-line N] [--end-line M] [--endpoint URL] [--token TOK] [--json]
+  knote doc history <path> [--limit N] [--endpoint URL] [--token TOK] [--json]
+  knote doc restore <path> --revision N [--if-match ETAG] [--endpoint URL] [--token TOK] [--json]
   knote doc put <path> (--file FILE | --content TEXT | --stdin) [--if-match ETAG] [--create-only] [--endpoint URL] [--token TOK] [--json]
   knote doc patch <path> (--heading H [--file FILE | --content TEXT | --stdin] | --old TEXT --new TEXT [--replace-all]) [--if-match ETAG] [--endpoint URL] [--token TOK] [--json]
   knote doc rm <path> [--if-match ETAG] [--endpoint URL] [--token TOK] [--json]
@@ -386,6 +392,7 @@ func runDocGet(args []string, stdout, stderr io.Writer) int {
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
 	heading := fs.String("heading", "", "optional heading section slice")
+	revision := fs.Int64("revision", 0, "optional historical revision number")
 	startLine := fs.Int("start-line", 0, "optional 1-indexed start line")
 	endLine := fs.Int("end-line", 0, "optional 1-indexed end line")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -399,6 +406,10 @@ func runDocGet(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: knote doc get <path> [flags]")
 		return 2
 	}
+	if *revision < 0 {
+		fmt.Fprintln(stderr, "--revision must be >= 0")
+		return 2
+	}
 	docPath := fs.Arg(0)
 	client, err := newRemoteClient(*endpoint, *token, defaultRemoteTimeout, true)
 	if err != nil {
@@ -406,6 +417,9 @@ func runDocGet(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	q := url.Values{}
+	if *revision > 0 {
+		q.Set("revision", strconv.FormatInt(*revision, 10))
+	}
 	if strings.TrimSpace(*heading) != "" {
 		q.Set("heading", strings.TrimSpace(*heading))
 	}
@@ -434,6 +448,116 @@ func runDocGet(args []string, stdout, stderr io.Writer) int {
 	if len(res.Content) > 0 && !strings.HasSuffix(res.Content, "\n") {
 		_, _ = io.WriteString(stdout, "\n")
 	}
+	return 0
+}
+
+func runDocHistory(args []string, stdout, stderr io.Writer) int {
+	args = reorderFlagsBeforePositional(args, map[string]bool{"json": true})
+	fs := flag.NewFlagSet("doc history", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
+	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	limit := fs.Int("limit", 0, "maximum number of revisions to return")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: knote doc history <path> [--limit N] [--endpoint URL] [--token TOK] [--json]")
+		return 2
+	}
+	if *limit < 0 {
+		fmt.Fprintln(stderr, "--limit must be >= 0")
+		return 2
+	}
+	client, err := newRemoteClient(*endpoint, *token, defaultRemoteTimeout, true)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	q := url.Values{}
+	q.Set("path", fs.Arg(0))
+	if *limit > 0 {
+		q.Set("limit", strconv.Itoa(*limit))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
+	defer cancel()
+	_, raw, err := client.do(ctx, http.MethodGet, "/v1/documents:revisions", q, "", nil, nil)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	var res authorized.ListRevisionsResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		fmt.Fprintf(stderr, "decode response: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		return writeCLIJSON(stdout, stderr, res)
+	}
+	for _, r := range res.Revisions {
+		fmt.Fprintf(stdout, "rev=%d  op=%s  etag=%s  by=%s  at=%s  title=%q\n",
+			r.Revision, r.Operation, r.ETag, r.UpdatedBy, r.CreatedAt.UTC().Format(time.RFC3339), r.Title)
+	}
+	return 0
+}
+
+func runDocRestore(args []string, stdout, stderr io.Writer) int {
+	args = reorderFlagsBeforePositional(args, map[string]bool{"json": true})
+	fs := flag.NewFlagSet("doc restore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
+	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	revision := fs.Int64("revision", 0, "historical revision number to restore")
+	ifMatch := fs.String("if-match", "", "optional optimistic concurrency ETag")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 || *revision <= 0 {
+		fmt.Fprintln(stderr, "usage: knote doc restore <path> --revision N [--if-match ETAG] [--endpoint URL] [--token TOK] [--json]")
+		return 2
+	}
+	client, err := newRemoteClient(*endpoint, *token, defaultRemoteTimeout, true)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	payload, err := json.Marshal(struct {
+		Path     string `json:"path"`
+		Revision int64  `json:"revision"`
+		IfMatch  string `json:"if_match,omitempty"`
+	}{
+		Path:     fs.Arg(0),
+		Revision: *revision,
+		IfMatch:  strings.TrimSpace(*ifMatch),
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
+	defer cancel()
+	_, raw, err := client.do(ctx, http.MethodPost, "/v1/documents:restore", nil, "application/json", payload, nil)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	var res authorized.PutDocumentResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		fmt.Fprintf(stderr, "decode response: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		return writeCLIJSON(stdout, stderr, res)
+	}
+	fmt.Fprintf(stdout, "restored %s to rev=%d etag=%s\n", res.Path, *revision, res.ETag)
 	return 0
 }
 

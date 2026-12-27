@@ -494,4 +494,104 @@ func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scop
 	if pruneRes.WrittenCount != 0 || pruneRes.DeletedCount != 1 {
 		t.Fatalf("ReconcileOpenFGA prune result = %+v, want written=0 deleted=1", pruneRes)
 	}
+
+	// 10. Document revision history, retention cap, move migration, delete purge,
+	//     and ReferencedBlobs GC safety.
+	revPath := "eng/revisions.md"
+	revMovedPath := "eng/revisions-moved.md"
+	r1Body := "# Rev 1\n\nInitial version.\n"
+	r1Res, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope: scope, Path: revPath, RawMarkdown: r1Body, UpdatedBy: "alice",
+	})
+	if err != nil {
+		t.Fatalf("rev1 upsert: %v", err)
+	}
+	r2Body := "# Rev 2\n\nSecond version.\n"
+	r2Res, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope: scope, Path: revPath, RawMarkdown: r2Body, IfMatchETag: r1Res.Document.ETag, UpdatedBy: "alice",
+	})
+	if err != nil {
+		t.Fatalf("rev2 upsert: %v", err)
+	}
+	docRevs, err := store.ListDocumentRevisions(ctx, scope.TenantID, scope.KnowledgeBaseID, revPath, 10)
+	if err != nil || len(docRevs) != 2 {
+		t.Fatalf("ListDocumentRevisions len=%d err=%v, want 2", len(docRevs), err)
+	}
+	if docRevs[0].Revision != r2Res.Watermark.CatalogRevision || docRevs[0].Operation != "update" ||
+		docRevs[1].Revision != r1Res.Watermark.CatalogRevision || docRevs[1].Operation != "create" {
+		t.Fatalf("unexpected revision order/ops: %+v", docRevs)
+	}
+	gotRev1, err := store.GetDocumentRevision(ctx, scope.TenantID, scope.KnowledgeBaseID, revPath, r1Res.Watermark.CatalogRevision)
+	if err != nil || gotRev1.ContentDigest != r1Res.Document.ContentDigest {
+		t.Fatalf("GetDocumentRevision(r1) = (%+v, %v), want digest %s", gotRev1, err, r1Res.Document.ContentDigest)
+	}
+	limited, err := store.ListDocumentRevisions(ctx, scope.TenantID, scope.KnowledgeBaseID, revPath, 1)
+	if err != nil || len(limited) != 1 || limited[0].Revision != r2Res.Watermark.CatalogRevision {
+		t.Fatalf("ListDocumentRevisions limit=1 = (%+v, %v)", limited, err)
+	}
+	refsWithHistory, err := store.ReferencedBlobs(ctx)
+	if err != nil {
+		t.Fatalf("ReferencedBlobs with history: %v", err)
+	}
+	if _, ok := refsWithHistory[r1Res.Document.ContentDigest]; !ok {
+		t.Fatalf("historical revision r1 digest %s must be protected in ReferencedBlobs", r1Res.Document.ContentDigest)
+	}
+
+	// Move preserves prior revisions and appends "move".
+	movedRevRes, err := store.MoveDocument(ctx, scope, revPath, revMovedPath, r2Body, r2Res.Document.ContentDigest, r2Res.Document.ETag, "alice")
+	if err != nil {
+		t.Fatalf("MoveDocument revisions: %v", err)
+	}
+	movedRevs, err := store.ListDocumentRevisions(ctx, scope.TenantID, scope.KnowledgeBaseID, revMovedPath, 10)
+	if err != nil || len(movedRevs) != 3 {
+		t.Fatalf("ListDocumentRevisions after move len=%d err=%v, want 3", len(movedRevs), err)
+	}
+	if movedRevs[0].Operation != "move" || movedRevs[0].Revision != movedRevRes.Watermark.CatalogRevision ||
+		movedRevs[2].ContentDigest != r1Res.Document.ContentDigest {
+		t.Fatalf("unexpected revisions after move: %+v", movedRevs)
+	}
+
+	// Exceed retention cap (DefaultMaxDocumentRevisions = 50): oldest r1 must be evicted.
+	lastETag := movedRevRes.Document.ETag
+	for i := 0; i < DefaultMaxDocumentRevisions; i++ {
+		up, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+			Scope: scope, Path: revMovedPath,
+			RawMarkdown: fmt.Sprintf("# Rev Cap %d\n\nCap body %d.\n", i, i),
+			IfMatchETag: lastETag, UpdatedBy: "alice",
+		})
+		if err != nil {
+			t.Fatalf("cap upsert %d: %v", i, err)
+		}
+		lastETag = up.Document.ETag
+	}
+	cappedRevs, err := store.ListDocumentRevisions(ctx, scope.TenantID, scope.KnowledgeBaseID, revMovedPath, 100)
+	if err != nil || len(cappedRevs) != DefaultMaxDocumentRevisions {
+		t.Fatalf("capped ListDocumentRevisions len=%d err=%v, want %d", len(cappedRevs), err, DefaultMaxDocumentRevisions)
+	}
+	if _, err := store.GetDocumentRevision(ctx, scope.TenantID, scope.KnowledgeBaseID, revMovedPath, r1Res.Watermark.CatalogRevision); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("evicted revision r1 err = %v, want ErrNotFound", err)
+	}
+	refsAfterCap, err := store.ReferencedBlobs(ctx)
+	if err != nil {
+		t.Fatalf("ReferencedBlobs after cap: %v", err)
+	}
+	if _, ok := refsAfterCap[r1Res.Document.ContentDigest]; ok {
+		t.Fatalf("evicted revision r1 digest %s should no longer be in ReferencedBlobs", r1Res.Document.ContentDigest)
+	}
+
+	// Delete purges all retained revisions and releases blobs from ReferencedBlobs.
+	newestDigest := cappedRevs[0].ContentDigest
+	if _, err := store.DeleteDocument(ctx, scope, revMovedPath, lastETag, "alice"); err != nil {
+		t.Fatalf("DeleteDocument revisions: %v", err)
+	}
+	if _, err := store.ListDocumentRevisions(ctx, scope.TenantID, scope.KnowledgeBaseID, revMovedPath, 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListDocumentRevisions after delete err = %v, want ErrNotFound", err)
+	}
+	refsAfterDel, err := store.ReferencedBlobs(ctx)
+	if err != nil {
+		t.Fatalf("ReferencedBlobs after delete: %v", err)
+	}
+	if _, ok := refsAfterDel[newestDigest]; ok {
+		t.Fatalf("deleted doc digest %s should no longer be in ReferencedBlobs", newestDigest)
+	}
 }
