@@ -38,7 +38,38 @@ type MCPHandler struct {
 	metrics       *Metrics
 	documents     *authorized.DocumentManager
 	permissions   *authorized.PermissionManager
+	kbResolver    KBResolver
 	readOnly      bool
+}
+
+// SetKBResolver attaches a multi-KB resolver so MCP tools can route across
+// multiple isolated knowledge bases hosted in one gateway process.
+func (h *MCPHandler) SetKBResolver(r KBResolver) {
+	if h == nil {
+		return
+	}
+	h.kbResolver = r
+}
+
+func (h *MCPHandler) resolveToolRuntime(ctx context.Context, argKB, defaultKB string) (*KBRuntime, error) {
+	targetKB := strings.TrimSpace(argKB)
+	if targetKB == "" {
+		targetKB = strings.TrimSpace(defaultKB)
+	}
+	if h.kbResolver != nil {
+		return h.kbResolver.ResolveKB(ctx, targetKB)
+	}
+	if targetKB != "" {
+		if status, err := h.scope.Status(ctx); err != nil || status.KnowledgeBaseID != targetKB {
+			return nil, ErrKBNotFound
+		}
+	}
+	return &KBRuntime{
+		Service:     h.service,
+		Scope:       h.scope,
+		Documents:   h.documents,
+		Permissions: h.permissions,
+	}, nil
 }
 
 // SetMetrics attaches an optional content-free Prometheus metrics collector.
@@ -132,6 +163,7 @@ type RetrieveEvidenceOutput struct {
 }
 
 type retrieveEvidenceArgs struct {
+	KB           string `json:"kb,omitempty"`
 	Query        string `json:"query"`
 	IncludePaths bool   `json:"include_paths,omitempty"`
 	TopK         int    `json:"top_k,omitempty"`
@@ -139,15 +171,22 @@ type retrieveEvidenceArgs struct {
 }
 
 type openCitationArgs struct {
+	KB              string          `json:"kb,omitempty"`
 	EvidencePackage json.RawMessage `json:"evidence_package"`
 	CitationHandle  string          `json:"citation_handle"`
 }
 
+type scopeStatusArgs struct {
+	KB string `json:"kb,omitempty"`
+}
+
 type listDocumentsArgs struct {
+	KB         string `json:"kb,omitempty"`
 	PathPrefix string `json:"path_prefix,omitempty"`
 }
 
 type readDocumentArgs struct {
+	KB        string `json:"kb,omitempty"`
 	Path      string `json:"path"`
 	Revision  int64  `json:"revision,omitempty"`
 	Heading   string `json:"heading,omitempty"`
@@ -156,17 +195,20 @@ type readDocumentArgs struct {
 }
 
 type listRevisionsArgs struct {
+	KB    string `json:"kb,omitempty"`
 	Path  string `json:"path"`
 	Limit int    `json:"limit,omitempty"`
 }
 
 type restoreDocumentArgs struct {
+	KB       string `json:"kb,omitempty"`
 	Path     string `json:"path"`
 	Revision int64  `json:"revision"`
 	IfMatch  string `json:"if_match,omitempty"`
 }
 
 type putDocumentArgs struct {
+	KB         string `json:"kb,omitempty"`
 	Path       string `json:"path"`
 	Content    string `json:"content"`
 	IfMatch    string `json:"if_match,omitempty"`
@@ -174,6 +216,7 @@ type putDocumentArgs struct {
 }
 
 type patchDocumentArgs struct {
+	KB      string                        `json:"kb,omitempty"`
 	Path    string                        `json:"path"`
 	Heading string                        `json:"heading,omitempty"`
 	Content string                        `json:"content,omitempty"`
@@ -182,22 +225,26 @@ type patchDocumentArgs struct {
 }
 
 type deleteDocumentArgs struct {
+	KB      string `json:"kb,omitempty"`
 	Path    string `json:"path"`
 	IfMatch string `json:"if_match,omitempty"`
 }
 
 type moveDocumentArgs struct {
+	KB       string `json:"kb,omitempty"`
 	FromPath string `json:"from_path"`
 	ToPath   string `json:"to_path"`
 	IfMatch  string `json:"if_match,omitempty"`
 }
 
 type getPermissionsArgs struct {
+	KB         string `json:"kb,omitempty"`
 	TargetType string `json:"target_type"`
 	Target     string `json:"target,omitempty"`
 }
 
 type updatePermissionsArgs struct {
+	KB         string                            `json:"kb,omitempty"`
 	TargetType string                            `json:"target_type"`
 	Target     string                            `json:"target,omitempty"`
 	Grants     []authorized.PermissionGrantInput `json:"grants,omitempty"`
@@ -265,6 +312,17 @@ func (h *MCPHandler) HandleRPC(
 	raw []byte,
 	claims PrincipalClaims,
 ) (resp jsonRPCResponse, isNotification bool, malformedHTTP bool) {
+	return h.HandleRPCWithKB(ctx, raw, claims, "")
+}
+
+// HandleRPCWithKB processes a single MCP JSON-RPC 2.0 request using defaultKB
+// when a tool call omits an explicit "kb" argument.
+func (h *MCPHandler) HandleRPCWithKB(
+	ctx context.Context,
+	raw []byte,
+	claims PrincipalClaims,
+	defaultKB string,
+) (resp jsonRPCResponse, isNotification bool, malformedHTTP bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		h.metrics.RecordMCPRPC("invalid", "error")
@@ -313,7 +371,7 @@ func (h *MCPHandler) HandleRPC(
 		h.metrics.RecordMCPRPC("tools/list", "ok")
 		return buildRPCResponse(id, map[string]any{"tools": h.toolDefinitions()}, nil), false, false
 	case "tools/call":
-		result, rpcErr := h.handleToolCall(ctx, req.Params, claims)
+		result, rpcErr := h.handleToolCall(ctx, req.Params, claims, defaultKB)
 		h.recordRPCOutcome("tools/call", rpcErr)
 		return buildRPCResponse(id, result, rpcErr), false, false
 	default:
@@ -358,6 +416,7 @@ func (h *MCPHandler) handleToolCall(
 	ctx context.Context,
 	rawParams json.RawMessage,
 	claims PrincipalClaims,
+	defaultKB string,
 ) (any, *jsonRPCError) {
 	var params struct {
 		Name      string          `json:"name"`
@@ -382,6 +441,24 @@ func (h *MCPHandler) handleToolCall(
 	}
 
 	switch params.Name {
+	case "knote_list_kbs":
+		if h.kbResolver == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		var args struct{}
+		if trimmed := bytes.TrimSpace(params.Arguments); len(trimmed) > 0 && string(trimmed) != "null" {
+			if err := decodeStrictJSON(trimmed, &args); err != nil {
+				h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_list_kbs arguments"}
+			}
+		}
+		res, err := h.kbResolver.ListVisibleKBs(ctx, claims.PrincipalID)
+		if err != nil {
+			return recordResult(params.Name, mcpToolError(authorized.ErrProtectedContentUnavailable.Error())), nil
+		}
+		return recordResult(params.Name, mcpToolSuccess(res)), nil
+
 	case "knote_retrieve_evidence":
 		var args retrieveEvidenceArgs
 		if err := decodeStrictJSON(params.Arguments, &args); err != nil ||
@@ -396,7 +473,7 @@ func (h *MCPHandler) handleToolCall(
 				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_retrieve_evidence arguments"}
 			}
 		}
-		return recordResult(params.Name, h.callRetrieveEvidence(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callRetrieveEvidence(ctx, claims, args, defaultKB)), nil
 
 	case "knote_open_citation":
 		var args openCitationArgs
@@ -409,20 +486,20 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid evidence_package argument"}
 		}
-		return recordResult(params.Name, h.callOpenCitation(ctx, claims, pkg, args.CitationHandle)), nil
+		return recordResult(params.Name, h.callOpenCitation(ctx, claims, pkg, args.CitationHandle, args.KB, defaultKB)), nil
 
 	case "knote_scope_status":
-		var args struct{}
+		var args scopeStatusArgs
 		if trimmed := bytes.TrimSpace(params.Arguments); len(trimmed) > 0 && string(trimmed) != "null" {
 			if err := decodeStrictJSON(trimmed, &args); err != nil {
 				h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_scope_status arguments"}
 			}
 		}
-		return recordResult(params.Name, h.callScopeStatus(ctx, claims)), nil
+		return recordResult(params.Name, h.callScopeStatus(ctx, claims, args.KB, defaultKB)), nil
 
 	case "knote_list_documents":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -439,10 +516,10 @@ func (h *MCPHandler) handleToolCall(
 				return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_list_documents arguments"}
 			}
 		}
-		return recordResult(params.Name, h.callListDocuments(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callListDocuments(ctx, claims, args, defaultKB)), nil
 
 	case "knote_read_document":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -451,10 +528,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_read_document arguments"}
 		}
-		return recordResult(params.Name, h.callReadDocument(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callReadDocument(ctx, claims, args, defaultKB)), nil
 
 	case "knote_list_revisions":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -463,10 +540,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_list_revisions arguments"}
 		}
-		return recordResult(params.Name, h.callListRevisions(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callListRevisions(ctx, claims, args, defaultKB)), nil
 
 	case "knote_restore_document":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -478,10 +555,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_restore_document arguments"}
 		}
-		return recordResult(params.Name, h.callRestoreDocument(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callRestoreDocument(ctx, claims, args, defaultKB)), nil
 
 	case "knote_put_document":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -493,10 +570,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_put_document arguments"}
 		}
-		return recordResult(params.Name, h.callPutDocument(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callPutDocument(ctx, claims, args, defaultKB)), nil
 
 	case "knote_patch_document":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -508,10 +585,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_patch_document arguments"}
 		}
-		return recordResult(params.Name, h.callPatchDocument(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callPatchDocument(ctx, claims, args, defaultKB)), nil
 
 	case "knote_delete_document":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -523,10 +600,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_delete_document arguments"}
 		}
-		return recordResult(params.Name, h.callDeleteDocument(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callDeleteDocument(ctx, claims, args, defaultKB)), nil
 
 	case "knote_move_document":
-		if h.documents == nil {
+		if h.documents == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -540,10 +617,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_move_document arguments"}
 		}
-		return recordResult(params.Name, h.callMoveDocument(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callMoveDocument(ctx, claims, args, defaultKB)), nil
 
 	case "knote_get_permissions":
-		if h.permissions == nil {
+		if h.permissions == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -552,10 +629,10 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_get_permissions arguments"}
 		}
-		return recordResult(params.Name, h.callGetPermissions(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callGetPermissions(ctx, claims, args, defaultKB)), nil
 
 	case "knote_update_permissions":
-		if h.permissions == nil {
+		if h.permissions == nil && h.kbResolver == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
 		}
@@ -567,7 +644,7 @@ func (h *MCPHandler) handleToolCall(
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
 			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_update_permissions arguments"}
 		}
-		return recordResult(params.Name, h.callUpdatePermissions(ctx, claims, args)), nil
+		return recordResult(params.Name, h.callUpdatePermissions(ctx, claims, args, defaultKB)), nil
 
 	default:
 		h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
@@ -579,12 +656,17 @@ func (h *MCPHandler) callRetrieveEvidence(
 	ctx context.Context,
 	claims PrincipalClaims,
 	args retrieveEvidenceArgs,
+	defaultKB string,
 ) mcpCallToolResult {
-	authCtx, rev, err := h.scope.BeginRequest(ctx, claims)
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
 	if err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.service.RetrieveEvidence(ctx, protocol.QueryRequest{
+	authCtx, rev, err := rt.Scope.BeginRequest(ctx, claims)
+	if err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Service.RetrieveEvidence(ctx, protocol.QueryRequest{
 		Question:      args.Query,
 		Authorization: authCtx,
 		TopK:          args.TopK,
@@ -593,7 +675,7 @@ func (h *MCPHandler) callRetrieveEvidence(
 	if err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	if err := h.scope.FinishRequest(ctx, rev, evidencePackageResourceIDs(res.Evidence, res.Paths)); err != nil {
+	if err := rt.Scope.FinishRequest(ctx, rev, evidencePackageResourceIDs(res.Evidence, res.Paths)); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
 	out := RetrieveEvidenceOutput{
@@ -613,48 +695,66 @@ func (h *MCPHandler) callOpenCitation(
 	claims PrincipalClaims,
 	pkg protocol.EvidencePackage,
 	citationHandle string,
+	argKB string,
+	defaultKB string,
 ) mcpCallToolResult {
-	authCtx, rev, err := h.scope.BeginRequest(ctx, claims)
+	rt, err := h.resolveToolRuntime(ctx, argKB, defaultKB)
 	if err != nil {
 		return mcpToolError(authorized.ErrCitationUnavailable.Error())
 	}
-	item, err := h.service.OpenCitation(ctx, authCtx, pkg, citationHandle)
+	authCtx, rev, err := rt.Scope.BeginRequest(ctx, claims)
 	if err != nil {
 		return mcpToolError(authorized.ErrCitationUnavailable.Error())
 	}
-	if err := h.scope.FinishRequest(ctx, rev, evidenceItemResourceIDs(item)); err != nil {
+	item, err := rt.Service.OpenCitation(ctx, authCtx, pkg, citationHandle)
+	if err != nil {
+		return mcpToolError(authorized.ErrCitationUnavailable.Error())
+	}
+	if err := rt.Scope.FinishRequest(ctx, rev, evidenceItemResourceIDs(item)); err != nil {
 		return mcpToolError(authorized.ErrCitationUnavailable.Error())
 	}
 	return mcpToolSuccess(item)
 }
 
-func (h *MCPHandler) callScopeStatus(ctx context.Context, claims PrincipalClaims) mcpCallToolResult {
-	if _, _, err := h.scope.BeginRequest(ctx, claims); err != nil {
+func (h *MCPHandler) callScopeStatus(ctx context.Context, claims PrincipalClaims, argKB, defaultKB string) mcpCallToolResult {
+	rt, err := h.resolveToolRuntime(ctx, argKB, defaultKB)
+	if err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	status, err := h.scope.Status(ctx)
+	if _, _, err := rt.Scope.BeginRequest(ctx, claims); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	status, err := rt.Scope.Status(ctx)
 	if err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
 	return mcpToolSuccess(status)
 }
 
-func (h *MCPHandler) callListDocuments(ctx context.Context, claims PrincipalClaims, args listDocumentsArgs) mcpCallToolResult {
+func (h *MCPHandler) callListDocuments(ctx context.Context, claims PrincipalClaims, args listDocumentsArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.ListDocuments(ctx, claims.PrincipalID, args.PathPrefix)
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.ListDocuments(ctx, claims.PrincipalID, args.PathPrefix)
 	if err != nil {
 		return mcpDocumentError(err)
 	}
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callReadDocument(ctx context.Context, claims PrincipalClaims, args readDocumentArgs) mcpCallToolResult {
+func (h *MCPHandler) callReadDocument(ctx context.Context, claims PrincipalClaims, args readDocumentArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.ReadDocument(ctx, claims.PrincipalID, authorized.ReadDocumentRequest{
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.ReadDocument(ctx, claims.PrincipalID, authorized.ReadDocumentRequest{
 		Path:      args.Path,
 		Revision:  args.Revision,
 		Heading:   args.Heading,
@@ -667,22 +767,30 @@ func (h *MCPHandler) callReadDocument(ctx context.Context, claims PrincipalClaim
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callListRevisions(ctx context.Context, claims PrincipalClaims, args listRevisionsArgs) mcpCallToolResult {
+func (h *MCPHandler) callListRevisions(ctx context.Context, claims PrincipalClaims, args listRevisionsArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.ListRevisions(ctx, claims.PrincipalID, args.Path, args.Limit)
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.ListRevisions(ctx, claims.PrincipalID, args.Path, args.Limit)
 	if err != nil {
 		return mcpDocumentError(err)
 	}
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callRestoreDocument(ctx context.Context, claims PrincipalClaims, args restoreDocumentArgs) mcpCallToolResult {
+func (h *MCPHandler) callRestoreDocument(ctx context.Context, claims PrincipalClaims, args restoreDocumentArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.RestoreDocument(ctx, claims.PrincipalID, authorized.RestoreDocumentRequest{
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.RestoreDocument(ctx, claims.PrincipalID, authorized.RestoreDocumentRequest{
 		Path:        args.Path,
 		Revision:    args.Revision,
 		IfMatchETag: args.IfMatch,
@@ -690,15 +798,19 @@ func (h *MCPHandler) callRestoreDocument(ctx context.Context, claims PrincipalCl
 	if err != nil {
 		return mcpDocumentError(err)
 	}
-	_ = h.scope.SyncNow(ctx)
+	_ = rt.Scope.SyncNow(ctx)
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callPutDocument(ctx context.Context, claims PrincipalClaims, args putDocumentArgs) mcpCallToolResult {
+func (h *MCPHandler) callPutDocument(ctx context.Context, claims PrincipalClaims, args putDocumentArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.PutDocument(ctx, claims.PrincipalID, authorized.PutDocumentRequest{
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.PutDocument(ctx, claims.PrincipalID, authorized.PutDocumentRequest{
 		Path:        args.Path,
 		Content:     args.Content,
 		IfMatchETag: args.IfMatch,
@@ -707,15 +819,19 @@ func (h *MCPHandler) callPutDocument(ctx context.Context, claims PrincipalClaims
 	if err != nil {
 		return mcpDocumentError(err)
 	}
-	_ = h.scope.SyncNow(ctx)
+	_ = rt.Scope.SyncNow(ctx)
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callPatchDocument(ctx context.Context, claims PrincipalClaims, args patchDocumentArgs) mcpCallToolResult {
+func (h *MCPHandler) callPatchDocument(ctx context.Context, claims PrincipalClaims, args patchDocumentArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.PatchDocument(ctx, claims.PrincipalID, authorized.PatchDocumentRequest{
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.PatchDocument(ctx, claims.PrincipalID, authorized.PatchDocumentRequest{
 		Path:        args.Path,
 		Heading:     args.Heading,
 		Content:     args.Content,
@@ -725,39 +841,51 @@ func (h *MCPHandler) callPatchDocument(ctx context.Context, claims PrincipalClai
 	if err != nil {
 		return mcpDocumentError(err)
 	}
-	_ = h.scope.SyncNow(ctx)
+	_ = rt.Scope.SyncNow(ctx)
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callDeleteDocument(ctx context.Context, claims PrincipalClaims, args deleteDocumentArgs) mcpCallToolResult {
+func (h *MCPHandler) callDeleteDocument(ctx context.Context, claims PrincipalClaims, args deleteDocumentArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.DeleteDocument(ctx, claims.PrincipalID, args.Path, args.IfMatch)
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.DeleteDocument(ctx, claims.PrincipalID, args.Path, args.IfMatch)
 	if err != nil {
 		return mcpDocumentError(err)
 	}
-	_ = h.scope.SyncNow(ctx)
+	_ = rt.Scope.SyncNow(ctx)
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callMoveDocument(ctx context.Context, claims PrincipalClaims, args moveDocumentArgs) mcpCallToolResult {
+func (h *MCPHandler) callMoveDocument(ctx context.Context, claims PrincipalClaims, args moveDocumentArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.documents.MoveDocument(ctx, claims.PrincipalID, args.FromPath, args.ToPath, args.IfMatch)
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Documents == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Documents.MoveDocument(ctx, claims.PrincipalID, args.FromPath, args.ToPath, args.IfMatch)
 	if err != nil {
 		return mcpDocumentError(err)
 	}
-	_ = h.scope.SyncNow(ctx)
+	_ = rt.Scope.SyncNow(ctx)
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callGetPermissions(ctx context.Context, claims PrincipalClaims, args getPermissionsArgs) mcpCallToolResult {
+func (h *MCPHandler) callGetPermissions(ctx context.Context, claims PrincipalClaims, args getPermissionsArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.permissions.GetPermissions(ctx, claims.PrincipalID, authorized.GetPermissionsRequest{
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Permissions == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Permissions.GetPermissions(ctx, claims.PrincipalID, authorized.GetPermissionsRequest{
 		TargetType: args.TargetType,
 		Target:     args.Target,
 	})
@@ -767,11 +895,15 @@ func (h *MCPHandler) callGetPermissions(ctx context.Context, claims PrincipalCla
 	return mcpToolSuccess(res)
 }
 
-func (h *MCPHandler) callUpdatePermissions(ctx context.Context, claims PrincipalClaims, args updatePermissionsArgs) mcpCallToolResult {
+func (h *MCPHandler) callUpdatePermissions(ctx context.Context, claims PrincipalClaims, args updatePermissionsArgs, defaultKB string) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
-	res, err := h.permissions.UpdatePermissions(ctx, claims.PrincipalID, authorized.UpdatePermissionsRequest{
+	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
+	if err != nil || rt.Permissions == nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := rt.Permissions.UpdatePermissions(ctx, claims.PrincipalID, authorized.UpdatePermissionsRequest{
 		TargetType: args.TargetType,
 		Target:     args.Target,
 		Grants:     args.Grants,
@@ -780,7 +912,7 @@ func (h *MCPHandler) callUpdatePermissions(ctx context.Context, claims Principal
 	if err != nil {
 		return mcpPermissionError(err)
 	}
-	_ = h.scope.SyncNow(ctx)
+	_ = rt.Scope.SyncNow(ctx)
 	return mcpToolSuccess(res)
 }
 
@@ -1069,6 +1201,29 @@ func (h *MCPHandler) toolDefinitions() []mcpToolDefinition {
 					"required": []string{"target_type"},
 				},
 			})
+		}
+	}
+	if h.kbResolver != nil {
+		defs = append(defs, mcpToolDefinition{
+			Name:        "knote_list_kbs",
+			Description: "List the knowledge bases visible to the authenticated principal on this knote server.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties":           map[string]any{},
+			},
+		})
+		for i := range defs {
+			if defs[i].Name == "knote_list_kbs" {
+				continue
+			}
+			if props, ok := defs[i].InputSchema["properties"].(map[string]any); ok {
+				props["kb"] = map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Optional target knowledge base ID (defaults to the request/server default KB).",
+				}
+			}
 		}
 	}
 	return defs

@@ -15,6 +15,7 @@ type requestGuardFunc func(w http.ResponseWriter, r *http.Request, route string)
 func registerDocumentRoutes(
 	mux *http.ServeMux,
 	cfg ServerConfig,
+	resolver KBResolver,
 	maxBody int64,
 	observeRoute func(route string, next http.HandlerFunc) http.HandlerFunc,
 	guard requestGuardFunc,
@@ -31,8 +32,13 @@ func registerDocumentRoutes(
 		}
 		defer release()
 
+		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		if err != nil || rt.Documents == nil {
+			writeJSONError(w, http.StatusNotFound, "not_found")
+			return
+		}
 		prefix := r.URL.Query().Get("prefix")
-		res, err := cfg.Documents.ListDocuments(r.Context(), claims.PrincipalID, prefix)
+		res, err := rt.Documents.ListDocuments(r.Context(), claims.PrincipalID, prefix)
 		if err != nil {
 			writeDocumentReadError(w, err)
 			return
@@ -52,6 +58,11 @@ func registerDocumentRoutes(
 		}
 		defer release()
 
+		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		if err != nil || rt.Documents == nil {
+			writeJSONError(w, http.StatusNotFound, "not_found")
+			return
+		}
 		q := r.URL.Query()
 		docPath := strings.TrimSpace(q.Get("path"))
 		if docPath == "" {
@@ -63,7 +74,7 @@ func registerDocumentRoutes(
 			writeJSONError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
-		res, err := cfg.Documents.ListRevisions(r.Context(), claims.PrincipalID, docPath, limit)
+		res, err := rt.Documents.ListRevisions(r.Context(), claims.PrincipalID, docPath, limit)
 		if err != nil {
 			writeDocumentReadError(w, err)
 			return
@@ -91,6 +102,11 @@ func registerDocumentRoutes(
 			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 			return
 		}
+		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		if err != nil || rt.Documents == nil {
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
 		if status != 0 {
 			writeJSONError(w, status, errMsg)
@@ -109,7 +125,7 @@ func registerDocumentRoutes(
 		if ifMatch == "" {
 			ifMatch = parseIfMatchHeader(r.Header.Get("If-Match"))
 		}
-		res, err := cfg.Documents.RestoreDocument(r.Context(), claims.PrincipalID, authorized.RestoreDocumentRequest{
+		res, err := rt.Documents.RestoreDocument(r.Context(), claims.PrincipalID, authorized.RestoreDocumentRequest{
 			Path:        req.Path,
 			Revision:    req.Revision,
 			IfMatchETag: ifMatch,
@@ -118,7 +134,7 @@ func registerDocumentRoutes(
 			writeDocumentWriteError(w, err)
 			return
 		}
-		_ = cfg.Scope.SyncNow(r.Context())
+		_ = rt.Scope.SyncNow(r.Context())
 		w.Header().Set("ETag", res.ETag)
 		writeJSONResponse(w, http.StatusOK, res)
 	}))
@@ -143,6 +159,11 @@ func registerDocumentRoutes(
 			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 			return
 		}
+		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		if err != nil || rt.Documents == nil {
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
 		if status != 0 {
 			writeJSONError(w, status, errMsg)
@@ -161,12 +182,12 @@ func registerDocumentRoutes(
 		if ifMatch == "" {
 			ifMatch = parseIfMatchHeader(r.Header.Get("If-Match"))
 		}
-		res, err := cfg.Documents.MoveDocument(r.Context(), claims.PrincipalID, req.FromPath, req.ToPath, ifMatch)
+		res, err := rt.Documents.MoveDocument(r.Context(), claims.PrincipalID, req.FromPath, req.ToPath, ifMatch)
 		if err != nil {
 			writeDocumentWriteError(w, err)
 			return
 		}
-		_ = cfg.Scope.SyncNow(r.Context())
+		_ = rt.Scope.SyncNow(r.Context())
 		w.Header().Set("ETag", res.ETag)
 		writeJSONResponse(w, http.StatusOK, res)
 	}))
@@ -190,16 +211,25 @@ func registerDocumentRoutes(
 			writeJSONError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
+		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		if err != nil || rt.Documents == nil {
+			if r.Method == http.MethodGet {
+				writeJSONError(w, http.StatusNotFound, "not_found")
+			} else {
+				writeJSONError(w, http.StatusForbidden, "forbidden")
+			}
+			return
+		}
 
 		switch r.Method {
 		case http.MethodGet:
-			handleHTTPGetDocument(w, r, cfg, claims, docPath)
+			handleHTTPGetDocument(w, r, rt, claims, docPath)
 		case http.MethodPut:
-			handleHTTPPutDocument(w, r, cfg, maxBody, claims, docPath)
+			handleHTTPPutDocument(w, r, cfg.ReadOnly, rt, maxBody, claims, docPath)
 		case http.MethodPatch:
-			handleHTTPPatchDocument(w, r, cfg, maxBody, claims, docPath)
+			handleHTTPPatchDocument(w, r, cfg.ReadOnly, rt, maxBody, claims, docPath)
 		case http.MethodDelete:
-			handleHTTPDeleteDocument(w, r, cfg, claims, docPath)
+			handleHTTPDeleteDocument(w, r, cfg.ReadOnly, rt, claims, docPath)
 		}
 	}))
 }
@@ -207,7 +237,7 @@ func registerDocumentRoutes(
 func handleHTTPGetDocument(
 	w http.ResponseWriter,
 	r *http.Request,
-	cfg ServerConfig,
+	rt *KBRuntime,
 	claims PrincipalClaims,
 	docPath string,
 ) {
@@ -228,7 +258,7 @@ func handleHTTPGetDocument(
 		writeJSONError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	res, err := cfg.Documents.ReadDocument(r.Context(), claims.PrincipalID, authorized.ReadDocumentRequest{
+	res, err := rt.Documents.ReadDocument(r.Context(), claims.PrincipalID, authorized.ReadDocumentRequest{
 		Path:      docPath,
 		Revision:  revision,
 		Heading:   heading,
@@ -246,12 +276,13 @@ func handleHTTPGetDocument(
 func handleHTTPPutDocument(
 	w http.ResponseWriter,
 	r *http.Request,
-	cfg ServerConfig,
+	readOnly bool,
+	rt *KBRuntime,
 	maxBody int64,
 	claims PrincipalClaims,
 	docPath string,
 ) {
-	if cfg.ReadOnly {
+	if readOnly {
 		writeJSONError(w, http.StatusForbidden, "read_only")
 		return
 	}
@@ -295,12 +326,12 @@ func handleHTTPPutDocument(
 		putReq.CreateOnly = true
 	}
 
-	res, err := cfg.Documents.PutDocument(r.Context(), claims.PrincipalID, putReq)
+	res, err := rt.Documents.PutDocument(r.Context(), claims.PrincipalID, putReq)
 	if err != nil {
 		writeDocumentWriteError(w, err)
 		return
 	}
-	_ = cfg.Scope.SyncNow(r.Context())
+	_ = rt.Scope.SyncNow(r.Context())
 	w.Header().Set("ETag", res.ETag)
 	code := http.StatusOK
 	if res.Created {
@@ -312,12 +343,13 @@ func handleHTTPPutDocument(
 func handleHTTPPatchDocument(
 	w http.ResponseWriter,
 	r *http.Request,
-	cfg ServerConfig,
+	readOnly bool,
+	rt *KBRuntime,
 	maxBody int64,
 	claims PrincipalClaims,
 	docPath string,
 ) {
-	if cfg.ReadOnly {
+	if readOnly {
 		writeJSONError(w, http.StatusForbidden, "read_only")
 		return
 	}
@@ -344,7 +376,7 @@ func handleHTTPPatchDocument(
 	if ifMatch == "" {
 		ifMatch = parseIfMatchHeader(r.Header.Get("If-Match"))
 	}
-	res, err := cfg.Documents.PatchDocument(r.Context(), claims.PrincipalID, authorized.PatchDocumentRequest{
+	res, err := rt.Documents.PatchDocument(r.Context(), claims.PrincipalID, authorized.PatchDocumentRequest{
 		Path:        docPath,
 		Heading:     payload.Heading,
 		Content:     payload.Content,
@@ -355,7 +387,7 @@ func handleHTTPPatchDocument(
 		writeDocumentWriteError(w, err)
 		return
 	}
-	_ = cfg.Scope.SyncNow(r.Context())
+	_ = rt.Scope.SyncNow(r.Context())
 	w.Header().Set("ETag", res.ETag)
 	writeJSONResponse(w, http.StatusOK, res)
 }
@@ -363,11 +395,12 @@ func handleHTTPPatchDocument(
 func handleHTTPDeleteDocument(
 	w http.ResponseWriter,
 	r *http.Request,
-	cfg ServerConfig,
+	readOnly bool,
+	rt *KBRuntime,
 	claims PrincipalClaims,
 	docPath string,
 ) {
-	if cfg.ReadOnly {
+	if readOnly {
 		writeJSONError(w, http.StatusForbidden, "read_only")
 		return
 	}
@@ -375,12 +408,12 @@ func handleHTTPDeleteDocument(
 	if ifMatch == "" {
 		ifMatch = strings.TrimSpace(r.URL.Query().Get("if_match"))
 	}
-	res, err := cfg.Documents.DeleteDocument(r.Context(), claims.PrincipalID, docPath, ifMatch)
+	res, err := rt.Documents.DeleteDocument(r.Context(), claims.PrincipalID, docPath, ifMatch)
 	if err != nil {
 		writeDocumentWriteError(w, err)
 		return
 	}
-	_ = cfg.Scope.SyncNow(r.Context())
+	_ = rt.Scope.SyncNow(r.Context())
 	writeJSONResponse(w, http.StatusOK, res)
 }
 

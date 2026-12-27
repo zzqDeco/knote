@@ -130,8 +130,15 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 ./bin/knote doc get eng/architecture.md --heading "Overview"
 ./bin/knote doc put eng/notes.md --file ./notes.md
 ./bin/knote doc patch eng/notes.md --heading "Overview" --content "更新后的章节内容。"
+./bin/knote doc history eng/notes.md
+./bin/knote doc restore eng/notes.md --revision 2
 ./bin/knote doc mv eng/notes.md eng/archive/notes.md
 ./bin/knote doc rm eng/archive/notes.md
+
+# 多知识库管理与路由（可选 --kb / X-Knote-KB / ?kb=）
+./bin/knote kb list
+./bin/knote kb create sales  # 需设置 KNOTE_ADMIN_TOKEN
+./bin/knote doc list --kb sales
 
 # 带跨文档 Claim 图谱遍历的受权检索
 ./bin/knote retrieve --query "settlement ledger invariants" --include-paths --json
@@ -146,15 +153,18 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 
 | 工具 | 说明 | `--read-only` 隐藏/拦截 |
 | :--- | :--- | :---: |
-| `knote_retrieve_evidence` | 排序前鉴权、摘要验证的 Evidence-First 检索（`query`, `top_k`, `path_prefix`, `include_paths`） | 否 |
+| `knote_list_kbs` | 列出当前主体可见的知识库（多 KB 模式启用时暴露） | 否 |
+| `knote_retrieve_evidence` | 排序前鉴权、摘要验证的 Evidence-First 检索（`query`, `top_k`, `path_prefix`, `include_paths`, 可选 `kb`） | 否 |
 | `knote_open_citation` | 实时二次鉴权并打开引用条目 | 否 |
 | `knote_scope_status` | 返回无内容的作用域与 Epoch 状态 | 否 |
 | `knote_list_documents` | 列出当前主体可见的目录与文档（`path_prefix`） | 否 |
-| `knote_read_document` | 读取已校验文档（全文、`heading` 或 `start_line`/`end_line`） | 否 |
+| `knote_read_document` | 读取已校验文档（全文、`revision`、`heading` 或 `start_line`/`end_line`） | 否 |
+| `knote_list_revisions` | 按最新优先列出文档保留的历史版本（最多 50 版） | 否 |
 | `knote_put_document` | 创建或更新文档（支持 `if_match`、`create_only`） | 是 |
 | `knote_patch_document` | 局部增量编辑（按 `heading` 章节替换或 `edits` 精确片段替换，支持 `if_match` 与未变块向量复用） | 是 |
-| `knote_delete_document` | 删除文档（`if_match`）并自动清理其直接 ACL | 是 |
-| `knote_move_document` | 原子移动/重命名（要求源与目标均有 `can_edit`，自动迁移直接 ACL） | 是 |
+| `knote_restore_document` | 将文档回滚至指定历史版本并生成新的前向版本（`if_match`） | 是 |
+| `knote_delete_document` | 删除文档（`if_match`）并自动清理其直接 ACL 与历史版本 | 是 |
+| `knote_move_document` | 原子移动/重命名（要求源与目标均有 `can_edit`，自动迁移直接 ACL 与历史版本） | 是 |
 | `knote_get_permissions` | 查看 `organization`/`group`/`knowledge_base`/`folder`/`document` 直接授权 | 否 |
 | `knote_update_permissions` | 原子授予/撤销直接授权（`can_manage` + 防自锁） | 是 |
 
@@ -163,10 +173,14 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | 路径 | 方法 | 鉴权 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `/mcp` | `POST` | Bearer JWT | Streamable HTTP MCP JSON-RPC 2.0 |
-| `/v1/documents` | `GET` | Bearer JWT | 列出可见目录与文档（`?prefix=`） |
-| `/v1/documents/<path>` | `GET` / `PUT` / `PATCH` / `DELETE` | Bearer JWT | 读取切片、全量写入、局部增量编辑（`heading` / `edits`）、删除 |
+| `/v1/kbs` | `GET` | Bearer JWT | 列出当前主体可见的知识库 |
+| `/v1/documents` | `GET` | Bearer JWT | 列出可见目录与文档（`?prefix=&kb=`） |
+| `/v1/documents/<path>` | `GET` / `PUT` / `PATCH` / `DELETE` | Bearer JWT | 读取历史或切片（`?revision=&heading=&start_line=&end_line=`）、全量写入、局部增量编辑、删除 |
+| `/v1/documents:revisions` | `GET` | Bearer JWT | 按最新优先列出文档保留的历史版本（`?path=&limit=`） |
+| `/v1/documents:restore` | `POST` | Bearer JWT | 回滚至指定历史版本并生成新版本（`path`, `revision`, `if_match`） |
 | `/v1/documents:move` | `POST` | Bearer JWT | 原子移动/重命名 |
 | `/v1/permissions` | `GET` / `POST` | Bearer JWT | 查询/变更直接 ReBAC 授权（`403` 防探测、`409` 最后一个组织管理员防自锁） |
+| `/v1/admin/kbs` | `POST` | `KNOTE_ADMIN_TOKEN` | 动态创建并挂载新知识库（`kb_id`, 可选 `organization_id`） |
 | `/v1/admin/refresh` | `POST` | `KNOTE_ADMIN_TOKEN` | 强制刷新作用域与缓存 Epoch（带审计） |
 | `/v1/admin/revoke` | `POST` | `KNOTE_ADMIN_TOKEN` | 按 `resource_ids` 或 `source_paths` 吊销/退休（带审计） |
 | `/v1/admin/reconcile` | `POST` | `KNOTE_ADMIN_TOKEN` | 从 `controlstore` 全量对账重放权威 Tuples 到 OpenFGA（`{"prune": bool}`） |
@@ -184,10 +198,13 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `--db-url` / `KNOTE_DB_URL` | — | 控制面 DSN（`postgres://...`、`file://...`、`memory://`） |
 | `--object-store` / `KNOTE_OBJECT_STORE` | — | Blob 数据面 DSN（`s3://bucket/prefix?endpoint=...&region=...`、`file://...`、路径） |
 | `--tenant` / `KNOTE_TENANT_ID` | `local` | 租户标识 |
-| `--kb` / `KNOTE_KB_ID` | `KnoteKB` | 知识库标识 |
+| `--kb` / `KNOTE_KB_ID` | `KnoteKB` | 默认知识库标识 |
+| `--kbs` / `KNOTE_KBS` | — | 启动时额外挂载的知识库列表（逗号分隔，`kb` 或 `kb@org`） |
 | `--org` / `KNOTE_ORG_ID` | `default` | OpenFGA 组织标识 |
 | `--bootstrap-admin` / `KNOTE_BOOTSTRAP_ADMIN` | — | 幂等初始化 `organization#admin` + `member` |
 | `--read-only` / `KNOTE_READ_ONLY` | `false` | 隐藏并拒绝全部文档与权限写操作 |
+| `--gc-interval` / `KNOTE_GC_INTERVAL` | `0`（关闭） | 可选周期性后台孤儿 Blob GC 间隔（如 `1h`） |
+| `--gc-min-age` / `KNOTE_GC_MIN_AGE` | `1h` | 定时 GC 回收前的孤儿 Blob 最小存活时间 |
 | `KNOTE_OPENFGA_ENDPOINT` / `API_TOKEN` | 必填 | OpenFGA 1.1 地址与密钥（`STORE_ID`/`MODEL_ID` 可选，留空时按 `--openfga-store-name` 自动初始化） |
 | `KNOTE_MCP_JWT_SECRET` 或 `KNOTE_MCP_JWKS_URL` | HTTP 必填 | HS256 密钥或 OIDC/JWKS 地址（`RS256`/`ES256`） |
 | `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | 可选 OpenAI 兼容向量接口（写入时预计算 chunk 向量、查询时仅 Embed 问题） |
@@ -195,6 +212,8 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `KNOTE_ENDPOINT` / `KNOTE_TOKEN` | — | CLI 远程服务地址与 JWT（`doc`、`perm`、`sync`、`retrieve`、`status`） |
 
 ---
+
+生产 HA 参考编排（PostgreSQL 17 + OpenFGA-on-PG + Redis + MinIO/S3 + GHCR 多架构 `knote` 镜像）见 [`deploy/docker-compose.prod.yml`](deploy/docker-compose.prod.yml)。
 
 ## 许可证
 

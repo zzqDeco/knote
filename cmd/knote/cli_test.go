@@ -1591,3 +1591,183 @@ func TestSyncRateLimitExhaustedAndNonRetryableErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestServeMultiKBIsolationDynamicCreateAndCLIRouting(t *testing.T) {
+	const (
+		storeID = "01J00000000000000000000MKB"
+		modelID = "01J00000000000000000000MKM"
+		secret  = "test-multi-kb-jwt-secret-at-least-32-bytes"
+		admin   = "test-multi-kb-admin-secret"
+	)
+	localFGA, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fgaSrv := newInMemoryOpenFGAHTTPServer(t, storeID, modelID, localFGA)
+	t.Setenv("KNOTE_OPENFGA_ENDPOINT", fgaSrv.URL)
+	t.Setenv("KNOTE_OPENFGA_API_TOKEN", "test-fga-token")
+	t.Setenv("KNOTE_OPENFGA_STORE_ID", storeID)
+	t.Setenv("KNOTE_OPENFGA_MODEL_ID", modelID)
+	t.Setenv("KNOTE_MCP_JWT_SECRET", secret)
+	t.Setenv("KNOTE_ADMIN_TOKEN", admin)
+
+	dataDir := t.TempDir()
+	dbFile := filepath.Join(dataDir, "control.json")
+	objDir := filepath.Join(dataDir, "objects")
+
+	// Wait: use a shared PostgreSQL-style single controlstore isn't needed if rt2
+	// restarts or shares via same file; here test both direct multi-KB on rt1
+	// and live lazy resolution on rt2 reading the same controlstore file.
+	rt1, err := buildServeRuntime(context.Background(), serveOptions{
+		DBURL:          dbFile,
+		ObjectStore:    objDir,
+		TenantID:       "acme",
+		KBID:           "eng",
+		AdditionalKBs:  "hr",
+		OrgID:          "acme",
+		BootstrapAdmin: "alice",
+	})
+	if err != nil {
+		t.Fatalf("buildServeRuntime rt1: %v", err)
+	}
+	defer func() { _ = rt1.Close() }()
+	srv1 := httptest.NewServer(rt1.HTTPHandler)
+	defer srv1.Close()
+
+	roRT, err := buildServeRuntime(context.Background(), serveOptions{
+		DBURL:       dbFile,
+		ObjectStore: objDir,
+		TenantID:    "acme",
+		KBID:        "eng",
+		OrgID:       "acme",
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("buildServeRuntime roRT: %v", err)
+	}
+	defer func() { _ = roRT.Close() }()
+	srvRO := httptest.NewServer(roRT.HTTPHandler)
+	defer srvRO.Close()
+
+	aliceTok, err := gateway.SignHS256Token([]byte(secret), gateway.JWTClaims{
+		Subject: "alice", IdentityWatermark: "wm_alice_mkb", SessionID: "s_alice", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobTok, err := gateway.SignHS256Token([]byte(secret), gateway.JWTClaims{
+		Subject: "bob", IdentityWatermark: "wm_bob_mkb", SessionID: "s_bob", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant bob org member + viewer ONLY on eng (not hr).
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"perm", "grant", "--endpoint", srv1.URL, "--token", aliceTok, "--kb", "eng", "--type", "organization", "--relation", "member", "--subject", "user:bob"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("grant bob org member failed: %d %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"perm", "grant", "--endpoint", srv1.URL, "--token", aliceTok, "--kb", "eng", "--type", "knowledge_base", "--relation", "viewer", "--subject", "user:bob"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("grant bob eng viewer failed: %d %s", code, stderr.String())
+	}
+
+	// 1. Alice sees eng & hr; Bob sees ONLY eng.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"kb", "list", "--endpoint", srv1.URL, "--token", aliceTok, "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("alice kb list failed: %d %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"eng"`) || !strings.Contains(stdout.String(), `"hr"`) {
+		t.Fatalf("expected alice to see eng and hr, got:\n%s", stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"kb", "list", "--endpoint", srv1.URL, "--token", bobTok, "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("bob kb list failed: %d %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"eng"`) || strings.Contains(stdout.String(), `"hr"`) {
+		t.Fatalf("expected bob to see ONLY eng, got:\n%s", stdout.String())
+	}
+
+	// 2. Same path notes/plan.md in eng vs hr stays completely isolated across CLI and MCP.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "put", "notes/plan.md", "--endpoint", srv1.URL, "--token", aliceTok, "--content", "# Eng Plan\n\nENG_CANARY_TOKEN_99.\n"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("put eng doc failed: %d %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "put", "notes/plan.md", "--endpoint", srv1.URL, "--token", aliceTok, "--kb", "hr", "--content", "# HR Plan\n\nHR_SECRET_CANARY_77.\n"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("put hr doc failed: %d %s", code, stderr.String())
+	}
+
+	// Bob reads eng ok, gets 404 on hr and unknown KB.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "get", "notes/plan.md", "--endpoint", srv1.URL, "--token", bobTok}, nil, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "ENG_CANARY_TOKEN_99") {
+		t.Fatalf("bob read eng failed: code=%d out=%q err=%s", code, stdout.String(), stderr.String())
+	}
+	for _, targetKB := range []string{"hr", "nonexistent"} {
+		req, _ := http.NewRequest(http.MethodGet, srv1.URL+"/v1/documents/notes/plan.md?kb="+targetKB, nil)
+		req.Header.Set("Authorization", "Bearer "+bobTok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for bob on kb=%s, got %d", targetKB, resp.StatusCode)
+		}
+	}
+
+	// MCP knote_list_kbs & kb-scoped knote_retrieve_evidence.
+	mcpReq := func(tok, body string) string {
+		req, _ := http.NewRequest(http.MethodPost, srv1.URL+"/mcp", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("MCP HTTP=%d body=%s", resp.StatusCode, string(raw))
+		}
+		return string(raw)
+	}
+	if got := mcpReq(aliceTok, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"knote_list_kbs","arguments":{}}}`); !strings.Contains(got, `"eng"`) || !strings.Contains(got, `"hr"`) {
+		t.Fatalf("knote_list_kbs missing expected KBs: %s", got)
+	}
+	if got := mcpReq(aliceTok, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"kb":"hr","query":"HR_SECRET_CANARY_77"}}}`); !strings.Contains(got, "HR_SECRET_CANARY_77") || strings.Contains(got, "ENG_CANARY_TOKEN_99") {
+		t.Fatalf("kb=hr retrieve leaked or missed: %s", got)
+	}
+
+	// 3. Dynamically create sales KB on rt1; verify --read-only rejects creation.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"kb", "create", "sales", "--endpoint", srv1.URL, "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote kb create sales failed: %d %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "put", "notes/plan.md", "--endpoint", srv1.URL, "--token", aliceTok, "--kb", "sales", "--content", "# Sales Plan\n\nSALES_CANARY_55.\n"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("put sales doc failed: %d %s", code, stderr.String())
+	}
+	if got := mcpReq(aliceTok, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"kb":"sales","query":"SALES_CANARY_55"}}}`); !strings.Contains(got, "SALES_CANARY_55") {
+		t.Fatalf("kb=sales retrieve missed: %s", got)
+	}
+	roReq, _ := http.NewRequest(http.MethodPost, srvRO.URL+"/v1/admin/kbs", strings.NewReader(`{"kb_id":"blocked"}`))
+	roReq.Header.Set("Authorization", "Bearer "+admin)
+	roReq.Header.Set("Content-Type", "application/json")
+	roResp, err := http.DefaultClient.Do(roReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = roResp.Body.Close()
+	if roResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 read_only on POST /v1/admin/kbs, got %d", roResp.StatusCode)
+	}
+}

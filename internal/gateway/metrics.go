@@ -609,8 +609,8 @@ func sortedKeys[V any](m map[string]V) []string {
 
 func normalizeMetricRoute(route string) string {
 	switch route {
-	case "/healthz", "/mcp", "/metrics", "/v1/admin/refresh", "/v1/admin/revoke", "/v1/admin/reconcile", "/v1/admin/gc",
-		"/v1/documents", "/v1/documents/{path}", "/v1/documents:move", "/v1/documents:revisions", "/v1/documents:restore", "/v1/permissions":
+	case "/healthz", "/mcp", "/metrics", "/v1/admin/refresh", "/v1/admin/revoke", "/v1/admin/reconcile", "/v1/admin/gc", "/v1/admin/kbs",
+		"/v1/kbs", "/v1/documents", "/v1/documents/{path}", "/v1/documents:move", "/v1/documents:revisions", "/v1/documents:restore", "/v1/permissions":
 		return route
 	default:
 		return "other"
@@ -637,7 +637,7 @@ func normalizeMetricRPCMethod(method string) string {
 
 func normalizeMetricTool(tool string) string {
 	switch tool {
-	case "knote_retrieve_evidence", "knote_open_citation", "knote_scope_status",
+	case "knote_retrieve_evidence", "knote_open_citation", "knote_scope_status", "knote_list_kbs",
 		"knote_list_documents", "knote_read_document", "knote_list_revisions", "knote_put_document", "knote_patch_document", "knote_restore_document", "knote_delete_document", "knote_move_document",
 		"knote_get_permissions", "knote_update_permissions":
 		return tool
@@ -657,7 +657,7 @@ func normalizeMetricToolOutcome(outcome string) string {
 
 func normalizeMetricAdminAction(action string) string {
 	switch action {
-	case "refresh", "revoke", "reconcile", "gc":
+	case "refresh", "revoke", "reconcile", "gc", "create_kb":
 		return action
 	default:
 		return "unknown"

@@ -130,8 +130,15 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 ./bin/knote doc get eng/architecture.md --heading "Overview"
 ./bin/knote doc put eng/notes.md --file ./notes.md
 ./bin/knote doc patch eng/notes.md --heading "Overview" --content "Updated overview section."
+./bin/knote doc history eng/notes.md
+./bin/knote doc restore eng/notes.md --revision 2
 ./bin/knote doc mv eng/notes.md eng/archive/notes.md
 ./bin/knote doc rm eng/archive/notes.md
+
+# Multi-KB management & routing (optional --kb / X-Knote-KB / ?kb=)
+./bin/knote kb list
+./bin/knote kb create sales  # requires KNOTE_ADMIN_TOKEN
+./bin/knote doc list --kb sales
 
 # Retrieve pre-authorized Evidence-First context with cross-doc Claim traversal
 ./bin/knote retrieve --query "settlement ledger invariants" --include-paths --json
@@ -146,15 +153,18 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 
 | Tool | Purpose | Hidden / Blocked in `--read-only` |
 | :--- | :--- | :---: |
-| `knote_retrieve_evidence` | Pre-authorized, digest-verified Evidence-First retrieval (`query`, `top_k`, `path_prefix`, `include_paths`) | No |
+| `knote_list_kbs` | List knowledge bases visible to the calling principal (when multi-KB resolver is enabled) | No |
+| `knote_retrieve_evidence` | Pre-authorized, digest-verified Evidence-First retrieval (`query`, `top_k`, `path_prefix`, `include_paths`, optional `kb`) | No |
 | `knote_open_citation` | Re-verify and open a cited item under live OpenFGA permissions | No |
 | `knote_scope_status` | Content-free scope and epoch metadata | No |
 | `knote_list_documents` | List authorized folders and documents (`path_prefix`) | No |
-| `knote_read_document` | Read a verified Markdown document (full, `heading`, or `start_line`/`end_line`) | No |
+| `knote_read_document` | Read a verified Markdown document (full, `revision`, `heading`, or `start_line`/`end_line`) | No |
+| `knote_list_revisions` | List retained historical revisions (up to 50) newest-first | No |
 | `knote_put_document` | Create or update a document (`if_match`, `create_only`) | Yes |
 | `knote_patch_document` | Incrementally patch a heading section (`heading` + `content`) or exact text snippets (`edits`) with `if_match` & chunk vector reuse | Yes |
-| `knote_delete_document` | Delete a document (`if_match`) and purge its direct ACL grants | Yes |
-| `knote_move_document` | Atomically move/rename a document (requires `can_edit` on both source & dest; migrates direct ACL grants) | Yes |
+| `knote_restore_document` | Restore an active document to a retained historical revision as a new forward revision (`if_match`) | Yes |
+| `knote_delete_document` | Delete a document (`if_match`) and purge its direct ACL grants & revisions | Yes |
+| `knote_move_document` | Atomically move/rename a document (requires `can_edit` on both source & dest; migrates direct ACL grants & history) | Yes |
 | `knote_get_permissions` | Inspect direct ACL grants (`organization`, `group`, `knowledge_base`, `folder`, `document`) | No |
 | `knote_update_permissions` | Atomically grant/revoke direct ACL grants (`can_manage` + anti-lockout) | Yes |
 
@@ -163,10 +173,14 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | Endpoint | Method(s) | Auth | Notes |
 | :--- | :--- | :--- | :--- |
 | `/mcp` | `POST` | Bearer JWT | Streamable HTTP MCP JSON-RPC 2.0 |
-| `/v1/documents` | `GET` | Bearer JWT | List authorized folders/documents (`?prefix=`) |
-| `/v1/documents/<path>` | `GET` / `PUT` / `PATCH` / `DELETE` | Bearer JWT | Read (`?heading=&start_line=&end_line=`), write (`If-Match`/`If-None-Match`), incremental patch (`heading` or `edits`), delete (`If-Match`) |
+| `/v1/kbs` | `GET` | Bearer JWT | List knowledge bases visible to the calling principal |
+| `/v1/documents` | `GET` | Bearer JWT | List authorized folders/documents (`?prefix=&kb=`) |
+| `/v1/documents/<path>` | `GET` / `PUT` / `PATCH` / `DELETE` | Bearer JWT | Read (`?revision=&heading=&start_line=&end_line=`), write (`If-Match`/`If-None-Match`), incremental patch (`heading` or `edits`), delete (`If-Match`) |
+| `/v1/documents:revisions` | `GET` | Bearer JWT | List retained document revisions newest-first (`?path=&limit=`) |
+| `/v1/documents:restore` | `POST` | Bearer JWT | Restore a retained historical revision as a new forward revision (`path`, `revision`, `if_match`) |
 | `/v1/documents:move` | `POST` | Bearer JWT | Atomic move/rename (`from_path`, `to_path`, `if_match`) |
 | `/v1/permissions` | `GET` / `POST` | Bearer JWT | Inspect/update direct ReBAC grants (`403` anti-oracle, `409` last org admin) |
+| `/v1/admin/kbs` | `POST` | `KNOTE_ADMIN_TOKEN` | Dynamically create & mount a new knowledge base (`kb_id`, optional `organization_id`) |
 | `/v1/admin/refresh` | `POST` | `KNOTE_ADMIN_TOKEN` | Force scope refresh & cache epoch rotation (audited) |
 | `/v1/admin/revoke` | `POST` | `KNOTE_ADMIN_TOKEN` | Revoke/retire by `resource_ids` or `source_paths` (audited) |
 | `/v1/admin/reconcile` | `POST` | `KNOTE_ADMIN_TOKEN` | Replay authoritative controlstore tuples into OpenFGA (`{"prune": bool}`, audited) |
@@ -184,10 +198,13 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `--db-url` / `KNOTE_DB_URL` | — | Control plane DSN (`postgres://...`, `file://...`, `memory://`) |
 | `--object-store` / `KNOTE_OBJECT_STORE` | — | Blob data plane DSN (`s3://bucket/prefix?endpoint=...&region=...`, `file://...`, path) |
 | `--tenant` / `KNOTE_TENANT_ID` | `local` | Tenant identifier |
-| `--kb` / `KNOTE_KB_ID` | `KnoteKB` | Knowledge base identifier |
+| `--kb` / `KNOTE_KB_ID` | `KnoteKB` | Default knowledge base identifier |
+| `--kbs` / `KNOTE_KBS` | — | Comma-separated additional KB IDs to mount on startup (`kb` or `kb@org`) |
 | `--org` / `KNOTE_ORG_ID` | `default` | OpenFGA organization identifier |
 | `--bootstrap-admin` / `KNOTE_BOOTSTRAP_ADMIN` | — | Idempotently grants initial `organization#admin` + `member` |
 | `--read-only` / `KNOTE_READ_ONLY` | `false` | Hides and rejects all document & permission mutations |
+| `--gc-interval` / `KNOTE_GC_INTERVAL` | `0` (off) | Optional periodic background orphan blob GC interval (e.g. `1h`) |
+| `--gc-min-age` / `KNOTE_GC_MIN_AGE` | `1h` | Minimum orphan blob age before scheduled GC deletes it |
 | `KNOTE_OPENFGA_ENDPOINT` / `API_TOKEN` | Required | OpenFGA 1.1 endpoint & token (`STORE_ID`/`MODEL_ID` optional — auto-bootstrapped via `--openfga-store-name` when omitted) |
 | `KNOTE_MCP_JWT_SECRET` or `KNOTE_MCP_JWKS_URL` | Required (HTTP) | HS256 secret or OIDC/JWKS URL (`RS256`/`ES256`) |
 | `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | Optional OpenAI-compatible embeddings for write-time chunk vectors & query-time Vector RRF |
@@ -195,6 +212,8 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `KNOTE_ENDPOINT` / `KNOTE_TOKEN` | — | Remote server URL and JWT used by CLI (`doc`, `perm`, `sync`, `retrieve`, `status`) |
 
 ---
+
+See [`deploy/docker-compose.prod.yml`](deploy/docker-compose.prod.yml) for a production HA topology (PostgreSQL 17 + OpenFGA-on-PG + Redis + MinIO/S3 + GHCR multi-arch `knote` image).
 
 ## License
 

@@ -56,6 +56,7 @@ type ServerConfig struct {
 	Permissions           *authorized.PermissionManager
 	Reconciler            TupleReconciler
 	BlobGC                *authorized.BlobGarbageCollector
+	KBResolver            KBResolver
 	OutboxStatsFunc       func(ctx context.Context) (OutboxMetricsSnapshot, error)
 	ReadOnly              bool
 	Authenticator         Authenticator
@@ -94,6 +95,30 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	}
 	if cfg.Permissions != nil {
 		mcpHandler.SetPermissionManager(cfg.Permissions, cfg.ReadOnly)
+	}
+	if cfg.KBResolver != nil {
+		mcpHandler.SetKBResolver(cfg.KBResolver)
+	}
+	resolver := cfg.KBResolver
+	if resolver == nil {
+		defaultKB := ""
+		defaultTenant := ""
+		if st, err := cfg.Scope.Status(context.Background()); err == nil {
+			defaultKB = st.KnowledgeBaseID
+			defaultTenant = st.TenantID
+		}
+		resolver = &singleKBResolver{
+			defaultKB: defaultKB,
+			rt: &KBRuntime{
+				KBID:        defaultKB,
+				TenantID:    defaultTenant,
+				Service:     cfg.Service,
+				Scope:       cfg.Scope,
+				Documents:   cfg.Documents,
+				Permissions: cfg.Permissions,
+				Reconciler:  cfg.Reconciler,
+			},
+		}
 	}
 	observeRoute := func(route string, next http.HandlerFunc) http.HandlerFunc {
 		if metrics == nil {
@@ -269,7 +294,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			writeJSONError(w, status, errMsg)
 			return
 		}
-		resp, isNotification, malformedHTTP := mcpHandler.HandleRPC(r.Context(), body, claims)
+		resp, isNotification, malformedHTTP := mcpHandler.HandleRPCWithKB(r.Context(), body, claims, extractRequestKB(r))
 		if isNotification {
 			w.WriteHeader(http.StatusAccepted)
 			return
@@ -281,11 +306,31 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 		writeJSONResponse(w, http.StatusOK, resp)
 	}))
 
-	if cfg.Documents != nil {
-		registerDocumentRoutes(mux, cfg, maxBody, observeRoute, guard)
+	if cfg.Documents != nil || cfg.KBResolver != nil {
+		registerDocumentRoutes(mux, cfg, resolver, maxBody, observeRoute, guard)
 	}
-	if cfg.Permissions != nil {
-		registerPermissionRoutes(mux, cfg, maxBody, observeRoute, guard)
+	if cfg.Permissions != nil || cfg.KBResolver != nil {
+		registerPermissionRoutes(mux, cfg, resolver, maxBody, observeRoute, guard)
+	}
+	if cfg.KBResolver != nil {
+		mux.HandleFunc("/v1/kbs", observeRoute("/v1/kbs", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			claims, release, ok := guard(w, r, "/v1/kbs")
+			if !ok {
+				return
+			}
+			defer release()
+			res, err := cfg.KBResolver.ListVisibleKBs(r.Context(), claims.PrincipalID)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "kb_list_failed")
+				return
+			}
+			writeJSONResponse(w, http.StatusOK, res)
+		}))
 	}
 
 	if cfg.AdminToken != "" {
@@ -305,7 +350,14 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
-			status, err := cfg.Scope.RefreshScope(r.Context())
+			rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+			if err != nil {
+				metrics.RecordAdminAction("refresh", "error")
+				audit.emit(AdminAuditEvent{Action: "refresh", Status: "error"})
+				writeJSONError(w, http.StatusNotFound, "not_found")
+				return
+			}
+			status, err := rt.Scope.RefreshScope(r.Context())
 			if err != nil {
 				metrics.RecordAdminAction("refresh", "error")
 				audit.emit(AdminAuditEvent{
@@ -374,7 +426,14 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				writeJSONError(w, http.StatusBadRequest, "invalid_request")
 				return
 			}
-			result, err := cfg.Scope.RevokeTargets(r.Context(), req.ResourceIDs, req.SourcePaths, req.Retire)
+			rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+			if err != nil {
+				metrics.RecordAdminAction("revoke", "error")
+				audit.emit(AdminAuditEvent{Action: "revoke", Status: "error"})
+				writeJSONError(w, http.StatusNotFound, "not_found")
+				return
+			}
+			result, err := rt.Scope.RevokeTargets(r.Context(), req.ResourceIDs, req.SourcePaths, req.Retire)
 			if err != nil {
 				metrics.RecordAdminAction("revoke", "error")
 				audit.emit(AdminAuditEvent{
@@ -396,7 +455,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			writeJSONResponse(w, http.StatusOK, result)
 		}))
 
-		if cfg.Reconciler != nil {
+		if cfg.Reconciler != nil || cfg.KBResolver != nil {
 			mux.HandleFunc("/v1/admin/reconcile", observeRoute("/v1/admin/reconcile", func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost {
 					w.Header().Set("Allow", http.MethodPost)
@@ -443,20 +502,94 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 						return
 					}
 				}
-				result, err := cfg.Reconciler.ReconcileTuples(r.Context(), req.Prune)
+				rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+				if err != nil || rt.Reconciler == nil {
+					metrics.RecordAdminAction("reconcile", "error")
+					audit.emit(AdminAuditEvent{Action: "reconcile", Status: "error"})
+					writeJSONError(w, http.StatusNotFound, "not_found")
+					return
+				}
+				result, err := rt.Reconciler.ReconcileTuples(r.Context(), req.Prune)
 				if err != nil {
 					metrics.RecordAdminAction("reconcile", "error")
 					audit.emit(AdminAuditEvent{Action: "reconcile", Status: "error"})
 					writeJSONError(w, http.StatusInternalServerError, "reconcile_failed")
 					return
 				}
-				_ = cfg.Scope.SyncNow(r.Context())
+				_ = rt.Scope.SyncNow(r.Context())
 				metrics.RecordAdminAction("reconcile", "ok")
 				audit.emit(AdminAuditEvent{
 					Action: "reconcile",
 					Status: "ok",
 				})
 				writeJSONResponse(w, http.StatusOK, result)
+			}))
+		}
+
+		if cfg.KBResolver != nil {
+			mux.HandleFunc("/v1/admin/kbs", observeRoute("/v1/admin/kbs", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.Header().Set("Allow", http.MethodPost)
+					writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+					return
+				}
+				if !originAllowed(r.Header.Get("Origin"), allowedOrigins) {
+					writeJSONError(w, http.StatusForbidden, "forbidden_origin")
+					return
+				}
+				if !authorizeAdminBearer(r.Header.Get("Authorization"), cfg.AdminToken) {
+					metrics.RecordAuthFailure("/v1/admin/kbs")
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				if cfg.ReadOnly {
+					metrics.RecordAdminAction("create_kb", "error")
+					audit.emit(AdminAuditEvent{Action: "create_kb", Status: "error"})
+					writeJSONError(w, http.StatusForbidden, "read_only")
+					return
+				}
+				if !isJSONContentType(r.Header.Get("Content-Type")) {
+					metrics.RecordAdminAction("create_kb", "error")
+					audit.emit(AdminAuditEvent{Action: "create_kb", Status: "error"})
+					writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+					return
+				}
+				body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
+				if status != 0 {
+					metrics.RecordAdminAction("create_kb", "error")
+					audit.emit(AdminAuditEvent{Action: "create_kb", Status: "error"})
+					writeJSONError(w, status, errMsg)
+					return
+				}
+				var req struct {
+					KBID  string `json:"kb_id"`
+					OrgID string `json:"organization_id,omitempty"`
+				}
+				if err := decodeStrictJSON(body, &req); err != nil || strings.TrimSpace(req.KBID) == "" {
+					metrics.RecordAdminAction("create_kb", "error")
+					audit.emit(AdminAuditEvent{Action: "create_kb", Status: "error"})
+					writeJSONError(w, http.StatusBadRequest, "invalid_request")
+					return
+				}
+				summary, err := cfg.KBResolver.CreateKB(r.Context(), req.KBID, req.OrgID)
+				if err != nil {
+					metrics.RecordAdminAction("create_kb", "error")
+					audit.emit(AdminAuditEvent{Action: "create_kb", Status: "error"})
+					if errors.Is(err, authorized.ErrReadOnlyInstance) {
+						writeJSONError(w, http.StatusForbidden, "read_only")
+						return
+					}
+					if errors.Is(err, ErrKBInvalidInput) {
+						writeJSONError(w, http.StatusBadRequest, "invalid_request")
+						return
+					}
+					writeJSONError(w, http.StatusInternalServerError, "create_kb_failed")
+					return
+				}
+				metrics.RecordAdminAction("create_kb", "ok")
+				audit.emit(AdminAuditEvent{Action: "create_kb", Status: "ok"})
+				writeJSONResponse(w, http.StatusCreated, summary)
 			}))
 		}
 

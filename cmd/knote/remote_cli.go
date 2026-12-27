@@ -43,6 +43,7 @@ var (
 type remoteClient struct {
 	baseURL             string
 	token               string
+	kb                  string
 	client              *http.Client
 	maxRateLimitRetries int
 	maxRetryWait        time.Duration
@@ -125,6 +126,7 @@ func newRemoteClient(endpoint, token string, timeout time.Duration, requireToken
 	return &remoteClient{
 		baseURL: base,
 		token:   tok,
+		kb:      resolveKBFlag(""),
 		client:  &http.Client{Timeout: timeout},
 	}, nil
 }
@@ -153,6 +155,9 @@ func (c *remoteClient) do(
 		}
 		if c.token != "" {
 			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		if c.kb != "" {
+			req.Header.Set("X-Knote-KB", c.kb)
 		}
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
@@ -337,6 +342,7 @@ func runDocList(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	prefix := fs.String("prefix", "", "optional folder/path prefix filter")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -357,6 +363,7 @@ func runDocList(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	q := url.Values{}
 	if strings.TrimSpace(*prefix) != "" {
 		q.Set("prefix", strings.TrimSpace(*prefix))
@@ -391,6 +398,7 @@ func runDocGet(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	heading := fs.String("heading", "", "optional heading section slice")
 	revision := fs.Int64("revision", 0, "optional historical revision number")
 	startLine := fs.Int("start-line", 0, "optional 1-indexed start line")
@@ -416,6 +424,7 @@ func runDocGet(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	q := url.Values{}
 	if *revision > 0 {
 		q.Set("revision", strconv.FormatInt(*revision, 10))
@@ -457,6 +466,7 @@ func runDocHistory(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	limit := fs.Int("limit", 0, "maximum number of revisions to return")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -478,6 +488,7 @@ func runDocHistory(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	q := url.Values{}
 	q.Set("path", fs.Arg(0))
 	if *limit > 0 {
@@ -511,6 +522,7 @@ func runDocRestore(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	revision := fs.Int64("revision", 0, "historical revision number to restore")
 	ifMatch := fs.String("if-match", "", "optional optimistic concurrency ETag")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -529,6 +541,7 @@ func runDocRestore(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	payload, err := json.Marshal(struct {
 		Path     string `json:"path"`
 		Revision int64  `json:"revision"`
@@ -571,6 +584,7 @@ func runDocPut(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	filePath := fs.String("file", "", "read Markdown content from local file")
 	contentFlag := fs.String("content", "", "inline Markdown content")
 	fromStdin := fs.Bool("stdin", false, "read Markdown content from stdin")
@@ -637,6 +651,7 @@ func runDocPut(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	payload, err := json.Marshal(struct {
 		Content    string `json:"content"`
 		IfMatch    string `json:"if_match,omitempty"`
@@ -683,6 +698,7 @@ func runDocPatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	heading := fs.String("heading", "", "heading path or unique section title to replace")
 	filePath := fs.String("file", "", "read replacement section Markdown from local file (with --heading)")
 	contentFlag := fs.String("content", "", "inline replacement section Markdown (with --heading; empty string deletes section)")
@@ -787,6 +803,7 @@ func runDocPatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -817,6 +834,7 @@ func runDocDelete(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	ifMatch := fs.String("if-match", "", "optional optimistic concurrency ETag")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -834,6 +852,7 @@ func runDocDelete(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	headers := map[string]string{}
 	if strings.TrimSpace(*ifMatch) != "" {
 		headers["If-Match"] = strings.TrimSpace(*ifMatch)
@@ -863,6 +882,7 @@ func runDocMove(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	ifMatch := fs.String("if-match", "", "optional optimistic concurrency ETag")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -880,6 +900,7 @@ func runDocMove(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	payload, err := json.Marshal(struct {
 		FromPath string `json:"from_path"`
 		ToPath   string `json:"to_path"`
@@ -953,6 +974,7 @@ func runPermGet(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	targetType := fs.String("type", "", "target type: organization, group, knowledge_base, folder, document")
 	target := fs.String("target", "", "target identifier or path")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -971,6 +993,7 @@ func runPermGet(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	q := url.Values{}
 	q.Set("target_type", strings.TrimSpace(*targetType))
 	if strings.TrimSpace(*target) != "" {
@@ -1012,6 +1035,7 @@ func runPermMutate(args []string, isGrant bool, isRestrictShortcut bool, stdout,
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	targetType := fs.String("type", "", "target type")
 	target := fs.String("target", "", "target identifier or path")
 	var relation, subject *string
@@ -1048,6 +1072,7 @@ func runPermMutate(args []string, isGrant bool, isRestrictShortcut bool, stdout,
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	reqBody := authorized.UpdatePermissionsRequest{
 		TargetType: strings.TrimSpace(*targetType),
 		Target:     strings.TrimSpace(*target),
@@ -1108,6 +1133,7 @@ func runSyncCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
 	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	kb := fs.String("kb", "", "optional target knowledge base ID (default KNOTE_KB)")
 	prefix := fs.String("prefix", "", "optional remote folder prefix (e.g. eng/handbook)")
 	deleteExtra := fs.Bool("delete", false, "delete remote documents under --prefix that do not exist locally")
 	dryRun := fs.Bool("dry-run", false, "plan sync operations without mutating remote server")
@@ -1159,6 +1185,7 @@ func runSyncCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	client.kb = resolveKBFlag(*kb)
 	client.maxRateLimitRetries = defaultSyncRateLimitRetries
 	client.maxRetryWait = defaultRateLimitMaxRetryWait
 

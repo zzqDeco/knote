@@ -809,6 +809,46 @@ RETURNING id
 	return id, nil
 }
 
+func (s *PostgresStore) ListKnowledgeBases(ctx context.Context, tenantID string) ([]Scope, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if tenantID != "" {
+		rows, err = s.pool.Query(ctx, `
+SELECT tenant_id, kb_id, org_id
+FROM knote_knowledge_bases
+WHERE tenant_id = $1
+ORDER BY tenant_id, kb_id
+`, tenantID)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+SELECT tenant_id, kb_id, org_id
+FROM knote_knowledge_bases
+ORDER BY tenant_id, kb_id
+`)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: list knowledge bases: %w", err)
+	}
+	defer rows.Close()
+	out := make([]Scope, 0)
+	for rows.Next() {
+		var sc Scope
+		if err := rows.Scan(&sc.TenantID, &sc.KnowledgeBaseID, &sc.OrganizationID); err != nil {
+			return nil, fmt.Errorf("controlstore: scan knowledge base: %w", err)
+		}
+		out = append(out, sc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *PostgresStore) CurrentWatermark(ctx context.Context, tenantID, kbID string) (Watermark, error) {
 	if err := checkCtx(ctx); err != nil {
 		return Watermark{}, err
