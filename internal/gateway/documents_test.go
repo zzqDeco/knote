@@ -347,6 +347,7 @@ func TestOnlineMCPDocumentCRUDAndImmediateCrossDocRetrieval(t *testing.T) {
 		"knote_list_documents",
 		"knote_read_document",
 		"knote_put_document",
+		"knote_patch_document",
 		"knote_delete_document",
 		"knote_move_document",
 	} {
@@ -558,7 +559,7 @@ func TestOnlineReadOnlyGatewayHidesAndRejectsWriteOperations(t *testing.T) {
 	}
 	for _, raw := range tools {
 		name := raw.(map[string]any)["name"].(string)
-		if name == "knote_put_document" || name == "knote_delete_document" || name == "knote_move_document" {
+		if name == "knote_put_document" || name == "knote_patch_document" || name == "knote_delete_document" || name == "knote_move_document" {
 			t.Fatalf("read-only gateway exposed write tool %q", name)
 		}
 	}
@@ -569,6 +570,7 @@ func TestOnlineReadOnlyGatewayHidesAndRejectsWriteOperations(t *testing.T) {
 		args map[string]any
 	}{
 		{"knote_put_document", map[string]any{"path": "eng/x.md", "content": "# X\n"}},
+		{"knote_patch_document", map[string]any{"path": "eng/doc.md", "heading": "Doc", "content": "X"}},
 		{"knote_delete_document", map[string]any{"path": "eng/doc.md"}},
 		{"knote_move_document", map[string]any{"from_path": "eng/doc.md", "to_path": "eng/doc2.md"}},
 	} {
@@ -582,6 +584,10 @@ func TestOnlineReadOnlyGatewayHidesAndRejectsWriteOperations(t *testing.T) {
 	resp, _ = ro.doHTTP(http.MethodPut, "/v1/documents/eng/x.md", aliceTok, "text/markdown", []byte("# X\n"))
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("ro PUT status = %d, want 403", resp.StatusCode)
+	}
+	resp, _ = ro.doHTTP(http.MethodPatch, "/v1/documents/eng/doc.md", aliceTok, "application/json", []byte(`{"heading":"Doc","content":"X"}`))
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ro PATCH status = %d, want 403", resp.StatusCode)
 	}
 	resp, _ = ro.doHTTP(http.MethodDelete, "/v1/documents/eng/doc.md", aliceTok, "", nil)
 	if resp.StatusCode != http.StatusForbidden {
@@ -676,5 +682,59 @@ func TestMultiReplicaAutoSyncScopeWithoutManualRefresh(t *testing.T) {
 	})
 	if !isErr {
 		t.Fatalf("expected replicaB to fail closed after replicaA deleted eng/spec.md")
+	}
+}
+
+func TestOnlinePatchDocumentMCPAndHTTP(t *testing.T) {
+	control, objects, fga, scope := setupOnlineStoresAndACL(t)
+	h := newOnlineGatewayHarness(t, control, objects, fga, scope, false)
+
+	aliceTok := h.signToken("alice")
+	bobTok := h.signToken("bob")
+
+	// Seed document.
+	resp, _ := h.doHTTP(http.MethodPut, "/v1/documents/eng/guide.md", aliceTok, "text/markdown",
+		[]byte("# Guide\n\n## Setup\n\nOld setup.\n\n## Limits\n\nMax retries: 3.\n"))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("seed PUT status=%d", resp.StatusCode)
+	}
+	etag1 := resp.Header.Get("ETag")
+
+	// 1. Patch heading via MCP knote_patch_document.
+	isErr, mcpPatchRes, errText := h.callMCPTool(aliceTok, "knote_patch_document", map[string]any{
+		"path":     "eng/guide.md",
+		"heading":  "Setup",
+		"content":  "Zero-step auto-bootstrap setup.",
+		"if_match": etag1,
+	})
+	if isErr {
+		t.Fatalf("MCP knote_patch_document failed: %s", errText)
+	}
+	etag2 := mcpPatchRes["etag"].(string)
+
+	// 2. Patch exact snippet via HTTP PATCH /v1/documents/{path} with If-Match header.
+	resp, body := h.doHTTP(http.MethodPatch, "/v1/documents/eng/guide.md", aliceTok, "application/json",
+		[]byte(`{"edits":[{"old_text":"Max retries: 3.","new_text":"Max retries: 5."}]}`),
+		[2]string{"If-Match", `"` + etag2 + `"`})
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("ETag") == "" {
+		t.Fatalf("HTTP PATCH status=%d etag=%q body=%s", resp.StatusCode, resp.Header.Get("ETag"), body)
+	}
+
+	// 3. Viewer bob gets 403 forbidden on HTTP PATCH (anti-oracle).
+	resp, _ = h.doHTTP(http.MethodPatch, "/v1/documents/eng/guide.md", bobTok, "application/json",
+		[]byte(`{"edits":[{"old_text":"NO_MATCH","new_text":"X"}]}`))
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bob HTTP PATCH status=%d, want 403", resp.StatusCode)
+	}
+
+	// 4. Verify combined patched document immediately retrievable.
+	isErr, retrRes, errText := h.callMCPTool(bobTok, "knote_retrieve_evidence", map[string]any{
+		"query": "Zero-step auto-bootstrap setup",
+	})
+	if isErr {
+		t.Fatalf("bob retrieve patched content failed: %s", errText)
+	}
+	if b, _ := json.Marshal(retrRes); !strings.Contains(string(b), "Zero-step auto-bootstrap setup.") {
+		t.Fatalf("expected patched content in retrieval: %s", b)
 	}
 }

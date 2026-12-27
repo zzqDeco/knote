@@ -364,3 +364,165 @@ func TestDocumentManagerListReadPutDeleteMoveAndAntiOracle(t *testing.T) {
 		t.Fatalf("invalid deleted DocID %q: %v", delRes.DocID, err)
 	}
 }
+
+type countingDocEmbedder struct {
+	model        string
+	calls        int
+	embeddedText []string
+}
+
+func (e *countingDocEmbedder) Model() string { return e.model }
+
+func (e *countingDocEmbedder) Embed(_ context.Context, texts []string) ([][]float64, error) {
+	e.calls++
+	e.embeddedText = append(e.embeddedText, texts...)
+	out := make([][]float64, len(texts))
+	for i := range texts {
+		out[i] = []float64{float64(len(texts[i])), 1.0}
+	}
+	return out, nil
+}
+
+func TestDocumentManagerPatchAntiOracleAndIncrementalEmbeddingReuse(t *testing.T) {
+	ctx := context.Background()
+	const (
+		storeID = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	)
+	scope := controlstore.Scope{
+		TenantID:        "tenant-patch",
+		KnowledgeBaseID: "PatchKB",
+		OrganizationID:  "acme",
+	}
+	control := controlstore.NewMemoryStore()
+	objects, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fga, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scope,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: "organization:acme", Relation: authz.RelationAdmin, SubjectRef: "user:alice"},
+			{ObjectRef: "organization:acme", Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: "organization:acme", Relation: authz.RelationMember, SubjectRef: "user:bob"},
+			{ObjectRef: "knowledge_base:PatchKB", Relation: authz.RelationViewer, SubjectRef: "user:bob"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controlstore.DrainFGAOutbox(ctx, control, storeID, modelID, fga, 128); err != nil {
+		t.Fatal(err)
+	}
+
+	embedder := &countingDocEmbedder{model: "test-embed-v1"}
+	dm, err := authorized.NewDocumentManager(authorized.DocumentManagerOptions{
+		Control:              control,
+		Objects:              objects,
+		Authorizer:           fga,
+		TupleWriter:          fga,
+		Scope:                scope,
+		StoreID:              storeID,
+		AuthorizationModelID: modelID,
+		Embedder:             embedder,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a multi-section document; initial Put embeds all 4 distinct heading chunks.
+	initialBody := "# Runbook\n\n## Alpha\n\nAlpha body.\n\n## Beta\n\nBeta token old_val and old_val.\n\n## Gamma\n\nGamma body.\n"
+	putRes, err := dm.PutDocument(ctx, "alice", authorized.PutDocumentRequest{
+		Path:    "eng/runbook.md",
+		Content: initialBody,
+	})
+	if err != nil {
+		t.Fatalf("seed PutDocument: %v", err)
+	}
+	initialEmbedded := len(embedder.embeddedText)
+	if initialEmbedded < 3 {
+		t.Fatalf("expected >= 3 initial embedded chunks, got %d", initialEmbedded)
+	}
+
+	// 1. Anti-oracle: viewer bob cannot probe bad old_text or stale if_match via PatchDocument.
+	if _, err := dm.PatchDocument(ctx, "bob", authorized.PatchDocumentRequest{
+		Path:        "eng/runbook.md",
+		Edits:       []authorized.DocumentTextEdit{{OldText: "NON_EXISTENT", NewText: "X"}},
+		IfMatchETag: "rev-0-stale",
+	}); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
+		t.Fatalf("bob PatchDocument err = %v, want ErrProtectedContentUnavailable", err)
+	}
+
+	// 2. Authorized alice with stale IfMatchETag gets ErrDocumentConflict.
+	if _, err := dm.PatchDocument(ctx, "alice", authorized.PatchDocumentRequest{
+		Path:        "eng/runbook.md",
+		Heading:     "Alpha",
+		Content:     "Alpha updated.",
+		IfMatchETag: "rev-0-stale",
+	}); !errors.Is(err, authorized.ErrDocumentConflict) {
+		t.Fatalf("alice stale IfMatch PatchDocument err = %v, want ErrDocumentConflict", err)
+	}
+
+	// 3. Patching ONLY the Alpha heading reuses unchanged chunks and calls Embed ONLY for the 1 modified chunk!
+	embedder.calls = 0
+	embedder.embeddedText = nil
+	p1, err := dm.PatchDocument(ctx, "alice", authorized.PatchDocumentRequest{
+		Path:        "eng/runbook.md",
+		Heading:     "Alpha",
+		Content:     "Alpha updated body.",
+		IfMatchETag: putRes.ETag,
+	})
+	if err != nil {
+		t.Fatalf("heading PatchDocument failed: %v", err)
+	}
+	if embedder.calls != 1 || len(embedder.embeddedText) != 1 || !strings.Contains(embedder.embeddedText[0], "Alpha updated body.") {
+		t.Fatalf("expected incremental reuse to embed only 1 changed chunk, got calls=%d texts=%q", embedder.calls, embedder.embeddedText)
+	}
+
+	// 4. Edits mode rejects ambiguous multi-match without ReplaceAll, succeeds with ReplaceAll=true.
+	if _, err := dm.PatchDocument(ctx, "alice", authorized.PatchDocumentRequest{
+		Path:  "eng/runbook.md",
+		Edits: []authorized.DocumentTextEdit{{OldText: "old_val", NewText: "new_val"}},
+	}); !errors.Is(err, authorized.ErrDocumentInvalidInput) {
+		t.Fatalf("ambiguous edit without replace_all err = %v, want ErrDocumentInvalidInput", err)
+	}
+	p2, err := dm.PatchDocument(ctx, "alice", authorized.PatchDocumentRequest{
+		Path:        "eng/runbook.md",
+		Edits:       []authorized.DocumentTextEdit{{OldText: "old_val", NewText: "new_val", ReplaceAll: true}},
+		IfMatchETag: p1.ETag,
+	})
+	if err != nil {
+		t.Fatalf("replace_all PatchDocument failed: %v", err)
+	}
+	readAfter, err := dm.ReadDocument(ctx, "alice", authorized.ReadDocumentRequest{Path: "eng/runbook.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(readAfter.Content, "Alpha updated body.") ||
+		!strings.Contains(readAfter.Content, "Beta token new_val and new_val.") ||
+		!strings.Contains(readAfter.Content, "Gamma body.") {
+		t.Fatalf("unexpected patched document content:\n%s", readAfter.Content)
+	}
+
+	// 5. ReadOnly manager blocks PatchDocument.
+	roDM, err := authorized.NewDocumentManager(authorized.DocumentManagerOptions{
+		Control: control, Objects: objects, Authorizer: fga,
+		Scope: scope, AuthorizationModelID: modelID, ReadOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roDM.PatchDocument(ctx, "alice", authorized.PatchDocumentRequest{
+		Path: "eng/runbook.md", Heading: "Gamma", Content: "RO", IfMatchETag: p2.ETag,
+	}); !errors.Is(err, authorized.ErrReadOnlyInstance) {
+		t.Fatalf("roDM PatchDocument err = %v, want ErrReadOnlyInstance", err)
+	}
+}

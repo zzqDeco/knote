@@ -90,9 +90,9 @@ func registerDocumentRoutes(
 
 	mux.HandleFunc("/v1/documents/", observeRoute("/v1/documents/{path}", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
-		case http.MethodGet, http.MethodPut, http.MethodDelete:
+		case http.MethodGet, http.MethodPut, http.MethodPatch, http.MethodDelete:
 		default:
-			w.Header().Set("Allow", "GET, PUT, DELETE")
+			w.Header().Set("Allow", "GET, PUT, PATCH, DELETE")
 			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 			return
 		}
@@ -113,6 +113,8 @@ func registerDocumentRoutes(
 			handleHTTPGetDocument(w, r, cfg, claims, docPath)
 		case http.MethodPut:
 			handleHTTPPutDocument(w, r, cfg, maxBody, claims, docPath)
+		case http.MethodPatch:
+			handleHTTPPatchDocument(w, r, cfg, maxBody, claims, docPath)
 		case http.MethodDelete:
 			handleHTTPDeleteDocument(w, r, cfg, claims, docPath)
 		}
@@ -216,6 +218,57 @@ func handleHTTPPutDocument(
 		code = http.StatusCreated
 	}
 	writeJSONResponse(w, code, res)
+}
+
+func handleHTTPPatchDocument(
+	w http.ResponseWriter,
+	r *http.Request,
+	cfg ServerConfig,
+	maxBody int64,
+	claims PrincipalClaims,
+	docPath string,
+) {
+	if cfg.ReadOnly {
+		writeJSONError(w, http.StatusForbidden, "read_only")
+		return
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+		return
+	}
+	body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
+	if status != 0 {
+		writeJSONError(w, status, errMsg)
+		return
+	}
+	var payload struct {
+		Heading string                        `json:"heading,omitempty"`
+		Content string                        `json:"content,omitempty"`
+		Edits   []authorized.DocumentTextEdit `json:"edits,omitempty"`
+		IfMatch string                        `json:"if_match,omitempty"`
+	}
+	if err := decodeStrictJSON(body, &payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	ifMatch := strings.TrimSpace(payload.IfMatch)
+	if ifMatch == "" {
+		ifMatch = parseIfMatchHeader(r.Header.Get("If-Match"))
+	}
+	res, err := cfg.Documents.PatchDocument(r.Context(), claims.PrincipalID, authorized.PatchDocumentRequest{
+		Path:        docPath,
+		Heading:     payload.Heading,
+		Content:     payload.Content,
+		Edits:       payload.Edits,
+		IfMatchETag: ifMatch,
+	})
+	if err != nil {
+		writeDocumentWriteError(w, err)
+		return
+	}
+	_ = cfg.Scope.SyncNow(r.Context())
+	w.Header().Set("ETag", res.ETag)
+	writeJSONResponse(w, http.StatusOK, res)
 }
 
 func handleHTTPDeleteDocument(

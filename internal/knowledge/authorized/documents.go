@@ -119,6 +119,23 @@ type PutDocumentRequest struct {
 	CreateOnly  bool   `json:"create_only,omitempty"`
 }
 
+// DocumentTextEdit describes one exact UTF-8 search-and-replace mutation.
+type DocumentTextEdit struct {
+	OldText    string `json:"old_text"`
+	NewText    string `json:"new_text"`
+	ReplaceAll bool   `json:"replace_all,omitempty"`
+}
+
+// PatchDocumentRequest incrementally updates an existing Markdown document by
+// either replacing a heading section OR applying sequential exact text edits.
+type PatchDocumentRequest struct {
+	Path        string             `json:"path"`
+	Heading     string             `json:"heading,omitempty"`
+	Content     string             `json:"content,omitempty"`
+	Edits       []DocumentTextEdit `json:"edits,omitempty"`
+	IfMatchETag string             `json:"if_match,omitempty"`
+}
+
 // PutDocumentResult captures the committed control-plane metadata after
 // PutDocument or MoveDocument.
 type PutDocumentResult struct {
@@ -504,7 +521,11 @@ func (m *DocumentManager) PutDocument(
 		chunkVectors   map[protocol.ContentDigest][]float64
 	)
 	if m.embedder != nil {
-		embeddingModel, chunkVectors, err = m.embedDocumentChunks(ctx, sourceKey, req.Content)
+		var existingPtr *controlstore.DocumentRecord
+		if exists {
+			existingPtr = &existing
+		}
+		embeddingModel, chunkVectors, err = m.embedDocumentChunksWithReuse(ctx, sourceKey, req.Content, existingPtr)
 		if err != nil {
 			return PutDocumentResult{}, fmt.Errorf("embed document chunks: %w", err)
 		}
@@ -529,6 +550,146 @@ func (m *DocumentManager) PutDocument(
 	}
 
 	return putResultFromMutation(!exists, res), nil
+}
+
+// PatchDocument authorizes live can_edit on the target document BEFORE reading
+// controlstore or objectstore (anti-oracle), applies either a heading-section
+// replacement or sequential exact text edits, reuses unchanged chunk embeddings,
+// and commits atomically against existing.ETag to prevent lost-update races.
+func (m *DocumentManager) PatchDocument(
+	ctx context.Context,
+	principalID string,
+	req PatchDocumentRequest,
+) (PutDocumentResult, error) {
+	if m == nil || ctx == nil {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	if m.readOnly {
+		return PutDocumentResult{}, ErrReadOnlyInstance
+	}
+	if err := ctx.Err(); err != nil {
+		return PutDocumentResult{}, err
+	}
+	userRef, err := validatePrincipalUserRef(principalID)
+	if err != nil {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	sourceKey, _, _, err := controlstore.NormalizeDocumentPath(req.Path)
+	if err != nil {
+		return PutDocumentResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
+	}
+
+	heading := strings.TrimSpace(req.Heading)
+	hasHeading := heading != ""
+	hasEdits := len(req.Edits) > 0
+	if hasHeading == hasEdits {
+		return PutDocumentResult{}, fmt.Errorf("%w: specify exactly one of heading or edits", ErrDocumentInvalidInput)
+	}
+	if hasEdits {
+		if req.Content != "" {
+			return PutDocumentResult{}, fmt.Errorf("%w: content cannot be combined with edits", ErrDocumentInvalidInput)
+		}
+		for i, edit := range req.Edits {
+			if edit.OldText == "" {
+				return PutDocumentResult{}, fmt.Errorf("%w: edits[%d].old_text must not be empty", ErrDocumentInvalidInput, i)
+			}
+			if edit.OldText == edit.NewText {
+				return PutDocumentResult{}, fmt.Errorf("%w: edits[%d].old_text and new_text are identical", ErrDocumentInvalidInput, i)
+			}
+		}
+	}
+
+	docID, err := protocol.NewStableResourceID(m.scope.TenantID, m.scope.KnowledgeBaseID, protocol.ResourceDocument, sourceKey)
+	if err != nil {
+		return PutDocumentResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
+	}
+	docObj := authz.TypeDocument + ":" + string(docID)
+
+	// Anti-oracle: authorize BEFORE reading existence, ETag, headings, or body.
+	allowed, err := m.checkSingle(ctx, userRef, authz.RelationCanEdit, docObj)
+	if err != nil || !allowed {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+
+	existing, err := m.control.GetDocumentByPath(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey)
+	if err != nil {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	if reqETag := strings.TrimSpace(req.IfMatchETag); reqETag != "" && existing.ETag != reqETag {
+		return PutDocumentResult{}, fmt.Errorf("%w: document %q etag mismatch", ErrDocumentConflict, existing.DisplayPath)
+	}
+
+	rawBytes, err := m.objects.GetBlob(ctx, objectstore.NamespaceBlobs, existing.ContentDigest)
+	if err != nil {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+	raw := string(rawBytes)
+	if protocol.NewContentDigest(raw) != existing.ContentDigest {
+		return PutDocumentResult{}, ErrProtectedContentUnavailable
+	}
+
+	var patched string
+	if hasHeading {
+		patched, err = markdown.ReplaceHeadingSection(raw, heading, req.Content)
+		if err != nil {
+			return PutDocumentResult{}, fmt.Errorf("%w: %v", ErrDocumentInvalidInput, err)
+		}
+	} else {
+		patched = raw
+		for i, edit := range req.Edits {
+			count := strings.Count(patched, edit.OldText)
+			if count == 0 {
+				return PutDocumentResult{}, fmt.Errorf("%w: edits[%d].old_text not found in document", ErrDocumentInvalidInput, i)
+			}
+			if count > 1 && !edit.ReplaceAll {
+				return PutDocumentResult{}, fmt.Errorf("%w: edits[%d].old_text matched %d occurrences; provide more context or set replace_all=true", ErrDocumentInvalidInput, i, count)
+			}
+			if edit.ReplaceAll {
+				patched = strings.ReplaceAll(patched, edit.OldText, edit.NewText)
+			} else {
+				patched = strings.Replace(patched, edit.OldText, edit.NewText, 1)
+			}
+		}
+	}
+	if strings.TrimSpace(patched) == "" {
+		return PutDocumentResult{}, fmt.Errorf("%w: patched document content must not be empty", ErrDocumentInvalidInput)
+	}
+
+	blobInfo, err := objectstore.PutBytes(ctx, m.objects, objectstore.NamespaceBlobs, []byte(patched))
+	if err != nil {
+		return PutDocumentResult{}, fmt.Errorf("store patched document blob: %w", err)
+	}
+
+	var (
+		embeddingModel string
+		chunkVectors   map[protocol.ContentDigest][]float64
+	)
+	if m.embedder != nil {
+		embeddingModel, chunkVectors, err = m.embedDocumentChunksWithReuse(ctx, sourceKey, patched, &existing)
+		if err != nil {
+			return PutDocumentResult{}, fmt.Errorf("embed patched document chunks: %w", err)
+		}
+	}
+
+	// Always pin UpsertDocument to existing.ETag so concurrent writers cannot be
+	// silently overwritten by a stale read-modify-write patch.
+	res, err := m.control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope:          m.scope,
+		Path:           sourceKey,
+		RawMarkdown:    patched,
+		ContentDigest:  blobInfo.Digest,
+		IfMatchETag:    existing.ETag,
+		EmbeddingModel: embeddingModel,
+		ChunkVectors:   chunkVectors,
+		UpdatedBy:      principalID,
+	})
+	if err != nil {
+		return PutDocumentResult{}, mapControlError(err, ErrProtectedContentUnavailable)
+	}
+	if err := m.drainOutbox(ctx); err != nil {
+		return PutDocumentResult{}, fmt.Errorf("sync authorization tuples: %w", err)
+	}
+	return putResultFromMutation(false, res), nil
 }
 
 // DeleteDocument checks live can_edit on the target document BEFORE evaluating
@@ -825,39 +986,56 @@ func (m *DocumentManager) deepestExistingParentObject(
 	return kbObj, nil
 }
 
-func (m *DocumentManager) embedDocumentChunks(
+func (m *DocumentManager) embedDocumentChunksWithReuse(
 	ctx context.Context,
 	sourceKey string,
 	rawMarkdown string,
+	existing *controlstore.DocumentRecord,
 ) (string, map[protocol.ContentDigest][]float64, error) {
 	parsed := markdown.Parse(rawMarkdown, sourceKey, markdown.DefaultChunkLimit)
 	if len(parsed.Chunks) == 0 {
 		return "", nil, nil
 	}
-	digests := make([]protocol.ContentDigest, 0, len(parsed.Chunks))
-	texts := make([]string, 0, len(parsed.Chunks))
+	modelName := m.embedder.Model()
+	var reusable map[protocol.ContentDigest][]float64
+	if existing != nil && existing.EmbeddingModel == modelName && len(existing.ChunkVectors) > 0 {
+		reusable = existing.ChunkVectors
+	}
+
+	out := make(map[protocol.ContentDigest][]float64, len(parsed.Chunks))
+	missingDigests := make([]protocol.ContentDigest, 0, len(parsed.Chunks))
+	missingTexts := make([]string, 0, len(parsed.Chunks))
 	seen := make(map[protocol.ContentDigest]struct{}, len(parsed.Chunks))
+
 	for _, ch := range parsed.Chunks {
 		dig := protocol.NewContentDigest(ch.Text)
 		if _, dup := seen[dig]; dup {
 			continue
 		}
 		seen[dig] = struct{}{}
-		digests = append(digests, dig)
-		texts = append(texts, ch.Text)
+		if vec, ok := reusable[dig]; ok && len(vec) > 0 {
+			cp := make([]float64, len(vec))
+			copy(cp, vec)
+			out[dig] = cp
+			continue
+		}
+		missingDigests = append(missingDigests, dig)
+		missingTexts = append(missingTexts, ch.Text)
 	}
-	vecs, err := m.embedder.Embed(ctx, texts)
-	if err != nil {
-		return "", nil, err
+
+	if len(missingTexts) > 0 {
+		vecs, err := m.embedder.Embed(ctx, missingTexts)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(vecs) != len(missingDigests) {
+			return "", nil, fmt.Errorf("embedder returned %d vectors for %d chunks", len(vecs), len(missingDigests))
+		}
+		for i, dig := range missingDigests {
+			out[dig] = vecs[i]
+		}
 	}
-	if len(vecs) != len(digests) {
-		return "", nil, fmt.Errorf("embedder returned %d vectors for %d chunks", len(vecs), len(digests))
-	}
-	out := make(map[protocol.ContentDigest][]float64, len(digests))
-	for i, dig := range digests {
-		out[dig] = vecs[i]
-	}
-	return m.embedder.Model(), out, nil
+	return modelName, out, nil
 }
 
 func (m *DocumentManager) drainOutbox(ctx context.Context) error {

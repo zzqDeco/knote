@@ -161,6 +161,14 @@ type putDocumentArgs struct {
 	CreateOnly bool   `json:"create_only,omitempty"`
 }
 
+type patchDocumentArgs struct {
+	Path    string                        `json:"path"`
+	Heading string                        `json:"heading,omitempty"`
+	Content string                        `json:"content,omitempty"`
+	Edits   []authorized.DocumentTextEdit `json:"edits,omitempty"`
+	IfMatch string                        `json:"if_match,omitempty"`
+}
+
 type deleteDocumentArgs struct {
 	Path    string `json:"path"`
 	IfMatch string `json:"if_match,omitempty"`
@@ -448,6 +456,21 @@ func (h *MCPHandler) handleToolCall(
 		}
 		return recordResult(params.Name, h.callPutDocument(ctx, claims, args)), nil
 
+	case "knote_patch_document":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		if h.readOnly {
+			return recordResult(params.Name, mcpToolError(authorized.ErrReadOnlyInstance.Error())), nil
+		}
+		var args patchDocumentArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_patch_document arguments"}
+		}
+		return recordResult(params.Name, h.callPatchDocument(ctx, claims, args)), nil
+
 	case "knote_delete_document":
 		if h.documents == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
@@ -621,6 +644,24 @@ func (h *MCPHandler) callPutDocument(ctx context.Context, claims PrincipalClaims
 	return mcpToolSuccess(res)
 }
 
+func (h *MCPHandler) callPatchDocument(ctx context.Context, claims PrincipalClaims, args patchDocumentArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.PatchDocument(ctx, claims.PrincipalID, authorized.PatchDocumentRequest{
+		Path:        args.Path,
+		Heading:     args.Heading,
+		Content:     args.Content,
+		Edits:       args.Edits,
+		IfMatchETag: args.IfMatch,
+	})
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	_ = h.scope.SyncNow(ctx)
+	return mcpToolSuccess(res)
+}
+
 func (h *MCPHandler) callDeleteDocument(ctx context.Context, claims PrincipalClaims, args deleteDocumentArgs) mcpCallToolResult {
 	if err := claims.Validate(); err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
@@ -771,6 +812,50 @@ func (h *MCPHandler) toolDefinitions() []mcpToolDefinition {
 							},
 						},
 						"required": []string{"path", "content"},
+					},
+				},
+				mcpToolDefinition{
+					Name:        "knote_patch_document",
+					Description: "Incrementally update an existing Markdown document by replacing one heading section (heading + content) or applying sequential exact search-and-replace edits (edits), preserving unchanged chunk embeddings and enforcing can_edit + optimistic concurrency (if_match).",
+					InputSchema: map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"path": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+							},
+							"heading": map[string]any{
+								"type": "string",
+							},
+							"content": map[string]any{
+								"type": "string",
+							},
+							"edits": map[string]any{
+								"type": "array",
+								"items": map[string]any{
+									"type":                 "object",
+									"additionalProperties": false,
+									"properties": map[string]any{
+										"old_text": map[string]any{
+											"type":      "string",
+											"minLength": 1,
+										},
+										"new_text": map[string]any{
+											"type": "string",
+										},
+										"replace_all": map[string]any{
+											"type": "boolean",
+										},
+									},
+									"required": []string{"old_text", "new_text"},
+								},
+							},
+							"if_match": map[string]any{
+								"type": "string",
+							},
+						},
+						"required": []string{"path"},
 					},
 				},
 				mcpToolDefinition{
