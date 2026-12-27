@@ -227,6 +227,8 @@ func runDocCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 		return runDocGet(rest, stdout, stderr)
 	case "put", "write":
 		return runDocPut(rest, stdin, stdout, stderr)
+	case "patch":
+		return runDocPatch(rest, stdin, stdout, stderr)
 	case "rm", "delete":
 		return runDocDelete(rest, stdout, stderr)
 	case "mv", "move":
@@ -243,6 +245,7 @@ func printDocUsage(w io.Writer) {
   knote doc list [--prefix <path>] [--endpoint URL] [--token TOK] [--json]
   knote doc get <path> [--heading H] [--start-line N] [--end-line M] [--endpoint URL] [--token TOK] [--json]
   knote doc put <path> (--file FILE | --content TEXT | --stdin) [--if-match ETAG] [--create-only] [--endpoint URL] [--token TOK] [--json]
+  knote doc patch <path> (--heading H [--file FILE | --content TEXT | --stdin] | --old TEXT --new TEXT [--replace-all]) [--if-match ETAG] [--endpoint URL] [--token TOK] [--json]
   knote doc rm <path> [--if-match ETAG] [--endpoint URL] [--token TOK] [--json]
   knote doc mv <from-path> <to-path> [--if-match ETAG] [--endpoint URL] [--token TOK] [--json]
 `)
@@ -469,6 +472,144 @@ func runDocPut(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		action = "created"
 	}
 	fmt.Fprintf(stdout, "%s %s etag=%s rev=%d\n", action, res.Path, res.ETag, res.CatalogRevision)
+	return 0
+}
+
+func runDocPatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	args = reorderFlagsBeforePositional(args, map[string]bool{
+		"json":        true,
+		"stdin":       true,
+		"replace-all": true,
+	})
+	fs := flag.NewFlagSet("doc patch", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	endpoint := fs.String("endpoint", "", "knote server base URL (default KNOTE_ENDPOINT)")
+	token := fs.String("token", "", "bearer JWT token (default KNOTE_TOKEN)")
+	heading := fs.String("heading", "", "heading path or unique section title to replace")
+	filePath := fs.String("file", "", "read replacement section Markdown from local file (with --heading)")
+	contentFlag := fs.String("content", "", "inline replacement section Markdown (with --heading; empty string deletes section)")
+	fromStdin := fs.Bool("stdin", false, "read replacement section Markdown from stdin (with --heading)")
+	oldText := fs.String("old", "", "exact text snippet to replace (edits mode)")
+	newText := fs.String("new", "", "replacement text snippet (edits mode)")
+	replaceAll := fs.Bool("replace-all", false, "replace every occurrence of --old instead of requiring a unique match")
+	ifMatch := fs.String("if-match", "", "optional optimistic concurrency ETag")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: knote doc patch <path> (--heading H [--file F|--content T|--stdin] | --old OLD --new NEW [--replace-all]) [flags]")
+		return 2
+	}
+
+	var contentSet, oldSet, newSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "content":
+			contentSet = true
+		case "old":
+			oldSet = true
+		case "new":
+			newSet = true
+		}
+	})
+
+	trimmedHeading := strings.TrimSpace(*heading)
+	hasHeading := trimmedHeading != ""
+	hasEdits := oldSet || newSet || *replaceAll
+	if hasHeading == hasEdits {
+		fmt.Fprintln(stderr, "specify either --heading (section mode) or --old/--new (edits mode)")
+		return 2
+	}
+
+	payload := map[string]any{}
+	if hasHeading {
+		sources := 0
+		if strings.TrimSpace(*filePath) != "" {
+			sources++
+		}
+		if contentSet {
+			sources++
+		}
+		if *fromStdin {
+			sources++
+		}
+		if sources > 1 {
+			fmt.Fprintln(stderr, "at most one of --file, --content, or --stdin may be specified with --heading")
+			return 2
+		}
+		var sectionContent string
+		switch {
+		case strings.TrimSpace(*filePath) != "":
+			b, err := os.ReadFile(*filePath)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			sectionContent = string(b)
+		case *fromStdin:
+			if stdin == nil {
+				fmt.Fprintln(stderr, "stdin is unavailable")
+				return 1
+			}
+			b, err := io.ReadAll(io.LimitReader(stdin, maxRemoteResponseSize))
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			sectionContent = string(b)
+		case contentSet:
+			sectionContent = *contentFlag
+		default:
+			fmt.Fprintln(stderr, "with --heading, provide --content, --file, or --stdin (pass --content \"\" to delete the section)")
+			return 2
+		}
+		payload["heading"] = trimmedHeading
+		payload["content"] = sectionContent
+	} else {
+		if !oldSet || *oldText == "" || !newSet {
+			fmt.Fprintln(stderr, "edits mode requires non-empty --old and --new")
+			return 2
+		}
+		payload["edits"] = []authorized.DocumentTextEdit{{
+			OldText:    *oldText,
+			NewText:    *newText,
+			ReplaceAll: *replaceAll,
+		}}
+	}
+	if strings.TrimSpace(*ifMatch) != "" {
+		payload["if_match"] = strings.TrimSpace(*ifMatch)
+	}
+
+	client, err := newRemoteClient(*endpoint, *token, defaultRemoteTimeout, true)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
+	defer cancel()
+	_, raw, err := client.do(ctx, http.MethodPatch, escapeDocURLPath(fs.Arg(0)), nil, "application/json", encoded, nil)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	var res authorized.PutDocumentResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		fmt.Fprintf(stderr, "decode response: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		return writeCLIJSON(stdout, stderr, res)
+	}
+	fmt.Fprintf(stdout, "patched %s etag=%s rev=%d\n", res.Path, res.ETag, res.CatalogRevision)
 	return 0
 }
 

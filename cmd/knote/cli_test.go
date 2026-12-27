@@ -1139,4 +1139,44 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 	if gcRun.DryRun || gcRun.OrphanBlobs != 1 || gcRun.DeletedBlobs != 1 || gcRun.ReclaimedBytes <= 0 {
 		t.Fatalf("unexpected gc run result: %+v", gcRun)
 	}
+
+	// 6. Test CLI `knote doc patch` in both --heading and --old/--new modes.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{
+		"doc", "patch", "eng/runbook.md",
+		"--endpoint", srv2.URL, "--token", aliceTok,
+		"--heading", "Runbook v2", "--content", "Patched section body via CLI.", "--json",
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote doc patch --heading failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var patchRes1 struct {
+		ETag string `json:"etag"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &patchRes1); err != nil || patchRes1.ETag == "" {
+		t.Fatalf("decode patch heading result %q: %v", stdout.String(), err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{
+		"doc", "patch", "eng/runbook.md",
+		"--endpoint", srv2.URL, "--token", aliceTok,
+		"--old", "Patched section body via CLI.", "--new", "Patched final body via CLI.",
+		"--if-match", patchRes1.ETag,
+	}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote doc patch --old/--new failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "patched eng/runbook.md") {
+		t.Fatalf("unexpected patch text output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"doc", "get", "eng/runbook.md", "--endpoint", srv2.URL, "--token", aliceTok}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote doc get after patch failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Patched final body via CLI.") {
+		t.Fatalf("patched content missing in doc get output:\n%s", stdout.String())
+	}
 }

@@ -129,6 +129,7 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 ./bin/knote doc list --prefix eng
 ./bin/knote doc get eng/architecture.md --heading "Overview"
 ./bin/knote doc put eng/notes.md --file ./notes.md
+./bin/knote doc patch eng/notes.md --heading "Overview" --content "更新后的章节内容。"
 ./bin/knote doc mv eng/notes.md eng/archive/notes.md
 ./bin/knote doc rm eng/archive/notes.md
 
@@ -151,6 +152,7 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `knote_list_documents` | 列出当前主体可见的目录与文档（`path_prefix`） | 否 |
 | `knote_read_document` | 读取已校验文档（全文、`heading` 或 `start_line`/`end_line`） | 否 |
 | `knote_put_document` | 创建或更新文档（支持 `if_match`、`create_only`） | 是 |
+| `knote_patch_document` | 局部增量编辑（按 `heading` 章节替换或 `edits` 精确片段替换，支持 `if_match` 与未变块向量复用） | 是 |
 | `knote_delete_document` | 删除文档（`if_match`）并自动清理其直接 ACL | 是 |
 | `knote_move_document` | 原子移动/重命名（要求源与目标均有 `can_edit`，自动迁移直接 ACL） | 是 |
 | `knote_get_permissions` | 查看 `organization`/`group`/`knowledge_base`/`folder`/`document` 直接授权 | 否 |
@@ -162,11 +164,13 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | :--- | :--- | :--- | :--- |
 | `/mcp` | `POST` | Bearer JWT | Streamable HTTP MCP JSON-RPC 2.0 |
 | `/v1/documents` | `GET` | Bearer JWT | 列出可见目录与文档（`?prefix=`） |
-| `/v1/documents/<path>` | `GET` / `PUT` / `DELETE` | Bearer JWT | 读取切片、写入（JSON 或 `text/markdown`、`If-Match`/`If-None-Match`）、删除 |
+| `/v1/documents/<path>` | `GET` / `PUT` / `PATCH` / `DELETE` | Bearer JWT | 读取切片、全量写入、局部增量编辑（`heading` / `edits`）、删除 |
 | `/v1/documents:move` | `POST` | Bearer JWT | 原子移动/重命名 |
 | `/v1/permissions` | `GET` / `POST` | Bearer JWT | 查询/变更直接 ReBAC 授权（`403` 防探测、`409` 最后一个组织管理员防自锁） |
 | `/v1/admin/refresh` | `POST` | `KNOTE_ADMIN_TOKEN` | 强制刷新作用域与缓存 Epoch（带审计） |
 | `/v1/admin/revoke` | `POST` | `KNOTE_ADMIN_TOKEN` | 按 `resource_ids` 或 `source_paths` 吊销/退休（带审计） |
+| `/v1/admin/reconcile` | `POST` | `KNOTE_ADMIN_TOKEN` | 从 `controlstore` 全量对账重放权威 Tuples 到 OpenFGA（`{"prune": bool}`） |
+| `/v1/admin/gc` | `POST` | `KNOTE_ADMIN_TOKEN` | 带安全宽限期的孤儿 Blob 回收（`{"dry_run": bool, "min_age_seconds": N}`） |
 | `/healthz` | `GET` | 公开 | 存活与作用域同步健康检查 |
 | `/metrics` | `GET` | 可选 `KNOTE_METRICS_TOKEN` | 封闭基数 Prometheus 指标（`0.0.4`） |
 
@@ -184,7 +188,7 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `--org` / `KNOTE_ORG_ID` | `default` | OpenFGA 组织标识 |
 | `--bootstrap-admin` / `KNOTE_BOOTSTRAP_ADMIN` | — | 幂等初始化 `organization#admin` + `member` |
 | `--read-only` / `KNOTE_READ_ONLY` | `false` | 隐藏并拒绝全部文档与权限写操作 |
-| `KNOTE_OPENFGA_ENDPOINT` / `STORE_ID` / `MODEL_ID` / `API_TOKEN` | 必填 | OpenFGA 1.1 连接参数 |
+| `KNOTE_OPENFGA_ENDPOINT` / `API_TOKEN` | 必填 | OpenFGA 1.1 地址与密钥（`STORE_ID`/`MODEL_ID` 可选，留空时按 `--openfga-store-name` 自动初始化） |
 | `KNOTE_MCP_JWT_SECRET` 或 `KNOTE_MCP_JWKS_URL` | HTTP 必填 | HS256 密钥或 OIDC/JWKS 地址（`RS256`/`ES256`） |
 | `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | 可选 OpenAI 兼容向量接口（写入时预计算 chunk 向量、查询时仅 Embed 问题） |
 | `KNOTE_CLUSTER_STATE_PATH` / `KNOTE_CLUSTER_REDIS_URL` | — | 可选多副本 HA 状态协调器与 Redis 分布式限流 |

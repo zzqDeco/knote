@@ -509,7 +509,7 @@ func normalizeMetricRoute(route string) string {
 
 func normalizeMetricMethod(method string) string {
 	switch method {
-	case "GET", "POST", "PUT", "DELETE":
+	case "GET", "POST", "PUT", "PATCH", "DELETE":
 		return method
 	default:
 		return "OTHER"
@@ -528,7 +528,7 @@ func normalizeMetricRPCMethod(method string) string {
 func normalizeMetricTool(tool string) string {
 	switch tool {
 	case "knote_retrieve_evidence", "knote_open_citation", "knote_scope_status",
-		"knote_list_documents", "knote_read_document", "knote_put_document", "knote_delete_document", "knote_move_document",
+		"knote_list_documents", "knote_read_document", "knote_put_document", "knote_patch_document", "knote_delete_document", "knote_move_document",
 		"knote_get_permissions", "knote_update_permissions":
 		return tool
 	default:

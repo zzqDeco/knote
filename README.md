@@ -129,6 +129,7 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 ./bin/knote doc list --prefix eng
 ./bin/knote doc get eng/architecture.md --heading "Overview"
 ./bin/knote doc put eng/notes.md --file ./notes.md
+./bin/knote doc patch eng/notes.md --heading "Overview" --content "Updated overview section."
 ./bin/knote doc mv eng/notes.md eng/archive/notes.md
 ./bin/knote doc rm eng/archive/notes.md
 
@@ -151,6 +152,7 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `knote_list_documents` | List authorized folders and documents (`path_prefix`) | No |
 | `knote_read_document` | Read a verified Markdown document (full, `heading`, or `start_line`/`end_line`) | No |
 | `knote_put_document` | Create or update a document (`if_match`, `create_only`) | Yes |
+| `knote_patch_document` | Incrementally patch a heading section (`heading` + `content`) or exact text snippets (`edits`) with `if_match` & chunk vector reuse | Yes |
 | `knote_delete_document` | Delete a document (`if_match`) and purge its direct ACL grants | Yes |
 | `knote_move_document` | Atomically move/rename a document (requires `can_edit` on both source & dest; migrates direct ACL grants) | Yes |
 | `knote_get_permissions` | Inspect direct ACL grants (`organization`, `group`, `knowledge_base`, `folder`, `document`) | No |
@@ -162,11 +164,13 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | :--- | :--- | :--- | :--- |
 | `/mcp` | `POST` | Bearer JWT | Streamable HTTP MCP JSON-RPC 2.0 |
 | `/v1/documents` | `GET` | Bearer JWT | List authorized folders/documents (`?prefix=`) |
-| `/v1/documents/<path>` | `GET` / `PUT` / `DELETE` | Bearer JWT | Read (`?heading=&start_line=&end_line=`), write (JSON or `text/markdown`, `If-Match`/`If-None-Match`), delete (`If-Match`) |
+| `/v1/documents/<path>` | `GET` / `PUT` / `PATCH` / `DELETE` | Bearer JWT | Read (`?heading=&start_line=&end_line=`), write (`If-Match`/`If-None-Match`), incremental patch (`heading` or `edits`), delete (`If-Match`) |
 | `/v1/documents:move` | `POST` | Bearer JWT | Atomic move/rename (`from_path`, `to_path`, `if_match`) |
 | `/v1/permissions` | `GET` / `POST` | Bearer JWT | Inspect/update direct ReBAC grants (`403` anti-oracle, `409` last org admin) |
 | `/v1/admin/refresh` | `POST` | `KNOTE_ADMIN_TOKEN` | Force scope refresh & cache epoch rotation (audited) |
 | `/v1/admin/revoke` | `POST` | `KNOTE_ADMIN_TOKEN` | Revoke/retire by `resource_ids` or `source_paths` (audited) |
+| `/v1/admin/reconcile` | `POST` | `KNOTE_ADMIN_TOKEN` | Replay authoritative controlstore tuples into OpenFGA (`{"prune": bool}`, audited) |
+| `/v1/admin/gc` | `POST` | `KNOTE_ADMIN_TOKEN` | Grace-window orphan blob GC (`{"dry_run": bool, "min_age_seconds": N}`, audited) |
 | `/healthz` | `GET` | Public | Liveness & scope sync status |
 | `/metrics` | `GET` | Optional `KNOTE_METRICS_TOKEN` | Closed-cardinality Prometheus exposition (`0.0.4`) |
 
@@ -184,7 +188,7 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `--org` / `KNOTE_ORG_ID` | `default` | OpenFGA organization identifier |
 | `--bootstrap-admin` / `KNOTE_BOOTSTRAP_ADMIN` | — | Idempotently grants initial `organization#admin` + `member` |
 | `--read-only` / `KNOTE_READ_ONLY` | `false` | Hides and rejects all document & permission mutations |
-| `KNOTE_OPENFGA_ENDPOINT` / `STORE_ID` / `MODEL_ID` / `API_TOKEN` | Required | OpenFGA 1.1 connection settings |
+| `KNOTE_OPENFGA_ENDPOINT` / `API_TOKEN` | Required | OpenFGA 1.1 endpoint & token (`STORE_ID`/`MODEL_ID` optional — auto-bootstrapped via `--openfga-store-name` when omitted) |
 | `KNOTE_MCP_JWT_SECRET` or `KNOTE_MCP_JWKS_URL` | Required (HTTP) | HS256 secret or OIDC/JWKS URL (`RS256`/`ES256`) |
 | `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | Optional OpenAI-compatible embeddings for write-time chunk vectors & query-time Vector RRF |
 | `KNOTE_CLUSTER_STATE_PATH` / `KNOTE_CLUSTER_REDIS_URL` | — | Optional multi-replica HA state coordinator & Redis distributed rate limiter |
