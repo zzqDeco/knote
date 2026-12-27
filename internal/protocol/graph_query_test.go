@@ -57,7 +57,6 @@ func TestGraphAllowlistsAreExplicitStableAndDefensive(t *testing.T) {
 	wantKinds := []GraphResourceKind{
 		GraphResourceChunk,
 		GraphResourceClaim,
-		GraphResourceDerivedArtifact,
 		GraphResourceDocument,
 		GraphResourceEntity,
 	}

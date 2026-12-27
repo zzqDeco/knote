@@ -330,7 +330,7 @@ func TestOnlineMCPDocumentCRUDAndImmediateCrossDocRetrieval(t *testing.T) {
 	aliceTok := h.signToken("alice")
 	bobTok := h.signToken("bob")
 
-	// 1. tools/list advertises 4 core + 5 document CRUD tools.
+	// 1. tools/list advertises 3 core + 5 document CRUD tools.
 	code, listResp := h.callMCP(aliceTok, "tools/list", nil)
 	if code != http.StatusOK {
 		t.Fatalf("tools/list HTTP=%d", code)
@@ -343,7 +343,6 @@ func TestOnlineMCPDocumentCRUDAndImmediateCrossDocRetrieval(t *testing.T) {
 	for _, want := range []string{
 		"knote_retrieve_evidence",
 		"knote_open_citation",
-		"knote_read_derived_artifact",
 		"knote_scope_status",
 		"knote_list_documents",
 		"knote_read_document",
@@ -548,14 +547,14 @@ func TestOnlineReadOnlyGatewayHidesAndRejectsWriteOperations(t *testing.T) {
 		t.Fatalf("seed PUT status = %d", resp.StatusCode)
 	}
 
-	// Read-only tools/list exposes 6 tools (no put/delete/move).
+	// Read-only tools/list exposes 5 tools (no put/delete/move).
 	code, listResp := ro.callMCP(aliceTok, "tools/list", nil)
 	if code != http.StatusOK {
 		t.Fatalf("ro tools/list HTTP=%d", code)
 	}
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 6 {
-		t.Fatalf("expected 6 tools in read-only mode, got %d: %+v", len(tools), tools)
+	if len(tools) != 5 {
+		t.Fatalf("expected 5 tools in read-only mode, got %d: %+v", len(tools), tools)
 	}
 	for _, raw := range tools {
 		name := raw.(map[string]any)["name"].(string)

@@ -621,7 +621,6 @@ func (s *Service) discoverAuthorizedResources(
 	resourceTypes := []protocol.ResourceType{
 		protocol.ResourceChunk,
 		protocol.ResourceClaim,
-		protocol.ResourceDerivedArtifact,
 		protocol.ResourceDocument,
 		protocol.ResourceEntity,
 	}
@@ -1589,11 +1588,7 @@ func validateLoadedItem(authorization protocol.AuthorizationContext, item protoc
 	if protocol.NewContentDigest(item.Content) != item.Resource.ContentDigest {
 		return fmt.Errorf("resource %s content does not match its handle", item.Resource.ResourceID)
 	}
-	mode := item.Derivation
-	if item.Resource.Type == protocol.ResourceDerivedArtifact && mode == "" {
-		mode = protocol.DerivationAllRequired
-	}
-	if err := protocol.ValidateProvenance(mode, item.Supports); err != nil {
+	if err := protocol.ValidateProvenance(item.Derivation, item.Supports); err != nil {
 		return err
 	}
 	for _, support := range item.Supports {

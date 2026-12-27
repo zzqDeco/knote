@@ -164,16 +164,16 @@ func TestOnlinePermissionsMCPHTTPMultiReplicaRevocationAndAntiLockout(t *testing
 	aliceTok := replicaA.signToken("alice")
 	bobTok := replicaB.signToken("bob")
 
-	// 1. tools/list advertises 11 tools on writable gateway and 7 tools on read-only gateway.
+	// 1. tools/list advertises 10 tools on writable gateway and 6 tools on read-only gateway.
 	_, listA := replicaA.callMCP(rootTok, "tools/list", nil)
 	toolsA := listA["result"].(map[string]any)["tools"].([]any)
-	if len(toolsA) != 11 {
-		t.Fatalf("expected 11 MCP tools on writable gateway, got %d", len(toolsA))
+	if len(toolsA) != 10 {
+		t.Fatalf("expected 10 MCP tools on writable gateway, got %d", len(toolsA))
 	}
 	_, listRO := roReplica.callMCP(rootTok, "tools/list", nil)
 	toolsRO := listRO["result"].(map[string]any)["tools"].([]any)
-	if len(toolsRO) != 7 {
-		t.Fatalf("expected 7 MCP tools on read-only gateway, got %d", len(toolsRO))
+	if len(toolsRO) != 6 {
+		t.Fatalf("expected 6 MCP tools on read-only gateway, got %d", len(toolsRO))
 	}
 
 	// 2. Seed a doc under eng/ and warm bob's QueryCache on replicaB.

@@ -98,11 +98,10 @@ func (d ContentDigest) Validate() error {
 type ResourceType string
 
 const (
-	ResourceDocument        ResourceType = "document"
-	ResourceChunk           ResourceType = "chunk"
-	ResourceEntity          ResourceType = "entity"
-	ResourceClaim           ResourceType = "claim"
-	ResourceDerivedArtifact ResourceType = "derived_artifact"
+	ResourceDocument ResourceType = "document"
+	ResourceChunk    ResourceType = "chunk"
+	ResourceEntity   ResourceType = "entity"
+	ResourceClaim    ResourceType = "claim"
 )
 
 func NewStableResourceID(tenantID, knowledgeBaseID string, resourceType ResourceType, sourceKey string) (ResourceID, error) {
@@ -117,7 +116,7 @@ func NewStableResourceID(tenantID, knowledgeBaseID string, resourceType Resource
 		}
 	}
 	switch resourceType {
-	case ResourceDocument, ResourceChunk, ResourceEntity, ResourceClaim, ResourceDerivedArtifact:
+	case ResourceDocument, ResourceChunk, ResourceEntity, ResourceClaim:
 	default:
 		return "", fmt.Errorf("unsupported resource type %q", resourceType)
 	}
@@ -203,7 +202,7 @@ func (h ResourceHandle) Validate() error {
 		}
 	}
 	switch h.Type {
-	case ResourceDocument, ResourceChunk, ResourceEntity, ResourceClaim, ResourceDerivedArtifact:
+	case ResourceDocument, ResourceChunk, ResourceEntity, ResourceClaim:
 	default:
 		return fmt.Errorf("unsupported resource type %q", h.Type)
 	}
@@ -676,11 +675,7 @@ func validateEvidenceItemForPackage(
 	if NewContentDigest(item.Content) != item.Resource.ContentDigest {
 		return fmt.Errorf("evidence resource %s content does not match the authorized resource handle", item.Resource.ResourceID)
 	}
-	derivation := item.Derivation
-	if item.Resource.Type == ResourceDerivedArtifact && derivation == "" {
-		derivation = DerivationAllRequired
-	}
-	if err := ValidateProvenance(derivation, item.Supports); err != nil {
+	if err := ValidateProvenance(item.Derivation, item.Supports); err != nil {
 		return err
 	}
 	for _, support := range item.Supports {

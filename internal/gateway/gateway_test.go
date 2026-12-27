@@ -46,7 +46,6 @@ type gatewayTestHarness struct {
 	mcpHandler  *gateway.MCPHandler
 	docAliceID  protocol.ResourceID
 	docSharedID protocol.ResourceID
-	derivedRes  protocol.ResourceHandle
 }
 
 func (h *gatewayTestHarness) upsertDoc(path, content string) controlstore.MutationResult {
@@ -144,26 +143,6 @@ func newGatewayTestHarness(t *testing.T) *gatewayTestHarness {
 		if n == 0 {
 			break
 		}
-	}
-
-	wm, err := control.CurrentWatermark(ctx, scopeCfg.TenantID, scopeCfg.KnowledgeBaseID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	artID, err := protocol.NewStableResourceID(scopeCfg.TenantID, scopeCfg.KnowledgeBaseID, protocol.ResourceDerivedArtifact, "summary/test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.derivedRes = protocol.ResourceHandle{
-		ResourceID: artID, Type: protocol.ResourceDerivedArtifact,
-		TenantID: scopeCfg.TenantID, KnowledgeBaseID: scopeCfg.KnowledgeBaseID,
-		AuthorizationID: "artifact:" + string(artID), AuthorizationResourceID: artID,
-		ContentDigest: protocol.NewContentDigest("summary"),
-		Versions: protocol.ResourceVersions{
-			Source: "src_1", Content: "content_1", ACL: wm.ACLWatermark(),
-			Index: wm.ProjectionVersion(), Graph: wm.ProjectionVersion(), Projection: wm.ProjectionVersion(),
-		},
-		ServingState: protocol.ServingActive,
 	}
 
 	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
@@ -430,7 +409,7 @@ func TestGatewayRejectsSmuggledPrincipalInToolArguments(t *testing.T) {
 	}
 }
 
-func TestGatewayMultiUserConcurrencyCitationAndDerivedArtifactIsolation(t *testing.T) {
+func TestGatewayMultiUserConcurrencyAndCitationIsolation(t *testing.T) {
 	h := newGatewayTestHarness(t)
 	aliceToken := h.signToken("alice", "wm_alice")
 	bobToken := h.signToken("bob", "wm_bob")
@@ -516,24 +495,6 @@ func TestGatewayMultiUserConcurrencyCitationAndDerivedArtifactIsolation(t *testi
 	bobErrText := bobOpenRes["content"].([]any)[0].(map[string]any)["text"].(string)
 	if bobErrText != authorized.ErrCitationUnavailable.Error() {
 		t.Fatalf("bob citation error = %q, want anti-oracle %q", bobErrText, authorized.ErrCitationUnavailable.Error())
-	}
-
-	// Derived artifact read without a configured DerivedArtifactLoader fails closed cleanly.
-	aliceArtifactRes, rpcErr := h.callTool(aliceToken, "knote_read_derived_artifact", map[string]any{
-		"resource": h.derivedRes,
-	})
-	if rpcErr != nil || aliceArtifactRes["isError"] != true {
-		t.Fatalf("read_derived_artifact without loader should fail closed: res=%+v err=%+v", aliceArtifactRes, rpcErr)
-	}
-	bobArtifactRes, rpcErr := h.callTool(bobToken, "knote_read_derived_artifact", map[string]any{
-		"resource": h.derivedRes,
-	})
-	if rpcErr != nil || bobArtifactRes["isError"] != true {
-		t.Fatalf("bob read_derived_artifact should fail closed: res=%+v err=%+v", bobArtifactRes, rpcErr)
-	}
-	bobArtErr := bobArtifactRes["content"].([]any)[0].(map[string]any)["text"].(string)
-	if bobArtErr != authorized.ErrProtectedContentUnavailable.Error() {
-		t.Fatalf("bob derived artifact error = %q, want %q", bobArtErr, authorized.ErrProtectedContentUnavailable.Error())
 	}
 }
 
@@ -708,8 +669,8 @@ func TestGatewayStdioMCPProtocolFlow(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResp.Result.Tools) != 4 {
-		t.Fatalf("expected 4 MCP tools, got %+v", listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 3 {
+		t.Fatalf("expected 3 MCP tools, got %+v", listResp.Result.Tools)
 	}
 
 	var retrieveResp struct {
@@ -988,7 +949,7 @@ func TestGatewayAdminRevokeBySourcePathsAndFolderPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !revRes.Retired || revRes.RevokedCount < 4 {
-		t.Fatalf("expected expanded revocation count >= 4 (doc+chunk+entities+claim/derived), got %+v", revRes)
+		t.Fatalf("expected expanded revocation count >= 4 (doc+chunk+entities+claim), got %+v", revRes)
 	}
 
 	// Alice can no longer retrieve alice-only.md even though OpenFGA tuple still exists,

@@ -97,13 +97,13 @@ func (r DiscoverRequest) Validate() error {
 			return fmt.Errorf("after_resource_id: %w", err)
 		}
 	}
-	if len(r.ResourceTypes) == 0 || len(r.ResourceTypes) > 5 {
-		return fmt.Errorf("resource_types must contain between 1 and 5 values")
+	if len(r.ResourceTypes) == 0 || len(r.ResourceTypes) > 4 {
+		return fmt.Errorf("resource_types must contain between 1 and 4 values")
 	}
 	for index, resourceType := range r.ResourceTypes {
 		switch resourceType {
 		case protocol.ResourceDocument, protocol.ResourceChunk, protocol.ResourceEntity,
-			protocol.ResourceClaim, protocol.ResourceDerivedArtifact:
+			protocol.ResourceClaim:
 		default:
 			return fmt.Errorf("resource_types[%d] is unsupported", index)
 		}

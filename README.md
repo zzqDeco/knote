@@ -149,7 +149,6 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | :--- | :--- | :---: |
 | `knote_retrieve_evidence` | Pre-authorized, digest-verified Evidence-First retrieval (`query`, `top_k`, `path_prefix`, `include_paths`) | No |
 | `knote_open_citation` | Re-verify and open a cited item under live OpenFGA permissions | No |
-| `knote_read_derived_artifact` | Authorize and read derived artifacts when all source boundaries allow | No |
 | `knote_scope_status` | Content-free scope and epoch metadata | No |
 | `knote_list_documents` | List authorized folders and documents (`path_prefix`) | No |
 | `knote_read_document` | Read a verified Markdown document (full, `heading`, or `start_line`/`end_line`) | No |

@@ -87,17 +87,15 @@ func isSupportedClaimPredicateKey(key ClaimPredicateKey) bool {
 type GraphResourceKind string
 
 const (
-	GraphResourceChunk           GraphResourceKind = "chunk"
-	GraphResourceClaim           GraphResourceKind = "claim"
-	GraphResourceDerivedArtifact GraphResourceKind = "derived_artifact"
-	GraphResourceDocument        GraphResourceKind = "document"
-	GraphResourceEntity          GraphResourceKind = "entity"
+	GraphResourceChunk    GraphResourceKind = "chunk"
+	GraphResourceClaim    GraphResourceKind = "claim"
+	GraphResourceDocument GraphResourceKind = "document"
+	GraphResourceEntity   GraphResourceKind = "entity"
 )
 
 var supportedGraphResourceKinds = []GraphResourceKind{
 	GraphResourceChunk,
 	GraphResourceClaim,
-	GraphResourceDerivedArtifact,
 	GraphResourceDocument,
 	GraphResourceEntity,
 }
@@ -110,7 +108,6 @@ func isSupportedGraphResourceKind(kind GraphResourceKind) bool {
 	switch kind {
 	case GraphResourceChunk,
 		GraphResourceClaim,
-		GraphResourceDerivedArtifact,
 		GraphResourceDocument,
 		GraphResourceEntity:
 		return true
