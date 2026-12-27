@@ -40,6 +40,89 @@ func registerDocumentRoutes(
 		writeJSONResponse(w, http.StatusOK, res)
 	}))
 
+	mux.HandleFunc("/v1/documents:revisions", observeRoute("/v1/documents:revisions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		claims, release, ok := guard(w, r, "/v1/documents:revisions")
+		if !ok {
+			return
+		}
+		defer release()
+
+		q := r.URL.Query()
+		docPath := strings.TrimSpace(q.Get("path"))
+		if docPath == "" {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		limit, err := parseOptionalPositiveInt(q.Get("limit"))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		res, err := cfg.Documents.ListRevisions(r.Context(), claims.PrincipalID, docPath, limit)
+		if err != nil {
+			writeDocumentReadError(w, err)
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/v1/documents:restore", observeRoute("/v1/documents:restore", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		claims, release, ok := guard(w, r, "/v1/documents:restore")
+		if !ok {
+			return
+		}
+		defer release()
+
+		if cfg.ReadOnly {
+			writeJSONError(w, http.StatusForbidden, "read_only")
+			return
+		}
+		if !isJSONContentType(r.Header.Get("Content-Type")) {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+			return
+		}
+		body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
+		if status != 0 {
+			writeJSONError(w, status, errMsg)
+			return
+		}
+		var req struct {
+			Path     string `json:"path"`
+			Revision int64  `json:"revision"`
+			IfMatch  string `json:"if_match,omitempty"`
+		}
+		if err := decodeStrictJSON(body, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		ifMatch := strings.TrimSpace(req.IfMatch)
+		if ifMatch == "" {
+			ifMatch = parseIfMatchHeader(r.Header.Get("If-Match"))
+		}
+		res, err := cfg.Documents.RestoreDocument(r.Context(), claims.PrincipalID, authorized.RestoreDocumentRequest{
+			Path:        req.Path,
+			Revision:    req.Revision,
+			IfMatchETag: ifMatch,
+		})
+		if err != nil {
+			writeDocumentWriteError(w, err)
+			return
+		}
+		_ = cfg.Scope.SyncNow(r.Context())
+		w.Header().Set("ETag", res.ETag)
+		writeJSONResponse(w, http.StatusOK, res)
+	}))
+
 	mux.HandleFunc("/v1/documents:move", observeRoute("/v1/documents:move", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -130,6 +213,11 @@ func handleHTTPGetDocument(
 ) {
 	q := r.URL.Query()
 	heading := q.Get("heading")
+	revision, err := parseOptionalPositiveInt64(q.Get("revision"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
 	startLine, err := parseOptionalPositiveInt(q.Get("start_line"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request")
@@ -142,6 +230,7 @@ func handleHTTPGetDocument(
 	}
 	res, err := cfg.Documents.ReadDocument(r.Context(), claims.PrincipalID, authorized.ReadDocumentRequest{
 		Path:      docPath,
+		Revision:  revision,
 		Heading:   heading,
 		StartLine: startLine,
 		EndLine:   endLine,
@@ -337,6 +426,18 @@ func parseOptionalPositiveInt(raw string) (int, error) {
 		return 0, nil
 	}
 	v, err := strconv.Atoi(trimmed)
+	if err != nil || v <= 0 {
+		return 0, errors.New("expected positive integer")
+	}
+	return v, nil
+}
+
+func parseOptionalPositiveInt64(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(trimmed, 10, 64)
 	if err != nil || v <= 0 {
 		return 0, errors.New("expected positive integer")
 	}

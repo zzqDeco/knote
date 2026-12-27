@@ -149,9 +149,21 @@ type listDocumentsArgs struct {
 
 type readDocumentArgs struct {
 	Path      string `json:"path"`
+	Revision  int64  `json:"revision,omitempty"`
 	Heading   string `json:"heading,omitempty"`
 	StartLine int    `json:"start_line,omitempty"`
 	EndLine   int    `json:"end_line,omitempty"`
+}
+
+type listRevisionsArgs struct {
+	Path  string `json:"path"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+type restoreDocumentArgs struct {
+	Path     string `json:"path"`
+	Revision int64  `json:"revision"`
+	IfMatch  string `json:"if_match,omitempty"`
 }
 
 type putDocumentArgs struct {
@@ -441,6 +453,33 @@ func (h *MCPHandler) handleToolCall(
 		}
 		return recordResult(params.Name, h.callReadDocument(ctx, claims, args)), nil
 
+	case "knote_list_revisions":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		var args listRevisionsArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_list_revisions arguments"}
+		}
+		return recordResult(params.Name, h.callListRevisions(ctx, claims, args)), nil
+
+	case "knote_restore_document":
+		if h.documents == nil {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "unknown tool"}
+		}
+		if h.readOnly {
+			return recordResult(params.Name, mcpToolError(authorized.ErrReadOnlyInstance.Error())), nil
+		}
+		var args restoreDocumentArgs
+		if err := decodeStrictJSON(params.Arguments, &args); err != nil || strings.TrimSpace(args.Path) == "" || args.Revision <= 0 {
+			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
+			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_restore_document arguments"}
+		}
+		return recordResult(params.Name, h.callRestoreDocument(ctx, claims, args)), nil
+
 	case "knote_put_document":
 		if h.documents == nil {
 			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
@@ -617,6 +656,7 @@ func (h *MCPHandler) callReadDocument(ctx context.Context, claims PrincipalClaim
 	}
 	res, err := h.documents.ReadDocument(ctx, claims.PrincipalID, authorized.ReadDocumentRequest{
 		Path:      args.Path,
+		Revision:  args.Revision,
 		Heading:   args.Heading,
 		StartLine: args.StartLine,
 		EndLine:   args.EndLine,
@@ -624,6 +664,33 @@ func (h *MCPHandler) callReadDocument(ctx context.Context, claims PrincipalClaim
 	if err != nil {
 		return mcpDocumentError(err)
 	}
+	return mcpToolSuccess(res)
+}
+
+func (h *MCPHandler) callListRevisions(ctx context.Context, claims PrincipalClaims, args listRevisionsArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.ListRevisions(ctx, claims.PrincipalID, args.Path, args.Limit)
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	return mcpToolSuccess(res)
+}
+
+func (h *MCPHandler) callRestoreDocument(ctx context.Context, claims PrincipalClaims, args restoreDocumentArgs) mcpCallToolResult {
+	if err := claims.Validate(); err != nil {
+		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
+	}
+	res, err := h.documents.RestoreDocument(ctx, claims.PrincipalID, authorized.RestoreDocumentRequest{
+		Path:        args.Path,
+		Revision:    args.Revision,
+		IfMatchETag: args.IfMatch,
+	})
+	if err != nil {
+		return mcpDocumentError(err)
+	}
+	_ = h.scope.SyncNow(ctx)
 	return mcpToolSuccess(res)
 }
 
@@ -782,6 +849,30 @@ func (h *MCPHandler) toolDefinitions() []mcpToolDefinition {
 							"type":    "integer",
 							"minimum": 1,
 						},
+						"revision": map[string]any{
+							"type":    "integer",
+							"minimum": 1,
+						},
+					},
+					"required": []string{"path"},
+				},
+			},
+			mcpToolDefinition{
+				Name:        "knote_list_revisions",
+				Description: "List retained historical revision snapshots for an active document newest-first when authorized with can_view.",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"path": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+						"limit": map[string]any{
+							"type":    "integer",
+							"minimum": 1,
+							"maximum": 50,
+						},
 					},
 					"required": []string{"path"},
 				},
@@ -789,6 +880,28 @@ func (h *MCPHandler) toolDefinitions() []mcpToolDefinition {
 		)
 		if !h.readOnly {
 			defs = append(defs,
+				mcpToolDefinition{
+					Name:        "knote_restore_document",
+					Description: "Restore an active document to a retained historical revision as a new forward revision when authorized with can_edit and optional optimistic concurrency (if_match).",
+					InputSchema: map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"path": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+							},
+							"revision": map[string]any{
+								"type":    "integer",
+								"minimum": 1,
+							},
+							"if_match": map[string]any{
+								"type": "string",
+							},
+						},
+						"required": []string{"path", "revision"},
+					},
+				},
 				mcpToolDefinition{
 					Name:        "knote_put_document",
 					Description: "Create or update a Markdown document under the authenticated principal's can_edit permissions with optional optimistic concurrency (if_match / create_only).",

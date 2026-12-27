@@ -854,6 +854,12 @@ func planUpsertDocumentPostgresTx(
 		CreatedAt:      now.UTC(),
 	}
 
+	revOp := "create"
+	if existingActive {
+		revOp = "update"
+	}
+	revRec := newDocumentRevisionRecord(docRec, newRev, revOp, now)
+
 	return plannedMutation{
 		Watermark:            wm,
 		Document:             cloneDocumentRecord(docRec),
@@ -861,6 +867,7 @@ func planUpsertDocumentPostgresTx(
 		UpsertedDocs:         []DocumentRecord{cloneDocumentRecord(docRec)},
 		CrossClaimOnlyDocs:   crossClaimOnlyDocs,
 		UpsertedRawLinks:     map[protocol.ResourceID][]markdown.RawLink{docID: append([]markdown.RawLink(nil), rawLinks...)},
+		RevisionRecord:       &revRec,
 		Changelog:            &entry,
 		Revocation:           revEvent,
 		TupleWrites:          writes,
@@ -1012,6 +1019,7 @@ func planDeleteDocumentPostgresTx(
 		CrossClaimOnlyDocs:   crossClaimOnlyDocs,
 		DeletedDocIDs:        []protocol.ResourceID{docID},
 		ACLRemoved:           aclRemoved,
+		RevisionDeleteDocID:  docID,
 		Changelog:            &entry,
 		Revocation:           &revEvent,
 		TupleWrites:          writes,
@@ -1250,6 +1258,8 @@ func planMoveDocumentPostgresTx(
 		CreatedAt:      now.UTC(),
 	}
 
+	moveRevRec := newDocumentRevisionRecord(toDoc, newRev, "move", now)
+
 	return plannedMutation{
 		Watermark:            wm,
 		Document:             cloneDocumentRecord(toDoc),
@@ -1260,6 +1270,9 @@ func planMoveDocumentPostgresTx(
 		DeletedDocIDs:        []protocol.ResourceID{fromDocID},
 		ACLAdded:             aclAdded,
 		ACLRemoved:           aclRemoved,
+		RevisionRecord:       &moveRevRec,
+		RevisionMigrateFrom:  fromDocID,
+		RevisionMigrateTo:    toDocID,
 		Changelog:            &entry,
 		Revocation:           &revEvent,
 		TupleWrites:          writes,

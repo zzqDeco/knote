@@ -154,6 +154,26 @@ type DocumentRecord struct {
 	UpdatedAt         time.Time                            `json:"updated_at"`
 }
 
+// DefaultMaxDocumentRevisions bounds retained historical snapshots per document
+// so CAS blob storage remains bounded while still protecting recent edits for rollback.
+const DefaultMaxDocumentRevisions = 50
+
+// DocumentRevisionRecord captures one immutable point-in-time snapshot of a
+// managed document backed by its SHA-256 CAS blob in objectstore.
+type DocumentRevisionRecord struct {
+	Revision      int64                  `json:"revision"`
+	DocID         protocol.ResourceID    `json:"doc_id"`
+	SourceKey     string                 `json:"source_key"`
+	DisplayPath   string                 `json:"display_path"`
+	Title         string                 `json:"title"`
+	ContentDigest protocol.ContentDigest `json:"content_digest"`
+	SizeBytes     int64                  `json:"size_bytes"`
+	ETag          string                 `json:"etag"`
+	Operation     string                 `json:"operation"` // "create", "update", "move"
+	UpdatedBy     string                 `json:"updated_by,omitempty"`
+	CreatedAt     time.Time              `json:"created_at"`
+}
+
 // UpsertDocumentRequest describes a single-document create or update mutation.
 type UpsertDocumentRequest struct {
 	Scope          Scope
@@ -238,6 +258,8 @@ type Store interface {
 	GetDocumentByID(ctx context.Context, tenantID, kbID string, docID protocol.ResourceID) (DocumentRecord, error)
 	ListDocuments(ctx context.Context, tenantID, kbID, pathPrefix string) ([]DocumentRecord, error)
 	ListFolders(ctx context.Context, tenantID, kbID, pathPrefix string) ([]FolderRecord, error)
+	ListDocumentRevisions(ctx context.Context, tenantID, kbID, rawPath string, limit int) ([]DocumentRevisionRecord, error)
+	GetDocumentRevision(ctx context.Context, tenantID, kbID, rawPath string, revision int64) (DocumentRevisionRecord, error)
 
 	LoadCatalogSnapshot(ctx context.Context, tenantID, kbID string) (Watermark, []DocumentRecord, error)
 	LoadCatalogDelta(ctx context.Context, tenantID, kbID string, afterRevision int64) (ChangelogDelta, error)

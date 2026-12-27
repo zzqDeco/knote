@@ -58,15 +58,30 @@ func TestBlobGarbageCollectorGraceWindowDryRunReadOnlyAndMultiKB(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Create and delete a doc in kbA so its blob becomes a genuine orphan.
+	bodyDel := "# Deleted Doc\n\nEligible for GC after grace window.\n"
+	infoDel, err := objectstore.PutBytes(ctx, objects, objectstore.NamespaceBlobs, []byte(bodyDel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+		Scope: scopeA, Path: "eng/deleted.md", RawMarkdown: bodyDel, ContentDigest: infoDel.Digest, UpdatedBy: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.DeleteDocument(ctx, scopeA, "eng/deleted.md", "", "alice"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Write one recent unreferenced blob (simulating in-flight PutDocument).
 	recentInfo, err := objectstore.PutBytes(ctx, objects, objectstore.NamespaceBlobs, []byte("# Recent In-Flight\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Backdate infoA1, infoA2, infoB mtimes by 2 hours while leaving recentInfo fresh.
+	// Backdate infoA1 (retained historical revision), infoA2, infoB, and infoDel mtimes by 2 hours while leaving recentInfo fresh.
 	oldTime := time.Now().UTC().Add(-2 * time.Hour)
-	for _, info := range []objectstore.BlobInfo{infoA1, infoA2, infoB} {
+	for _, info := range []objectstore.BlobInfo{infoA1, infoA2, infoB, infoDel} {
 		hexPart, err := objectstore.ParseDigestHex(info.Digest)
 		if err != nil {
 			t.Fatal(err)
@@ -89,11 +104,11 @@ func TestBlobGarbageCollectorGraceWindowDryRunReadOnlyAndMultiKB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run GC: %v", err)
 	}
-	if dryRes.ScannedBlobs != 4 || dryRes.ProtectedRecentBlobs != 1 || dryRes.OrphanBlobs != 1 || dryRes.DeletedBlobs != 0 {
+	if dryRes.ScannedBlobs != 5 || dryRes.ProtectedRecentBlobs != 1 || dryRes.OrphanBlobs != 1 || dryRes.DeletedBlobs != 0 {
 		t.Fatalf("unexpected dry-run GC result: %+v", dryRes)
 	}
 
-	// Writable sweep deletes ONLY old orphan infoA1; active infoA2, multi-KB infoB, and recentInfo remain intact.
+	// Writable sweep deletes ONLY old orphan infoDel; historical revision infoA1, active infoA2, multi-KB infoB, and recentInfo remain intact.
 	gc, err := NewBlobGarbageCollector(control, objects, false)
 	if err != nil {
 		t.Fatal(err)
@@ -102,13 +117,13 @@ func TestBlobGarbageCollectorGraceWindowDryRunReadOnlyAndMultiKB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GC collect: %v", err)
 	}
-	if res.OrphanBlobs != 1 || res.DeletedBlobs != 1 || res.ReclaimedBytes != infoA1.Size || res.ProtectedRecentBlobs != 1 {
+	if res.OrphanBlobs != 1 || res.DeletedBlobs != 1 || res.ReclaimedBytes != infoDel.Size || res.ProtectedRecentBlobs != 1 {
 		t.Fatalf("unexpected GC result: %+v", res)
 	}
-	if _, err := objects.HeadBlob(ctx, objectstore.NamespaceBlobs, infoA1.Digest); !errors.Is(err, objectstore.ErrNotFound) {
-		t.Fatalf("superseded orphan infoA1 should be deleted, got err=%v", err)
+	if _, err := objects.HeadBlob(ctx, objectstore.NamespaceBlobs, infoDel.Digest); !errors.Is(err, objectstore.ErrNotFound) {
+		t.Fatalf("deleted doc orphan infoDel should be deleted, got err=%v", err)
 	}
-	for _, keep := range []objectstore.BlobInfo{infoA2, infoB, recentInfo} {
+	for _, keep := range []objectstore.BlobInfo{infoA1, infoA2, infoB, recentInfo} {
 		if _, err := objects.HeadBlob(ctx, objectstore.NamespaceBlobs, keep.Digest); err != nil {
 			t.Fatalf("blob %s must be preserved, got err=%v", keep.Digest, err)
 		}

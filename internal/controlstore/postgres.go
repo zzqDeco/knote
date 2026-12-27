@@ -97,6 +97,23 @@ CREATE TABLE IF NOT EXISTS knote_document_links (
     PRIMARY KEY (tenant_id, kb_id, source_doc_id, chunk_ordinal, predicate, raw_target)
 );
 
+CREATE TABLE IF NOT EXISTS knote_document_revisions (
+    tenant_id TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    revision BIGINT NOT NULL,
+    source_key TEXT NOT NULL,
+    display_path TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    etag TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, kb_id, doc_id, revision)
+);
+
 CREATE TABLE IF NOT EXISTS knote_acl_grants (
     tenant_id TEXT NOT NULL,
     kb_id TEXT NOT NULL,
@@ -150,6 +167,7 @@ CREATE INDEX IF NOT EXISTS idx_knote_chunks_kb_doc ON knote_document_chunks (ten
 CREATE INDEX IF NOT EXISTS idx_knote_links_kb_doc ON knote_document_links (tenant_id, kb_id, source_doc_id);
 CREATE INDEX IF NOT EXISTS idx_knote_links_kb_target_key ON knote_document_links (tenant_id, kb_id, target_key);
 CREATE INDEX IF NOT EXISTS idx_knote_acl_kb_obj ON knote_acl_grants (tenant_id, kb_id, object_ref);
+CREATE INDEX IF NOT EXISTS idx_knote_doc_revisions_kb_doc_rev ON knote_document_revisions (tenant_id, kb_id, doc_id, revision DESC);
 `
 
 // PostgresStore implements Store on PostgreSQL via pure-Go pgxpool (CGO_ENABLED=0),
@@ -646,6 +664,64 @@ ON CONFLICT (tenant_id, kb_id, object_ref, relation, subject_ref) DO UPDATE SET
     granted_at = EXCLUDED.granted_at
 `, tenantID, kbID, add.ObjectRef, add.Relation, add.SubjectRef, add.GrantedBy, add.GrantedAt); err != nil {
 			return 0, fmt.Errorf("controlstore: upsert acl grant: %w", err)
+		}
+	}
+
+	if plan.RevisionDeleteDocID != "" {
+		if _, err := tx.Exec(ctx, `
+DELETE FROM knote_document_revisions
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3
+`, tenantID, kbID, string(plan.RevisionDeleteDocID)); err != nil {
+			return 0, fmt.Errorf("controlstore: delete document revisions: %w", err)
+		}
+	}
+	if plan.RevisionMigrateFrom != "" && plan.RevisionMigrateTo != "" {
+		if _, err := tx.Exec(ctx, `
+DELETE FROM knote_document_revisions
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3
+`, tenantID, kbID, string(plan.RevisionMigrateTo)); err != nil {
+			return 0, fmt.Errorf("controlstore: clear destination document revisions: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+UPDATE knote_document_revisions
+SET doc_id = $4
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3
+`, tenantID, kbID, string(plan.RevisionMigrateFrom), string(plan.RevisionMigrateTo)); err != nil {
+			return 0, fmt.Errorf("controlstore: migrate document revisions: %w", err)
+		}
+	}
+	if plan.RevisionRecord != nil {
+		rec := *plan.RevisionRecord
+		if _, err := tx.Exec(ctx, `
+INSERT INTO knote_document_revisions (
+    tenant_id, kb_id, doc_id, revision, source_key, display_path, title,
+    content_digest, size_bytes, etag, operation, updated_by, created_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+ON CONFLICT (tenant_id, kb_id, doc_id, revision) DO UPDATE SET
+    source_key = EXCLUDED.source_key,
+    display_path = EXCLUDED.display_path,
+    title = EXCLUDED.title,
+    content_digest = EXCLUDED.content_digest,
+    size_bytes = EXCLUDED.size_bytes,
+    etag = EXCLUDED.etag,
+    operation = EXCLUDED.operation,
+    updated_by = EXCLUDED.updated_by,
+    created_at = EXCLUDED.created_at
+`, tenantID, kbID, string(rec.DocID), rec.Revision, rec.SourceKey, rec.DisplayPath, rec.Title,
+			string(rec.ContentDigest), rec.SizeBytes, rec.ETag, rec.Operation, rec.UpdatedBy, rec.CreatedAt); err != nil {
+			return 0, fmt.Errorf("controlstore: insert document revision: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+DELETE FROM knote_document_revisions
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3
+  AND revision NOT IN (
+      SELECT revision FROM knote_document_revisions
+      WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3
+      ORDER BY revision DESC
+      LIMIT $4
+  )
+`, tenantID, kbID, string(rec.DocID), DefaultMaxDocumentRevisions); err != nil {
+			return 0, fmt.Errorf("controlstore: prune document revisions: %w", err)
 		}
 	}
 
@@ -1638,14 +1714,117 @@ WHERE tenant_id = $1 AND kb_id = $2
 	return authoritativeTuplesFromState(st)
 }
 
+func (s *PostgresStore) ListDocumentRevisions(ctx context.Context, tenantID, kbID, rawPath string, limit int) ([]DocumentRevisionRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	sourceKey, displayPath, _, err := NormalizeDocumentPath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	docID, err := protocol.NewStableResourceID(tenantID, kbID, protocol.ResourceDocument, sourceKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if limit <= 0 || limit > DefaultMaxDocumentRevisions {
+		limit = DefaultMaxDocumentRevisions
+	}
+	var exists int
+	if err := s.pool.QueryRow(ctx, `
+SELECT 1 FROM knote_documents
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3 AND state = 'active'
+`, tenantID, kbID, string(docID)).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("%w: document %q", ErrNotFound, displayPath)
+		}
+		return nil, fmt.Errorf("controlstore: lookup active document for revisions: %w", err)
+	}
+	rows, err := s.pool.Query(ctx, `
+SELECT revision, doc_id, source_key, display_path, title, content_digest,
+       size_bytes, etag, operation, updated_by, created_at
+FROM knote_document_revisions
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3
+ORDER BY revision DESC
+LIMIT $4
+`, tenantID, kbID, string(docID), limit)
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: query document revisions: %w", err)
+	}
+	defer rows.Close()
+	out := make([]DocumentRevisionRecord, 0)
+	for rows.Next() {
+		var r DocumentRevisionRecord
+		var docIDStr, digestStr string
+		if err := rows.Scan(&r.Revision, &docIDStr, &r.SourceKey, &r.DisplayPath, &r.Title,
+			&digestStr, &r.SizeBytes, &r.ETag, &r.Operation, &r.UpdatedBy, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("controlstore: scan document revision: %w", err)
+		}
+		r.DocID = protocol.ResourceID(docIDStr)
+		r.ContentDigest = protocol.ContentDigest(digestStr)
+		r.CreatedAt = r.CreatedAt.UTC()
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) GetDocumentRevision(ctx context.Context, tenantID, kbID, rawPath string, revision int64) (DocumentRevisionRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return DocumentRevisionRecord{}, err
+	}
+	if revision <= 0 {
+		return DocumentRevisionRecord{}, fmt.Errorf("%w: revision must be positive", ErrInvalidInput)
+	}
+	sourceKey, displayPath, _, err := NormalizeDocumentPath(rawPath)
+	if err != nil {
+		return DocumentRevisionRecord{}, err
+	}
+	docID, err := protocol.NewStableResourceID(tenantID, kbID, protocol.ResourceDocument, sourceKey)
+	if err != nil {
+		return DocumentRevisionRecord{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	var exists int
+	if err := s.pool.QueryRow(ctx, `
+SELECT 1 FROM knote_documents
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3 AND state = 'active'
+`, tenantID, kbID, string(docID)).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DocumentRevisionRecord{}, fmt.Errorf("%w: document %q", ErrNotFound, displayPath)
+		}
+		return DocumentRevisionRecord{}, fmt.Errorf("controlstore: lookup active document for revision: %w", err)
+	}
+	var r DocumentRevisionRecord
+	var docIDStr, digestStr string
+	if err := s.pool.QueryRow(ctx, `
+SELECT revision, doc_id, source_key, display_path, title, content_digest,
+       size_bytes, etag, operation, updated_by, created_at
+FROM knote_document_revisions
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3 AND revision = $4
+`, tenantID, kbID, string(docID), revision).Scan(&r.Revision, &docIDStr, &r.SourceKey, &r.DisplayPath, &r.Title,
+		&digestStr, &r.SizeBytes, &r.ETag, &r.Operation, &r.UpdatedBy, &r.CreatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DocumentRevisionRecord{}, fmt.Errorf("%w: revision %d for document %q", ErrNotFound, revision, displayPath)
+		}
+		return DocumentRevisionRecord{}, fmt.Errorf("controlstore: get document revision: %w", err)
+	}
+	r.DocID = protocol.ResourceID(docIDStr)
+	r.ContentDigest = protocol.ContentDigest(digestStr)
+	r.CreatedAt = r.CreatedAt.UTC()
+	return r, nil
+}
+
 func (s *PostgresStore) ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
 	rows, err := s.pool.Query(ctx, `
-SELECT DISTINCT content_digest
-FROM knote_documents
-WHERE content_digest <> ''
+SELECT DISTINCT content_digest FROM (
+    SELECT content_digest FROM knote_documents WHERE content_digest <> ''
+    UNION
+    SELECT content_digest FROM knote_document_revisions WHERE content_digest <> ''
+) AS refs
 `)
 	if err != nil {
 		return nil, fmt.Errorf("controlstore: query referenced blobs: %w", err)

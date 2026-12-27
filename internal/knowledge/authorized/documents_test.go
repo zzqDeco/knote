@@ -526,3 +526,134 @@ func TestDocumentManagerPatchAntiOracleAndIncrementalEmbeddingReuse(t *testing.T
 		t.Fatalf("roDM PatchDocument err = %v, want ErrReadOnlyInstance", err)
 	}
 }
+
+func TestDocumentManagerRevisionHistoryAndRollback(t *testing.T) {
+	ctx := context.Background()
+	const (
+		storeID = "01GAHCE4YVKPQEKZQHT2R89REV"
+		modelID = "01GAHCE4YVKPQEKZQHT2R89RMV"
+	)
+	scope := controlstore.Scope{
+		TenantID:        "tenant-rev",
+		KnowledgeBaseID: "RevKB",
+		OrganizationID:  "acme",
+	}
+	control := controlstore.NewMemoryStore()
+	objects, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fga, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scope,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: "organization:acme", Relation: authz.RelationAdmin, SubjectRef: "user:alice"},
+			{ObjectRef: "organization:acme", Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: "organization:acme", Relation: authz.RelationMember, SubjectRef: "user:bob"},
+			{ObjectRef: "knowledge_base:RevKB", Relation: authz.RelationViewer, SubjectRef: "user:bob"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controlstore.DrainFGAOutbox(ctx, control, storeID, modelID, fga, 128); err != nil {
+		t.Fatal(err)
+	}
+
+	dm, err := authorized.NewDocumentManager(authorized.DocumentManagerOptions{
+		Control: control, Objects: objects, Authorizer: fga, TupleWriter: fga,
+		Scope: scope, StoreID: storeID, AuthorizationModelID: modelID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roDM, err := authorized.NewDocumentManager(authorized.DocumentManagerOptions{
+		Control: control, Objects: objects, Authorizer: fga,
+		Scope: scope, AuthorizationModelID: modelID, ReadOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v1Body := "# Service Guide\n\n## Caching\n\nREV_ONE_BODY.\n"
+	v1, err := dm.PutDocument(ctx, "alice", authorized.PutDocumentRequest{Path: "eng/guide.md", Content: v1Body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := dm.PatchDocument(ctx, "alice", authorized.PatchDocumentRequest{
+		Path: "eng/guide.md", Heading: "Caching", Content: "REV_TWO_BODY.", IfMatchETag: v1.ETag,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob (viewer) can list and read historical revisions with heading slice,
+	// but cannot restore (anti-oracle before If-Match or revision existence).
+	hist, err := dm.ListRevisions(ctx, "bob", "eng/guide.md", 0)
+	if err != nil || len(hist.Revisions) != 2 {
+		t.Fatalf("bob ListRevisions = (%+v, %v), want 2 revisions", hist, err)
+	}
+	if hist.Revisions[0].Revision != v2.CatalogRevision || hist.Revisions[0].Operation != "update" ||
+		hist.Revisions[1].Revision != v1.CatalogRevision || hist.Revisions[1].Operation != "create" {
+		t.Fatalf("unexpected revision list: %+v", hist.Revisions)
+	}
+	readV1, err := dm.ReadDocument(ctx, "bob", authorized.ReadDocumentRequest{
+		Path: "eng/guide.md", Revision: v1.CatalogRevision, Heading: "Caching",
+	})
+	if err != nil || readV1.Revision != v1.CatalogRevision || !strings.Contains(readV1.Content, "REV_ONE_BODY.") {
+		t.Fatalf("bob ReadDocument v1 = (%+v, %v)", readV1, err)
+	}
+	if _, err := dm.RestoreDocument(ctx, "bob", authorized.RestoreDocumentRequest{
+		Path: "eng/guide.md", Revision: 999999, IfMatchETag: "stale-etag",
+	}); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
+		t.Fatalf("bob RestoreDocument anti-oracle err = %v, want ErrProtectedContentUnavailable", err)
+	}
+	if _, err := dm.ListRevisions(ctx, "carol", "eng/guide.md", 0); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
+		t.Fatalf("carol ListRevisions err = %v, want ErrProtectedContentUnavailable", err)
+	}
+	if _, err := dm.ReadDocument(ctx, "carol", authorized.ReadDocumentRequest{Path: "eng/guide.md", Revision: v1.CatalogRevision}); !errors.Is(err, authorized.ErrProtectedContentUnavailable) {
+		t.Fatalf("carol ReadDocument rev err = %v, want ErrProtectedContentUnavailable", err)
+	}
+
+	// ReadOnly blocks RestoreDocument.
+	if _, err := roDM.RestoreDocument(ctx, "alice", authorized.RestoreDocumentRequest{
+		Path: "eng/guide.md", Revision: v1.CatalogRevision,
+	}); !errors.Is(err, authorized.ErrReadOnlyInstance) {
+		t.Fatalf("roDM RestoreDocument err = %v, want ErrReadOnlyInstance", err)
+	}
+
+	// Conflict on stale If-Match and 400 on nonexistent revision for authorized writer.
+	if _, err := dm.RestoreDocument(ctx, "alice", authorized.RestoreDocumentRequest{
+		Path: "eng/guide.md", Revision: v1.CatalogRevision, IfMatchETag: v1.ETag,
+	}); !errors.Is(err, authorized.ErrDocumentConflict) {
+		t.Fatalf("stale IfMatch RestoreDocument err = %v, want ErrDocumentConflict", err)
+	}
+	if _, err := dm.RestoreDocument(ctx, "alice", authorized.RestoreDocumentRequest{
+		Path: "eng/guide.md", Revision: 999999, IfMatchETag: v2.ETag,
+	}); !errors.Is(err, authorized.ErrDocumentInvalidInput) {
+		t.Fatalf("missing revision RestoreDocument err = %v, want ErrDocumentInvalidInput", err)
+	}
+
+	// Restore v1 creates a new forward revision (history grows 2 -> 3).
+	restored, err := dm.RestoreDocument(ctx, "alice", authorized.RestoreDocumentRequest{
+		Path: "eng/guide.md", Revision: v1.CatalogRevision, IfMatchETag: v2.ETag,
+	})
+	if err != nil {
+		t.Fatalf("RestoreDocument v1: %v", err)
+	}
+	after, err := dm.ReadDocument(ctx, "bob", authorized.ReadDocumentRequest{Path: "eng/guide.md"})
+	if err != nil || !strings.Contains(after.Content, "REV_ONE_BODY.") || after.ContentDigest != v1.ContentDigest {
+		t.Fatalf("active doc after restore = (%+v, %v)", after, err)
+	}
+	histAfter, err := dm.ListRevisions(ctx, "bob", "eng/guide.md", 10)
+	if err != nil || len(histAfter.Revisions) != 3 || histAfter.Revisions[0].Revision != restored.CatalogRevision {
+		t.Fatalf("history after restore = (%+v, %v), want 3 revisions", histAfter, err)
+	}
+}

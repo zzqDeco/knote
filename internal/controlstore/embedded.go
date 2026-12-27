@@ -232,6 +232,9 @@ func (s *EmbeddedStore) cloneStateLocked(key string) (*kbState, bool) {
 	if cp.ACLGrants == nil {
 		cp.ACLGrants = make(map[string]ACLGrant)
 	}
+	if cp.Revisions == nil {
+		cp.Revisions = make(map[protocol.ResourceID][]DocumentRevisionRecord)
+	}
 	return &cp, true
 }
 
@@ -771,6 +774,76 @@ func (s *EmbeddedStore) AuthoritativeTuples(ctx context.Context, tenantID, kbID 
 	return authoritativeTuplesFromState(st)
 }
 
+func (s *EmbeddedStore) ListDocumentRevisions(ctx context.Context, tenantID, kbID, rawPath string, limit int) ([]DocumentRevisionRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	sourceKey, displayPath, _, err := NormalizeDocumentPath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	docID, err := protocol.NewStableResourceID(tenantID, kbID, protocol.ResourceDocument, sourceKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if limit <= 0 || limit > DefaultMaxDocumentRevisions {
+		limit = DefaultMaxDocumentRevisions
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.kbs[kbKey(tenantID, kbID)]
+	if !ok {
+		return nil, fmt.Errorf("%w: document %q", ErrNotFound, displayPath)
+	}
+	doc, ok := st.Documents[docID]
+	if !ok || doc.State != DocumentStateActive {
+		return nil, fmt.Errorf("%w: document %q", ErrNotFound, displayPath)
+	}
+	revs := st.Revisions[docID]
+	if len(revs) == 0 {
+		return []DocumentRevisionRecord{}, nil
+	}
+	if len(revs) > limit {
+		revs = revs[:limit]
+	}
+	out := make([]DocumentRevisionRecord, len(revs))
+	copy(out, revs)
+	return out, nil
+}
+
+func (s *EmbeddedStore) GetDocumentRevision(ctx context.Context, tenantID, kbID, rawPath string, revision int64) (DocumentRevisionRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return DocumentRevisionRecord{}, err
+	}
+	if revision <= 0 {
+		return DocumentRevisionRecord{}, fmt.Errorf("%w: revision must be positive", ErrInvalidInput)
+	}
+	sourceKey, displayPath, _, err := NormalizeDocumentPath(rawPath)
+	if err != nil {
+		return DocumentRevisionRecord{}, err
+	}
+	docID, err := protocol.NewStableResourceID(tenantID, kbID, protocol.ResourceDocument, sourceKey)
+	if err != nil {
+		return DocumentRevisionRecord{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.kbs[kbKey(tenantID, kbID)]
+	if !ok {
+		return DocumentRevisionRecord{}, fmt.Errorf("%w: document %q", ErrNotFound, displayPath)
+	}
+	doc, ok := st.Documents[docID]
+	if !ok || doc.State != DocumentStateActive {
+		return DocumentRevisionRecord{}, fmt.Errorf("%w: document %q", ErrNotFound, displayPath)
+	}
+	for _, r := range st.Revisions[docID] {
+		if r.Revision == revision {
+			return r, nil
+		}
+	}
+	return DocumentRevisionRecord{}, fmt.Errorf("%w: revision %d for document %q", ErrNotFound, revision, displayPath)
+}
+
 func (s *EmbeddedStore) ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
@@ -782,6 +855,13 @@ func (s *EmbeddedStore) ReferencedBlobs(ctx context.Context) (map[protocol.Conte
 		for _, doc := range st.Documents {
 			if doc.ContentDigest != "" {
 				refs[doc.ContentDigest] = struct{}{}
+			}
+		}
+		for _, revs := range st.Revisions {
+			for _, rev := range revs {
+				if rev.ContentDigest != "" {
+					refs[rev.ContentDigest] = struct{}{}
+				}
 			}
 		}
 	}
