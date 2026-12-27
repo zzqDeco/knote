@@ -145,6 +145,7 @@ type DocumentRecord struct {
 	ETag              string                               `json:"etag"`
 	State             DocumentState                        `json:"state"`
 	Frontmatter       markdown.Frontmatter                 `json:"frontmatter"`
+	ChunkCount        int                                  `json:"chunk_count,omitempty"`
 	Chunks            []ChunkRecord                        `json:"chunks"`
 	CrossClaims       []CrossClaimRecord                   `json:"cross_claims,omitempty"`
 	EmbeddingModel    string                               `json:"embedding_model,omitempty"`
@@ -252,6 +253,7 @@ type Store interface {
 	AckFGAOutbox(ctx context.Context, id int64) error
 
 	AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error)
+	ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error)
 
 	Close() error
 }

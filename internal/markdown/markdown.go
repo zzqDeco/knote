@@ -695,6 +695,75 @@ func extractLinksFromLine(line string) []string {
 	return out
 }
 
+// SourceKeyStem returns the canonical lowercase filename stem (without the
+// final file extension) for a canonical source path, matching
+// BuildUniqueBasenameIndex semantics.
+func SourceKeyStem(sourceKey string) string {
+	base := path.Base(sourceKey)
+	return strings.ToLower(strings.TrimSuffix(base, path.Ext(base)))
+}
+
+// LinkMatchKey normalizes a raw Markdown/WikiLink/frontmatter target or
+// canonical source path into a lowercase extension-stripped basename key used
+// to index incoming links in O(1) without scanning unrelated documents.
+// Returns "" for external URLs, fragment-only anchors, or invalid targets.
+func LinkMatchKey(rawOrPath string) string {
+	target := strings.TrimSpace(rawOrPath)
+	if target == "" || strings.HasPrefix(target, "#") || strings.Contains(target, "\\") {
+		return ""
+	}
+	lower := strings.ToLower(target)
+	for _, scheme := range []string{"http://", "https://", "mailto:", "tel:", "data:", "file:"} {
+		if strings.HasPrefix(lower, scheme) {
+			return ""
+		}
+	}
+	if idx := strings.IndexAny(target, "#?"); idx >= 0 {
+		target = strings.TrimSpace(target[:idx])
+	}
+	target = strings.TrimRight(target, "/")
+	if target == "" || target == "." || target == ".." {
+		return ""
+	}
+	base := strings.ToLower(path.Base(target))
+	for {
+		switch {
+		case strings.HasSuffix(base, ".md"):
+			base = strings.TrimSuffix(base, ".md")
+		case strings.HasSuffix(base, ".txt"):
+			base = strings.TrimSuffix(base, ".txt")
+		default:
+			if base == "" || base == "." || base == ".." {
+				return ""
+			}
+			return base
+		}
+	}
+}
+
+// ChangedPathMatchKeys returns the canonical sorted deduplicated set of
+// LinkMatchKey values that any raw link resolving to sourceKey (via relative
+// path, root path, extension inference, or unique-basename WikiLink) must
+// share.
+func ChangedPathMatchKeys(sourceKey string) []string {
+	set := make(map[string]struct{}, 2)
+	if k := LinkMatchKey(sourceKey); k != "" {
+		set[k] = struct{}{}
+	}
+	if k := LinkMatchKey(SourceKeyStem(sourceKey)); k != "" {
+		set[k] = struct{}{}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // BuildUniqueBasenameIndex returns the set of all known canonical source paths
 // and the map of lowercase filename stems that map unambiguously to a single
 // source path (used for bare WikiLink resolution).
@@ -704,8 +773,7 @@ func BuildUniqueBasenameIndex(sourcePaths []string) (map[string]struct{}, map[st
 	stemPaths := make(map[string]string, len(sourcePaths))
 	for _, p := range sourcePaths {
 		known[p] = struct{}{}
-		base := path.Base(p)
-		stem := strings.ToLower(strings.TrimSuffix(base, path.Ext(base)))
+		stem := SourceKeyStem(p)
 		stemCounts[stem]++
 		stemPaths[stem] = p
 	}

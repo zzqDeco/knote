@@ -295,6 +295,84 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runGCCommand(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv(remoteEndpointEnv)), "knote serve base URL (default KNOTE_ENDPOINT or http://127.0.0.1:8090)")
+	dryRun := fs.Bool("dry-run", false, "report orphan blobs without deleting them")
+	minAge := fs.Duration("min-age", authorized.DefaultGCMinAge, "minimum blob age before orphan deletion (e.g. 1h, 15m, 0s)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *minAge < 0 {
+		fmt.Fprintln(stderr, "--min-age must be non-negative")
+		return 2
+	}
+	adminToken, err := requiredPermissionedEnv(adminTokenEnv)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(*endpoint), "/")
+	if baseURL == "" {
+		baseURL = defaultRemoteEndpoint
+	}
+	minAgeSecs := int64(*minAge / time.Second)
+	bodyBytes, err := json.Marshal(struct {
+		DryRun        bool   `json:"dry_run,omitempty"`
+		MinAgeSeconds *int64 `json:"min_age_seconds"`
+	}{
+		DryRun:        *dryRun,
+		MinAgeSeconds: &minAgeSecs,
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/admin/gc", bytes.NewReader(bodyBytes))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fmt.Fprintf(stderr, "admin endpoint returned HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return 1
+	}
+	if *jsonOut {
+		fmt.Fprintln(stdout, strings.TrimSpace(string(respBody)))
+		return 0
+	}
+	var res authorized.BlobGCResult
+	if err := json.Unmarshal(respBody, &res); err != nil {
+		fmt.Fprintln(stdout, strings.TrimSpace(string(respBody)))
+		return 0
+	}
+	fmt.Fprintf(stdout, "dry_run=%t scanned=%d recent_protected=%d orphans=%d deleted=%d reclaimed_bytes=%d\n",
+		res.DryRun, res.ScannedBlobs, res.ProtectedRecentBlobs, res.OrphanBlobs, res.DeletedBlobs, res.ReclaimedBytes)
+	return 0
+}
+
 func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)

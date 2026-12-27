@@ -42,6 +42,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runStatusCommand(args[1:], stdout, stderr)
 	case "revoke":
 		return runRevokeCommand(args[1:], stdout, stderr)
+	case "gc":
+		return runGCCommand(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintf(stdout, "version=%s commit=%s date=%s\n", version, commit, date)
 		return 0
@@ -89,7 +91,8 @@ func printCLIUsage(w io.Writer) {
   knote sync [flags] <dir>         Synchronize a local Markdown directory to remote knote server
   knote retrieve [flags]           Retrieve pre-authorized evidence from remote server (or --fake)
   knote status [flags]             Show remote server health and scope status
-  knote revoke [flags]             Revoke resources or refresh scope on running server
+  knote revoke [flags]             Revoke resources, refresh scope, or reconcile OpenFGA tuples
+  knote gc [flags]                 Sweep unreferenced orphan blobs from objectstore
   knote version                    Print version metadata
 `)
 }

@@ -54,6 +54,7 @@ type plannedMutation struct {
 	Folder               FolderRecord
 	NewFolders           []FolderRecord
 	UpsertedDocs         []DocumentRecord
+	CrossClaimOnlyDocs   []DocumentRecord
 	UpsertedRawLinks     map[protocol.ResourceID][]markdown.RawLink
 	DeletedDocIDs        []protocol.ResourceID
 	ACLAdded             []ACLGrant
@@ -411,6 +412,7 @@ func buildDocumentRecord(
 		ETag:              etag,
 		State:             DocumentStateActive,
 		Frontmatter:       parsed.Frontmatter,
+		ChunkCount:        len(chunks),
 		Chunks:            chunks,
 		EmbeddingModel:    embeddingModel,
 		ChunkVectors:      copiedVectors,
@@ -508,6 +510,9 @@ func resolveAllCrossClaims(state *kbState) (changedDocs []protocol.ResourceID, r
 			return newClaims[i].ClaimKey < newClaims[j].ClaimKey
 		})
 
+		if len(newClaims) == 0 {
+			newClaims = nil
+		}
 		if !reflect.DeepEqual(doc.CrossClaims, newClaims) {
 			newSet := make(map[protocol.ResourceID]struct{}, len(newClaims))
 			for _, cc := range newClaims {

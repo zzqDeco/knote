@@ -325,6 +325,10 @@ func (c *countingObjectStore) DeleteBlob(ctx context.Context, ns objectstore.Nam
 	return c.inner.DeleteBlob(ctx, ns, digest)
 }
 
+func (c *countingObjectStore) WalkBlobs(ctx context.Context, ns objectstore.Namespace, fn func(objectstore.BlobInfo) error) error {
+	return c.inner.WalkBlobs(ctx, ns, fn)
+}
+
 func TestCatalogEvidenceLoaderDeduplicatesGetBlobPerBatchAndRechecksAcrossCalls(t *testing.T) {
 	ctx := context.Background()
 	scope := controlstore.Scope{TenantID: "tenant-memo", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}

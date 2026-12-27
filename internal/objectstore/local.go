@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -441,7 +442,7 @@ func (s *LocalStore) HeadBlob(ctx context.Context, ns Namespace, digest protocol
 	if info.Size() > s.maxBlobBytes {
 		return BlobInfo{}, fmt.Errorf("%w: size %d exceeds max %d", ErrBlobTooLarge, info.Size(), s.maxBlobBytes)
 	}
-	return BlobInfo{Digest: digest, Size: info.Size()}, nil
+	return BlobInfo{Digest: digest, Size: info.Size(), LastModified: info.ModTime().UTC()}, nil
 }
 
 // DeleteBlob idempotently removes a regular blob file if present.
@@ -478,6 +479,109 @@ func (s *LocalStore) DeleteBlob(ctx context.Context, ns Namespace, digest protoc
 		return fmt.Errorf("objectstore: remove blob %q: %w", fullPath, err)
 	}
 	return nil
+}
+
+// WalkBlobs traverses every content-addressed blob under ns in deterministic
+// sorted shard/digest order while skipping symlink paths and in-flight
+// .cas-*.tmp temp files.
+func (s *LocalStore) WalkBlobs(ctx context.Context, ns Namespace, fn func(BlobInfo) error) error {
+	if ctx == nil {
+		return fmt.Errorf("%w: context is nil", ErrInvalidConfig)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return fmt.Errorf("%w: walk callback is nil", ErrInvalidConfig)
+	}
+	if err := ns.Validate(); err != nil {
+		return err
+	}
+	nsParts := strings.Split(string(ns), "/")
+	dirParts := append(nsParts, "sha256")
+	if err := s.verifyNoSymlinkDirs(dirParts); err != nil {
+		return err
+	}
+	shaRoot := filepath.Join(append([]string{s.rootDir}, dirParts...)...)
+	shards, err := os.ReadDir(shaRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("objectstore: read sha256 root %q: %w", shaRoot, err)
+	}
+	shardNames := make([]string, 0, len(shards))
+	for _, entry := range shards {
+		name := entry.Name()
+		if len(name) != 2 || !isLowerHexString(name) {
+			continue
+		}
+		shardNames = append(shardNames, name)
+	}
+	sort.Strings(shardNames)
+
+	for _, shard := range shardNames {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		shardPath := filepath.Join(shaRoot, shard)
+		if err := ensureRealDirIfExists(shardPath); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(shardPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("objectstore: read shard %q: %w", shardPath, err)
+		}
+		fileNames := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".cas-") && strings.HasSuffix(name, ".tmp") {
+				continue
+			}
+			if len(name) != digestHexLen || !strings.HasPrefix(name, shard) || !isLowerHexString(name) {
+				continue
+			}
+			fileNames = append(fileNames, name)
+		}
+		sort.Strings(fileNames)
+		for _, name := range fileNames {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			fullPath := filepath.Join(shardPath, name)
+			info, err := os.Lstat(fullPath)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("objectstore: lstat blob %q: %w", fullPath, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				continue
+			}
+			if err := fn(BlobInfo{
+				Digest:       protocol.ContentDigest(digestPrefix + name),
+				Size:         info.Size(),
+				LastModified: info.ModTime().UTC(),
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isLowerHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func openBlobFile(path string) (*os.File, error) {
