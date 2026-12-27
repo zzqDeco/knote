@@ -143,10 +143,6 @@ type openCitationArgs struct {
 	CitationHandle  string          `json:"citation_handle"`
 }
 
-type readDerivedArtifactArgs struct {
-	Resource json.RawMessage `json:"resource"`
-}
-
 type listDocumentsArgs struct {
 	PathPrefix string `json:"path_prefix,omitempty"`
 }
@@ -395,19 +391,6 @@ func (h *MCPHandler) handleToolCall(
 		}
 		return recordResult(params.Name, h.callOpenCitation(ctx, claims, pkg, args.CitationHandle)), nil
 
-	case "knote_read_derived_artifact":
-		var args readDerivedArtifactArgs
-		if err := decodeStrictJSON(params.Arguments, &args); err != nil {
-			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
-			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid knote_read_derived_artifact arguments"}
-		}
-		var resource protocol.ResourceHandle
-		if err := decodeStrictJSON(args.Resource, &resource); err != nil {
-			h.metrics.RecordMCPToolCall(params.Name, "invalid_params", time.Since(start))
-			return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid resource argument"}
-		}
-		return recordResult(params.Name, h.callReadDerivedArtifact(ctx, claims, resource)), nil
-
 	case "knote_scope_status":
 		var args struct{}
 		if trimmed := bytes.TrimSpace(params.Arguments); len(trimmed) > 0 && string(trimmed) != "null" {
@@ -579,25 +562,6 @@ func (h *MCPHandler) callOpenCitation(
 	}
 	if err := h.scope.FinishRequest(ctx, rev, evidenceItemResourceIDs(item)); err != nil {
 		return mcpToolError(authorized.ErrCitationUnavailable.Error())
-	}
-	return mcpToolSuccess(item)
-}
-
-func (h *MCPHandler) callReadDerivedArtifact(
-	ctx context.Context,
-	claims PrincipalClaims,
-	resource protocol.ResourceHandle,
-) mcpCallToolResult {
-	authCtx, rev, err := h.scope.BeginRequest(ctx, claims)
-	if err != nil {
-		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
-	}
-	item, err := h.service.ReadDerivedArtifact(ctx, authCtx, resource)
-	if err != nil {
-		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
-	}
-	if err := h.scope.FinishRequest(ctx, rev, evidenceItemResourceIDs(item)); err != nil {
-		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
 	return mcpToolSuccess(item)
 }
@@ -957,20 +921,6 @@ func mcpToolDefinitions() []mcpToolDefinition {
 					},
 				},
 				"required": []string{"evidence_package", "citation_handle"},
-			},
-		},
-		{
-			Name:        "knote_read_derived_artifact",
-			Description: "Authorize and read a derived artifact bundle summary when all required support boundaries allow it.",
-			InputSchema: map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"resource": map[string]any{
-						"type": "object",
-					},
-				},
-				"required": []string{"resource"},
 			},
 		},
 		{

@@ -588,49 +588,6 @@ func TestNestedEntityProvenanceRequiresAuthorizedSourceSupport(t *testing.T) {
 	}
 }
 
-func TestDerivedArtifactDefaultsToAllRequiredProvenance(t *testing.T) {
-	auth := testAuthorizationContext()
-	documentID, err := NewStableResourceID("local", "default", ResourceDocument, "sources/intro.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	artifactID, err := NewStableResourceID("local", "default", ResourceDerivedArtifact, "summary:default")
-	if err != nil {
-		t.Fatal(err)
-	}
-	document := testResourceHandle(t, documentID)
-	artifact := testResourceHandle(t, artifactID)
-	artifact.Type = ResourceDerivedArtifact
-	artifact.ContentDigest = NewContentDigest("derived summary")
-	fingerprint, err := NewVisibilityFingerprint(auth, artifact.Versions.Projection)
-	if err != nil {
-		t.Fatal(err)
-	}
-	artifactDecision := testDecision(t, artifactID)
-	artifactDecision.Resource = artifact
-	artifactDecision.AuthorizationResource = artifact
-	pkg := EvidencePackage{
-		Version: SecurityContractVersion, TenantID: auth.TenantID, KnowledgeBaseID: auth.KnowledgeBaseID,
-		PrincipalID: auth.PrincipalID, SessionID: auth.SessionID, RequestID: auth.RequestID,
-		AgentID: auth.AgentID, TaskID: auth.TaskID, AuthorizationModelID: auth.AuthorizationModelID,
-		IdentityWatermark: auth.IdentityWatermark, ACLWatermark: auth.ACLWatermark,
-		Consistency: auth.Consistency, ProjectionVersion: artifact.Versions.Projection,
-		VisibilityFingerprint: fingerprint,
-		Items: []EvidenceItem{{
-			Resource: artifact, Content: "derived summary",
-			Supports: []ProvenanceSupport{{
-				SupportID: "support-document", Resource: document,
-				Evidence: []ResourceHandle{document}, Complete: false,
-			}},
-			Citation: Citation{Handle: "citation-artifact", Resource: artifact},
-		}},
-		Decisions: []AuthorizationDecision{artifactDecision, testDecision(t, documentID)},
-	}
-	if err := pkg.ValidateFor(auth); err != nil {
-		t.Fatalf("derived artifact should default to all_required: %v", err)
-	}
-}
-
 func TestVisibilityFingerprintIncludesConsistency(t *testing.T) {
 	auth := testAuthorizationContext()
 	strict, err := NewVisibilityFingerprint(auth, "projection-v1")

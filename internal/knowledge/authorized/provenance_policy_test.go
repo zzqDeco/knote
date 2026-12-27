@@ -13,20 +13,20 @@ import (
 )
 
 func TestQueryAnySupportPrunesDeniedBranchesBeforeProtectedOutputs(t *testing.T) {
-	artifact := queryTestDerivedArtifact(queryTestModelID, "content", "projection-v1")
+	claim := queryTestClaimResource(queryTestModelID, "content", "projection-v1")
 	visible := queryTestDocument(queryTestOtherID, "a", "projection-v1")
 	hidden := queryTestDocument(queryTestThirdID, "b", "projection-v1")
-	item := queryTestDerivedItem(artifact, protocol.DerivationAnySupport,
+	item := queryTestProvenanceItem(claim, protocol.DerivationAnySupport,
 		queryTestSupport("support-hidden", hidden, true),
 		queryTestSupport("support-visible", visible, true),
 	)
-	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(artifact)}
+	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(claim)}
 	authorizer := &queryTestAuthorizer{decide: func(_ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
 			return check.Object != hidden.AuthorizationID
 		}), nil
 	}}
-	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{artifact.ResourceID: item}}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{claim.ResourceID: item}}
 	service := queryTestService(t, backend, authorizer, loader, 0, 1)
 	authorization := queryTestAuthorization("alice", "request-any-support-prune")
 
@@ -42,10 +42,10 @@ func TestQueryAnySupportPrunesDeniedBranchesBeforeProtectedOutputs(t *testing.T)
 	if got, want := result.Evidence.Items[0].Supports, []protocol.ProvenanceSupport{item.Supports[1]}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("selected supports = %#v, want %#v", got, want)
 	}
-	if len(loader.items[artifact.ResourceID].Supports) != 2 {
+	if len(loader.items[claim.ResourceID].Supports) != 2 {
 		t.Fatal("authorization selection mutated loader-owned provenance")
 	}
-	if got := evidenceDecisionResourceIDs(result.Evidence); !reflect.DeepEqual(got, []protocol.ResourceID{artifact.ResourceID, visible.ResourceID}) {
+	if got := evidenceDecisionResourceIDs(result.Evidence); !reflect.DeepEqual(got, []protocol.ResourceID{claim.ResourceID, visible.ResourceID}) {
 		t.Fatalf("evidence decisions = %v", got)
 	}
 	encoded, err := json.Marshal(result)
@@ -61,21 +61,21 @@ func TestQueryAnySupportPrunesDeniedBranchesBeforeProtectedOutputs(t *testing.T)
 }
 
 func TestQueryAnySupportCacheReplacesDeniedBranchAndReplaysSelectedSubset(t *testing.T) {
-	artifact := queryTestDerivedArtifact(queryTestModelID, "content", "projection-v1")
+	claim := queryTestClaimResource(queryTestModelID, "content", "projection-v1")
 	visible := queryTestDocument(queryTestOtherID, "a", "projection-v1")
 	hidden := queryTestDocument(queryTestThirdID, "b", "projection-v1")
-	item := queryTestDerivedItem(artifact, protocol.DerivationAnySupport,
+	item := queryTestProvenanceItem(claim, protocol.DerivationAnySupport,
 		queryTestSupport("support-hidden", hidden, true),
 		queryTestSupport("support-visible", visible, true),
 	)
-	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(artifact)}
+	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(claim)}
 	denyHidden := false
 	authorizer := &queryTestAuthorizer{decide: func(_ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
 			return !denyHidden || check.Object != hidden.AuthorizationID
 		}), nil
 	}}
-	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{artifact.ResourceID: item}}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{claim.ResourceID: item}}
 	service := cacheTestService(
 		t, backend, authorizer, loader, mustQueryCache(t, 4), "retriever-v1",
 	)
@@ -118,20 +118,20 @@ func TestQueryAnySupportCacheReplacesDeniedBranchAndReplaysSelectedSubset(t *tes
 }
 
 func TestAnySupportCitationIgnoresUnboundAlternatives(t *testing.T) {
-	artifact := queryTestDerivedArtifact(queryTestModelID, "content", "projection-v1")
+	claim := queryTestClaimResource(queryTestModelID, "content", "projection-v1")
 	visible := queryTestDocument(queryTestOtherID, "a", "projection-v1")
 	hidden := queryTestDocument(queryTestThirdID, "b", "projection-v1")
-	item := queryTestDerivedItem(artifact, protocol.DerivationAnySupport,
+	item := queryTestProvenanceItem(claim, protocol.DerivationAnySupport,
 		queryTestSupport("support-hidden", hidden, true),
 		queryTestSupport("support-visible", visible, true),
 	)
-	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(artifact)}
+	backend := &queryTestKAG{retrieveResult: queryTestRetrieve(claim)}
 	authorizer := &queryTestAuthorizer{decide: func(_ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 		return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
 			return check.Object != hidden.AuthorizationID
 		}), nil
 	}}
-	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{artifact.ResourceID: item}}
+	loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{claim.ResourceID: item}}
 	service := queryTestService(t, backend, authorizer, loader, 0, 1)
 	authorization := queryTestAuthorization("alice", "request-any-protected")
 	result, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
@@ -159,17 +159,17 @@ func TestAnySupportCitationIgnoresUnboundAlternatives(t *testing.T) {
 
 	drifted := cloneEvidenceItems([]protocol.EvidenceItem{item})[0]
 	drifted.Supports = []protocol.ProvenanceSupport{drifted.Supports[0]}
-	loader.items[artifact.ResourceID] = drifted
+	loader.items[claim.ResourceID] = drifted
 	if _, err := service.OpenCitation(context.Background(), current, result.Evidence, item.Citation.Handle); !errors.Is(err, ErrCitationUnavailable) {
 		t.Fatalf("citation accepted a missing selected branch: %v", err)
 	}
 }
 
 func TestReloadSelectedEvidenceRequiresEveryAllRequiredSupport(t *testing.T) {
-	artifact := queryTestDerivedArtifact(queryTestModelID, "content", "projection-v1")
+	claim := queryTestClaimResource(queryTestModelID, "content", "projection-v1")
 	first := queryTestDocument(queryTestOtherID, "a", "projection-v1")
 	second := queryTestDocument(queryTestThirdID, "b", "projection-v1")
-	selected := queryTestDerivedItem(artifact, protocol.DerivationAllRequired,
+	selected := queryTestProvenanceItem(claim, protocol.DerivationAllRequired,
 		queryTestSupport("support-first", first, false),
 	)
 	loaded := cloneEvidenceItems([]protocol.EvidenceItem{selected})[0]
@@ -179,8 +179,8 @@ func TestReloadSelectedEvidenceRequiresEveryAllRequiredSupport(t *testing.T) {
 	}
 }
 
-func TestQueryDerivedPolicyRejectsWithoutACompleteAuthorizedSupportSet(t *testing.T) {
-	artifact := queryTestDerivedArtifact(queryTestModelID, "content", "projection-v1")
+func TestQueryProvenancePolicyRejectsWithoutACompleteAuthorizedSupportSet(t *testing.T) {
+	claim := queryTestClaimResource(queryTestModelID, "content", "projection-v1")
 	visible := queryTestDocument(queryTestOtherID, "a", "projection-v1")
 	hidden := queryTestDocument(queryTestThirdID, "b", "projection-v1")
 
@@ -193,20 +193,20 @@ func TestQueryDerivedPolicyRejectsWithoutACompleteAuthorizedSupportSet(t *testin
 		{name: "all required with one branch denied", mode: protocol.DerivationAllRequired, allowOne: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			item := queryTestDerivedItem(artifact, test.mode,
+			item := queryTestProvenanceItem(claim, test.mode,
 				queryTestSupport("support-visible", visible, test.mode == protocol.DerivationAnySupport),
 				queryTestSupport("support-hidden", hidden, test.mode == protocol.DerivationAnySupport),
 			)
-			backend := &queryTestKAG{retrieveResult: queryTestRetrieve(artifact)}
+			backend := &queryTestKAG{retrieveResult: queryTestRetrieve(claim)}
 			authorizer := &queryTestAuthorizer{decide: func(_ int, request authz.BatchCheckRequest) ([]authz.Decision, error) {
 				return queryTestDecisions(request, func(check authz.BatchCheckItem) bool {
-					if check.Object == artifact.AuthorizationID {
+					if check.Object == claim.AuthorizationID {
 						return true
 					}
 					return test.allowOne && check.Object == visible.AuthorizationID
 				}), nil
 			}}
-			loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{artifact.ResourceID: item}}
+			loader := &queryTestLoader{items: map[protocol.ResourceID]protocol.EvidenceItem{claim.ResourceID: item}}
 			service := queryTestService(t, backend, authorizer, loader, 0, 1)
 
 			_, err := service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
@@ -223,7 +223,7 @@ func TestTraversalAnySupportPrunesDeniedBranchesBeforeEvidenceReturn(t *testing.
 	terminal := traversalTestResource(1, protocol.ResourceEntity, "a")
 	visible := traversalTestResource(90, protocol.ResourceDocument, "parent")
 	hidden := traversalTestResource(91, protocol.ResourceDocument, "parent")
-	item := queryTestDerivedItem(terminal, protocol.DerivationAnySupport,
+	item := queryTestProvenanceItem(terminal, protocol.DerivationAnySupport,
 		queryTestSupport("support-hidden", hidden, true),
 		queryTestSupport("support-visible", visible, true),
 	)
@@ -262,14 +262,14 @@ func TestTraversalAnySupportPrunesDeniedBranchesBeforeEvidenceReturn(t *testing.
 	}
 }
 
-func queryTestDerivedArtifact(id protocol.ResourceID, content, projection string) protocol.ResourceHandle {
+func queryTestClaimResource(id protocol.ResourceID, content, projection string) protocol.ResourceHandle {
 	resource := queryTestDocument(id, content, projection)
-	resource.Type = protocol.ResourceDerivedArtifact
-	resource.AuthorizationID = "derived_artifact:" + string(id)
+	resource.Type = protocol.ResourceClaim
+	resource.AuthorizationID = "claim:" + string(id)
 	return resource
 }
 
-func queryTestDerivedItem(
+func queryTestProvenanceItem(
 	resource protocol.ResourceHandle,
 	mode protocol.DerivationMode,
 	supports ...protocol.ProvenanceSupport,

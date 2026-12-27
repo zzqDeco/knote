@@ -38,9 +38,6 @@ func selectEvidenceItem(
 		return protocol.EvidenceItem{}, false
 	}
 	mode := item.Derivation
-	if item.Resource.Type == protocol.ResourceDerivedArtifact && mode == "" {
-		mode = protocol.DerivationAllRequired
-	}
 	if err := protocol.ValidateProvenance(mode, item.Supports); err != nil {
 		return protocol.EvidenceItem{}, false
 	}
@@ -114,9 +111,6 @@ func reloadSelectedEvidenceItem(
 		return protocol.EvidenceItem{}, false
 	}
 	mode := selected.Derivation
-	if selected.Resource.Type == protocol.ResourceDerivedArtifact && mode == "" {
-		mode = protocol.DerivationAllRequired
-	}
 	if err := protocol.ValidateProvenance(mode, loaded.Supports); err != nil {
 		return protocol.EvidenceItem{}, false
 	}

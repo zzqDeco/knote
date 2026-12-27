@@ -213,7 +213,7 @@ func TestPermissionedAcceptanceProvenancePathSemantics(t *testing.T) {
 	entity := acceptanceResource(acceptanceEntityID, protocol.ResourceEntity, entityContent)
 	denied := acceptanceResource(acceptanceDeniedID, protocol.ResourceClaim, deniedContent)
 	alternate := acceptanceResource(acceptanceAlternateID, protocol.ResourceClaim, alternateContent)
-	derived := acceptanceResource(acceptanceDerivedID, protocol.ResourceDerivedArtifact, derivedContent)
+	derived := acceptanceResource(acceptanceDerivedID, protocol.ResourceClaim, derivedContent)
 	allResources := []protocol.ResourceHandle{source, entity, denied, alternate, derived}
 	entitySupport := func(complete bool) protocol.ProvenanceSupport {
 		return protocol.ProvenanceSupport{

@@ -527,7 +527,7 @@ func normalizeMetricRPCMethod(method string) string {
 
 func normalizeMetricTool(tool string) string {
 	switch tool {
-	case "knote_retrieve_evidence", "knote_open_citation", "knote_read_derived_artifact", "knote_scope_status",
+	case "knote_retrieve_evidence", "knote_open_citation", "knote_scope_status",
 		"knote_list_documents", "knote_read_document", "knote_put_document", "knote_delete_document", "knote_move_document",
 		"knote_get_permissions", "knote_update_permissions":
 		return tool

@@ -149,7 +149,6 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | :--- | :--- | :---: |
 | `knote_retrieve_evidence` | 排序前鉴权、摘要验证的 Evidence-First 检索（`query`, `top_k`, `path_prefix`, `include_paths`） | 否 |
 | `knote_open_citation` | 实时二次鉴权并打开引用条目 | 否 |
-| `knote_read_derived_artifact` | 当全部来源边界允许时读取派生制品 | 否 |
 | `knote_scope_status` | 返回无内容的作用域与 Epoch 状态 | 否 |
 | `knote_list_documents` | 列出当前主体可见的目录与文档（`path_prefix`） | 否 |
 | `knote_read_document` | 读取已校验文档（全文、`heading` 或 `start_line`/`end_line`） | 否 |
