@@ -314,7 +314,61 @@ func canonicalModelSpecBytes(
 		TypeDefinitions: typeDefs,
 		Conditions:      normConds,
 	}
-	return json.Marshal(spec)
+	rawBytes, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	var decoded any
+	if err := json.Unmarshal(rawBytes, &decoded); err != nil {
+		return nil, err
+	}
+	cleaned, _ := pruneOpenFGAModelDefaults(decoded, "")
+	return json.Marshal(cleaned)
+}
+
+// pruneOpenFGAModelDefaults strips protobuf-hydrated zero/empty defaults that
+// OpenFGA servers emit when reading back authorization models (such as empty
+// relations, metadata: null, object: "", condition: "", module: "",
+// source_info: null, directly_related_user_types: [], conditions: {}), while
+// preserving semantically meaningful empty AST marker objects ("this": {} and
+// "wildcard": {}).
+func pruneOpenFGAModelDefaults(v any, key string) (any, bool) {
+	switch val := v.(type) {
+	case nil:
+		return nil, false
+	case string:
+		if val == "" {
+			return nil, false
+		}
+		return val, true
+	case []any:
+		out := make([]any, 0, len(val))
+		for _, elem := range val {
+			if pruned, keep := pruneOpenFGAModelDefaults(elem, ""); keep {
+				out = append(out, pruned)
+			}
+		}
+		if len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			if pruned, keep := pruneOpenFGAModelDefaults(elem, k); keep {
+				out[k] = pruned
+			}
+		}
+		if len(out) == 0 {
+			if key == "this" || key == "wildcard" {
+				return out, true
+			}
+			return nil, false
+		}
+		return out, true
+	default:
+		return val, true
+	}
 }
 
 func isOpenFGANotFound(err error) bool {
