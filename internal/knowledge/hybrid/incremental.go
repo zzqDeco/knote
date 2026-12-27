@@ -271,6 +271,17 @@ func (e *CatalogEngine) Retrieve(ctx context.Context, req primitive.RetrieveRequ
 	return result, nil
 }
 
+const (
+	// partOfTransitionScore preserves 100% of a matched body statement's
+	// relevance score when lifting intra-document to its owning DocumentEntity.
+	partOfTransitionScore = 1.0
+
+	// crossDocClaimTransitionScore applies a deterministic per-hop decay to
+	// cross-document Claim edges so direct document matches outrank 1-hop
+	// neighbors, which in turn outrank deeper multi-hop neighbors.
+	crossDocClaimTransitionScore = 0.85
+)
+
 // Expand executes one deterministic structural hop over the MVCC snapshot's
 // source-backed claim edges.
 func (e *CatalogEngine) Expand(ctx context.Context, req primitive.ExpandRequest) (primitive.ExpandResult, error) {
@@ -287,6 +298,10 @@ func (e *CatalogEngine) Expand(ctx context.Context, req primitive.ExpandRequest)
 	}
 	if req.Authorization.ACLWatermark != snap.watermark.ACLWatermark() {
 		return primitive.ExpandResult{}, fmt.Errorf("%w: authorization ACL watermark mismatch", primitive.ErrInvalidGraphBinding)
+	}
+	partOfPred, err := protocol.NewClaimPredicateKey(string(protocol.ClaimPredicatePartOf))
+	if err != nil {
+		return primitive.ExpandResult{}, fmt.Errorf("%w: part_of predicate: %v", primitive.ErrInvalidGraphBinding, err)
 	}
 
 	frontierScores := make(map[protocol.ResourceID]float64, len(req.Frontier))
@@ -344,7 +359,26 @@ func (e *CatalogEngine) Expand(ctx context.Context, req primitive.ExpandRequest)
 	}
 
 	sort.SliceStable(matching, func(i, j int) bool {
-		return compareClaimRows(matching[i], matching[j], plan.Order) < 0
+		left, right := matching[i], matching[j]
+		if req.Phase == primitive.ExpandPhaseEntityToClaim {
+			leftPartOf := left.PredicateKey == partOfPred
+			rightPartOf := right.PredicateKey == partOfPred
+			if leftPartOf != rightPartOf {
+				return leftPartOf
+			}
+			lScore := frontierScores[left.SubjectResourceID]
+			rScore := frontierScores[right.SubjectResourceID]
+			if lScore != rScore {
+				return lScore > rScore
+			}
+		} else {
+			lScore := frontierScores[left.ClaimResourceID]
+			rScore := frontierScores[right.ClaimResourceID]
+			if lScore != rScore {
+				return lScore > rScore
+			}
+		}
+		return compareClaimRows(left, right, plan.Order) < 0
 	})
 
 	selectedTargets := make(map[protocol.ResourceID]struct{})
@@ -357,7 +391,7 @@ func (e *CatalogEngine) Expand(ctx context.Context, req primitive.ExpandRequest)
 			continue
 		}
 		if len(selectedTargets) == req.Limit {
-			return primitive.ExpandResult{}, fmt.Errorf("%w: expansion candidate limit exceeded", primitive.ErrInvalidPrimitiveResponse)
+			continue
 		}
 		selectedTargets[targetID] = struct{}{}
 	}
@@ -367,14 +401,19 @@ func (e *CatalogEngine) Expand(ctx context.Context, req primitive.ExpandRequest)
 	for _, claim := range matching {
 		sourceID := claim.ClaimResourceID
 		targetID := claim.ObjectResourceID
+		score := 1.0
 		if req.Phase == primitive.ExpandPhaseEntityToClaim {
 			sourceID = claim.SubjectResourceID
 			targetID = claim.ClaimResourceID
+			if claim.PredicateKey == partOfPred {
+				score = partOfTransitionScore
+			} else {
+				score = crossDocClaimTransitionScore
+			}
 		}
 		if _, ok := selectedTargets[targetID]; !ok {
 			continue
 		}
-		score := frontierScores[sourceID]
 		if existing, ok := candidateScores[targetID]; !ok || score > existing {
 			candidateScores[targetID] = score
 		}

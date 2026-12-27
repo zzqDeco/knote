@@ -198,13 +198,14 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 		}
 	}
 	cacheEpoch := s.cache.currentEpoch()
+	effectiveRetrieve := s.effectiveRetrieveLimit(request.TopK)
 	effectiveLimit := s.effectiveEvidenceLimit(request.TopK)
 	useEvidenceCache := s.cache != nil && s.evidenceCacheTTL > 0
 	var cacheKey queryCacheKey
 	if useEvidenceCache {
 		cacheKey = newQueryCacheKey(
 			request, s.retrieverVersion,
-			s.retrieveLimit, effectiveLimit,
+			effectiveRetrieve, effectiveLimit,
 			s.traversalDigest,
 		)
 		if snapshot, ok := s.cache.getEvidence(cacheKey, s.now().UTC()); ok {
@@ -280,10 +281,27 @@ type ResourcePathMatcher interface {
 }
 
 func (s *Service) effectiveEvidenceLimit(topK int) int {
-	if topK > 0 && topK < s.evidenceLimit {
-		return topK
+	if topK <= 0 {
+		return s.evidenceLimit
 	}
-	return s.evidenceLimit
+	if topK > maxPrimitiveLimit {
+		return maxPrimitiveLimit
+	}
+	return topK
+}
+
+func (s *Service) effectiveRetrieveLimit(topK int) int {
+	limit := s.retrieveLimit
+	if topK > limit {
+		limit = topK
+		if s.traversal.enabled && s.traversal.limits.MaxFrontierWidth > 0 && limit > s.traversal.limits.MaxFrontierWidth {
+			limit = s.traversal.limits.MaxFrontierWidth
+		}
+	}
+	if limit > maxPrimitiveLimit {
+		limit = maxPrimitiveLimit
+	}
+	return limit
 }
 
 func (s *Service) resolveAuthorizedEvidence(
@@ -319,7 +337,7 @@ func (s *Service) resolveAuthorizedEvidence(
 		Authorization:    authorization,
 		Query:            request.Question,
 		AllowedResources: allowedResources,
-		Limit:            s.retrieveLimit,
+		Limit:            s.effectiveRetrieveLimit(request.TopK),
 	}
 	retrieved, err := s.backend.Retrieve(queryContext, retrieveRequest)
 	if err != nil {
@@ -445,6 +463,13 @@ func (s *Service) resolveSupportingEvidence(
 		}
 	}
 
+	maxTotal := maxSupportingChunksTotal
+	if scaled := len(items) * 2; scaled > maxTotal {
+		maxTotal = scaled
+	}
+	if maxTotal > maxPrimitiveLimit*2 {
+		maxTotal = maxPrimitiveLimit * 2
+	}
 	chunkHandles := make([]protocol.ResourceHandle, 0)
 	seenChunks := make(map[protocol.ResourceID]struct{})
 	for index, item := range items {
@@ -469,7 +494,7 @@ func (s *Service) resolveSupportingEvidence(
 		}
 		perItemAdded := 0
 		for _, handle := range itemChunks {
-			if perItemAdded >= maxSupportingChunksPerItem || len(chunkHandles) >= maxSupportingChunksTotal {
+			if perItemAdded >= maxSupportingChunksPerItem || len(chunkHandles) >= maxTotal {
 				break
 			}
 			if _, exists := seenChunks[handle.ResourceID]; exists {
@@ -479,7 +504,7 @@ func (s *Service) resolveSupportingEvidence(
 			chunkHandles = append(chunkHandles, handle)
 			perItemAdded++
 		}
-		if len(chunkHandles) >= maxSupportingChunksTotal {
+		if len(chunkHandles) >= maxTotal {
 			break
 		}
 	}

@@ -28,7 +28,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 	query := fs.String("query", "", "retrieval query")
 	fakeFlag := fs.Bool("fake", false, "run against built-in deterministic fake fixture")
 	includePaths := fs.Bool("include-paths", false, "include graph traversal paths")
-	topK := fs.Int("top-k", 0, "optional max number of primary evidence items (clamped to server limit)")
+	topK := fs.Int("top-k", 0, "optional max number of primary evidence items (1..100)")
 	pathPrefix := fs.String("path-prefix", "", "optional source path/folder prefix filter")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {

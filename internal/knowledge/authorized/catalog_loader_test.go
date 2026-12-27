@@ -3,6 +3,7 @@ package authorized_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -428,5 +429,258 @@ func TestCatalogEvidenceLoaderDeduplicatesGetBlobPerBatchAndRechecksAcrossCalls(
 	}
 	if counting.getBlobHits != 2 {
 		t.Fatalf("getBlobHits after second Load = %d, want 2", counting.getBlobHits)
+	}
+}
+
+type stubBiasEmbedder struct {
+	query string
+}
+
+func (e stubBiasEmbedder) Embed(_ context.Context, texts []string) ([][]float64, error) {
+	out := make([][]float64, len(texts))
+	for i, txt := range texts {
+		switch {
+		case txt == e.query:
+			out[i] = []float64{1.0, 0.0}
+		case strings.Contains(txt, "BODY_ONLY_CANARY_TOKEN"):
+			// Low positive cosine so body-only statement ranks behind filler titles in vector space
+			// (RRF ~0.775: before fix 0.775^4 = 0.361 lost to 0-hop titles; after fix 0.775 * 1.0 wins #1).
+			out[i] = []float64{0.02, 0.9998}
+		case strings.Contains(txt, "Linked Neighbor Target"):
+			// Low vector score so Linked Neighbor Target is only surfaced via 1-hop cross-doc traversal.
+			out[i] = []float64{0.005, 0.9999}
+		case strings.HasPrefix(txt, "Service Doc "):
+			// High vector similarity on 0-hop doc titles to stress-test 1-hop body lifting.
+			out[i] = []float64{0.95, 0.312}
+		default:
+			out[i] = []float64{0.50, 0.866}
+		}
+	}
+	return out, nil
+}
+
+func TestCatalogRetrieveBodyOnlyLiftingAndExplicitTopKAboveDefault(t *testing.T) {
+	ctx := context.Background()
+	const (
+		storeID = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+		canary  = "BODY_ONLY_CANARY_TOKEN"
+	)
+	scope := controlstore.Scope{TenantID: "tenant-rank", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+
+	objects, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := controlstore.NewMemoryStore()
+	defer control.Close()
+	fga, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	drain := func() {
+		t.Helper()
+		for {
+			n, err := controlstore.DrainFGAOutbox(ctx, control, storeID, modelID, fga, 128)
+			if err != nil {
+				t.Fatalf("DrainFGAOutbox: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	orgObj := authz.TypeOrganization + ":" + scope.OrganizationID
+	kbObj := authz.TypeKnowledgeBase + ":" + scope.KnowledgeBaseID
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scope,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: orgObj, Relation: authz.RelationAdmin, SubjectRef: "user:alice"},
+			{ObjectRef: orgObj, Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: kbObj, Relation: authz.RelationViewer, SubjectRef: "user:alice"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drain()
+
+	putDoc := func(path, body string) {
+		t.Helper()
+		info, err := objectstore.PutBytes(ctx, objects, objectstore.NamespaceBlobs, []byte(body))
+		if err != nil {
+			t.Fatalf("PutBytes(%s): %v", path, err)
+		}
+		if _, err := control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+			Scope:         scope,
+			Path:          path,
+			RawMarkdown:   body,
+			ContentDigest: info.Digest,
+			UpdatedBy:     "alice",
+		}); err != nil {
+			t.Fatalf("UpsertDocument(%s): %v", path, err)
+		}
+		drain()
+	}
+
+	// 25 filler documents with high title vector similarity + 1 cross-linked target + 1 body-only canary doc.
+	for i := 1; i <= 25; i++ {
+		putDoc(
+			fmt.Sprintf("eng/service-%02d.md", i),
+			fmt.Sprintf("# Service Doc %02d\n\nGeneric operational handbook entry %02d.\n", i, i),
+		)
+	}
+	putDoc("eng/neighbor.md", "# Linked Neighbor Target\n\nDownstream protocol specification.\n")
+	putDoc("secret/plan.md", fmt.Sprintf("# Secret Plan\n\n%s references [[neighbor]].\n", canary))
+
+	vecScorer, err := hybrid.NewEmbeddingVectorScorer(stubBiasEmbedder{query: canary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           control,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+		VectorScorer:    vecScorer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         objects,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := authorized.NewQueryCache(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := authorized.New(authorized.Options{
+		Backend:          engine,
+		Authorizer:       fga,
+		Loader:           loader,
+		Cache:            cache,
+		RetrieverVersion: "catalog-rank-v1",
+		RetrieveLimit:    12,
+		EvidenceLimit:    8,
+		Traversal: authorized.TraversalConfig{
+			Enabled:               true,
+			BatchCheckConcurrency: 4,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{
+				protocol.ClaimPredicatePartOf,
+				protocol.ClaimPredicateRelatedTo,
+			},
+			ResourceKinds: []protocol.GraphResourceKind{
+				protocol.GraphResourceClaim,
+				protocol.GraphResourceEntity,
+			},
+			Direction: protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 3, MaxFrontierWidth: 100, MaxCandidatesPerHop: 100,
+				MaxTotalResources: 10_000, MaxBatchChecks: 512, MaxWallClockMillis: 15_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeAuth := func(reqID string) protocol.AuthorizationContext {
+		t.Helper()
+		sc, err := loader.CurrentAuthorizationScope(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return protocol.AuthorizationContext{
+			Version:              protocol.SecurityContractVersion,
+			TenantID:             sc.TenantID,
+			KnowledgeBaseID:      sc.KnowledgeBaseID,
+			PrincipalID:          "alice",
+			SessionID:            "sess-rank",
+			RequestID:            reqID,
+			AuthorizationModelID: modelID,
+			IdentityWatermark:    "wm-alice",
+			ACLWatermark:         sc.ACLWatermark,
+			Consistency:          protocol.ConsistencyHigherConsistency,
+		}
+	}
+
+	// 1. Body-only query at default TopK=0 (EvidenceLimit=8) MUST rank secret/plan.md #1
+	//    and its 1-hop cross-doc neighbor strictly after it (#2).
+	resCanary, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: makeAuth("req-canary"),
+		Question:      canary,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence(canary): %v", err)
+	}
+	if len(resCanary.Evidence.Items) < 2 {
+		t.Fatalf("expected >= 2 items, got %d", len(resCanary.Evidence.Items))
+	}
+	if resCanary.Evidence.Items[0].Content != "Secret Plan" {
+		t.Fatalf("expected rank #1 to be Secret Plan (lossless part_of lift), got %q", resCanary.Evidence.Items[0].Content)
+	}
+	if resCanary.Evidence.Items[1].Content != "Linked Neighbor Target" {
+		t.Fatalf("expected rank #2 to be Linked Neighbor Target (0.85 cross-doc hop), got %q", resCanary.Evidence.Items[1].Content)
+	}
+	foundCanarySupport := false
+	for _, sup := range resCanary.Evidence.SupportingEvidence {
+		if strings.Contains(sup.Content, canary) {
+			foundCanarySupport = true
+			break
+		}
+	}
+	if !foundCanarySupport {
+		t.Fatalf("expected %s in SupportingEvidence", canary)
+	}
+
+	// 2. Explicit TopK above default EvidenceLimit (8) honors TopK up to MaxQueryTopK (100)
+	//    and scales RetrieveLimit, SupportingEvidence cap, and QueryCache key accordingly.
+	resDefault, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: makeAuth("req-top-default"),
+		Question:      "operational handbook",
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence(TopK=0): %v", err)
+	}
+	if len(resDefault.Evidence.Items) != 8 {
+		t.Fatalf("TopK=0 returned %d items, want default 8", len(resDefault.Evidence.Items))
+	}
+
+	resTop18, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: makeAuth("req-top-18"),
+		Question:      "operational handbook",
+		TopK:          18,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence(TopK=18): %v", err)
+	}
+	if len(resTop18.Evidence.Items) != 18 {
+		t.Fatalf("TopK=18 returned %d items, want 18", len(resTop18.Evidence.Items))
+	}
+	if len(resTop18.Evidence.SupportingEvidence) != 18 {
+		t.Fatalf("TopK=18 returned %d supporting chunks, want 18", len(resTop18.Evidence.SupportingEvidence))
+	}
+
+	resTop3, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: makeAuth("req-top-3"),
+		Question:      "operational handbook",
+		TopK:          3,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence(TopK=3): %v", err)
+	}
+	if len(resTop3.Evidence.Items) != 3 {
+		t.Fatalf("TopK=3 returned %d items, want 3", len(resTop3.Evidence.Items))
 	}
 }
