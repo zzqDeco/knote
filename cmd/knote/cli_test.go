@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -615,6 +616,44 @@ func newInMemoryOpenFGAHTTPServer(t *testing.T, storeID, modelID string, localFG
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case prefix + "/read":
+			var req struct {
+				TupleKey *struct {
+					User     string `json:"user"`
+					Relation string `json:"relation"`
+					Object   string `json:"object"`
+				} `json:"tuple_key"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var filter authz.Tuple
+			if req.TupleKey != nil {
+				filter = authz.Tuple{
+					User:     req.TupleKey.User,
+					Relation: req.TupleKey.Relation,
+					Object:   req.TupleKey.Object,
+				}
+			}
+			tuples, err := localFGA.ReadTuples(r.Context(), storeID, filter)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			items := make([]map[string]any, 0, len(tuples))
+			for _, tp := range tuples {
+				items = append(items, map[string]any{
+					"key": map[string]any{
+						"user":     tp.User,
+						"relation": tp.Relation,
+						"object":   tp.Object,
+					},
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tuples":             items,
+				"continuation_token": "",
+			})
+
 		case prefix + "/write":
 			var req struct {
 				AuthorizationModelID string `json:"authorization_model_id"`
@@ -770,6 +809,7 @@ func clearKnoteEnv(t *testing.T) {
 		permissionedIdentityWatermarkEnv,
 		openFGAEndpointEnv,
 		openFGAStoreIDEnv,
+		openFGAStoreNameEnv,
 		openFGAModelIDEnv,
 		openFGATimeoutEnv,
 		openFGAConsistencyEnv,
@@ -803,5 +843,254 @@ func clearKnoteEnv(t *testing.T) {
 		authz.APITokenEnv,
 	} {
 		t.Setenv(name, "")
+	}
+}
+
+func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
+	clearKnoteEnv(t)
+
+	const (
+		storeID    = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID    = "01GAHCE4YVKPQEKZQHT2R89MQV"
+		jwtSecret  = "knote-auto-bootstrap-test-secret-32-bytes"
+		adminToken = "knote-admin-reconcile-secret"
+	)
+
+	var (
+		mu             sync.Mutex
+		createdStore   string
+		writtenModel   []byte
+		currentLocal   *authz.LocalAuthorizer
+		storeCreated   bool
+	)
+	resetFGA := func() {
+		fga, err := authz.NewLocalAuthorizer(modelID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		currentLocal = fga
+		mu.Unlock()
+	}
+	resetFGA()
+
+	fgaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		fga := currentLocal
+		mu.Unlock()
+
+		prefix := "/stores/" + storeID
+		switch {
+		case r.URL.Path == "/stores" && r.Method == http.MethodGet:
+			mu.Lock()
+			var stores []map[string]any
+			if storeCreated {
+				stores = append(stores, map[string]any{
+					"id":         storeID,
+					"name":       createdStore,
+					"created_at": time.Now().UTC().Format(time.RFC3339),
+					"updated_at": time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"stores": stores, "continuation_token": ""})
+		case r.URL.Path == "/stores" && r.Method == http.MethodPost:
+			var body struct {
+				Name string `json:"name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			createdStore = body.Name
+			storeCreated = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         storeID,
+				"name":       body.Name,
+				"created_at": time.Now().UTC().Format(time.RFC3339),
+				"updated_at": time.Now().UTC().Format(time.RFC3339),
+			})
+		case r.URL.Path == prefix+"/authorization-models" && r.Method == http.MethodGet:
+			mu.Lock()
+			raw := writtenModel
+			mu.Unlock()
+			var models []map[string]any
+			if len(raw) > 0 {
+				var parsed map[string]any
+				_ = json.Unmarshal(raw, &parsed)
+				parsed["id"] = modelID
+				models = append(models, parsed)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"authorization_models": models, "continuation_token": ""})
+		case r.URL.Path == prefix+"/authorization-models" && r.Method == http.MethodPost:
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			writtenModel = raw
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"authorization_model_id": modelID})
+		case r.URL.Path == prefix+"/read":
+			var req struct {
+				TupleKey *struct {
+					User     string `json:"user"`
+					Relation string `json:"relation"`
+					Object   string `json:"object"`
+				} `json:"tuple_key"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var filter authz.Tuple
+			if req.TupleKey != nil {
+				filter = authz.Tuple{User: req.TupleKey.User, Relation: req.TupleKey.Relation, Object: req.TupleKey.Object}
+			}
+			tuples, err := fga.ReadTuples(r.Context(), storeID, filter)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			items := make([]map[string]any, 0, len(tuples))
+			for _, tp := range tuples {
+				items = append(items, map[string]any{
+					"key":       map[string]any{"user": tp.User, "relation": tp.Relation, "object": tp.Object},
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tuples": items, "continuation_token": ""})
+		case r.URL.Path == prefix+"/write":
+			var req struct {
+				AuthorizationModelID string `json:"authorization_model_id"`
+				Writes               *struct {
+					TupleKeys []struct {
+						User     string `json:"user"`
+						Relation string `json:"relation"`
+						Object   string `json:"object"`
+					} `json:"tuple_keys"`
+				} `json:"writes"`
+				Deletes *struct {
+					TupleKeys []struct {
+						User     string `json:"user"`
+						Relation string `json:"relation"`
+						Object   string `json:"object"`
+					} `json:"tuple_keys"`
+				} `json:"deletes"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			tw := authz.TupleWriteRequest{StoreID: storeID, AuthorizationModelID: req.AuthorizationModelID}
+			if req.Writes != nil {
+				for _, tk := range req.Writes.TupleKeys {
+					tw.Writes = append(tw.Writes, authz.Tuple{User: tk.User, Relation: tk.Relation, Object: tk.Object})
+				}
+			}
+			if req.Deletes != nil {
+				for _, tk := range req.Deletes.TupleKeys {
+					tw.Deletes = append(tw.Deletes, authz.Tuple{User: tk.User, Relation: tk.Relation, Object: tk.Object})
+				}
+			}
+			if err := fga.ApplyTupleChanges(r.Context(), tw); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		case r.URL.Path == prefix+"/check":
+			var req struct {
+				AuthorizationModelID string `json:"authorization_model_id"`
+				TupleKey             struct {
+					User     string `json:"user"`
+					Relation string `json:"relation"`
+					Object   string `json:"object"`
+				} `json:"tuple_key"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			dec, err := fga.Check(r.Context(), authz.CheckRequest{
+				User: req.TupleKey.User, Relation: req.TupleKey.Relation, Object: req.TupleKey.Object,
+				AuthorizationModelID: req.AuthorizationModelID,
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"allowed": dec.Allowed})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fgaSrv.Close()
+
+	// Note: KNOTE_OPENFGA_STORE_ID and KNOTE_OPENFGA_MODEL_ID are intentionally UNSET!
+	t.Setenv(openFGAEndpointEnv, fgaSrv.URL)
+	t.Setenv(authz.APITokenEnv, "test-openfga-token")
+	t.Setenv(mcpJWTSecretEnv, jwtSecret)
+	t.Setenv(adminTokenEnv, adminToken)
+
+	dataDir := t.TempDir()
+	opts, code, err := parseServeFlags([]string{
+		"--data-dir", dataDir,
+		"--tenant", "acme",
+		"--kb", "EngKB",
+		"--org", "acme",
+		"--bootstrap-admin", "alice",
+	}, io.Discard)
+	if err != nil || code != 0 {
+		t.Fatalf("parseServeFlags: code=%d err=%v", code, err)
+	}
+
+	// 1. First boot auto-creates store & uploads embedded model, then alice writes a doc.
+	rt1, err := buildServeRuntime(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime boot 1: %v", err)
+	}
+	srv1 := httptest.NewServer(rt1.HTTPHandler)
+	aliceTok, err := gateway.SignHS256Token([]byte(jwtSecret), gateway.JWTClaims{
+		Subject:           "alice",
+		IdentityWatermark: "wm_alice",
+		SessionID:         "sess_alice",
+		ExpiresAt:         time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReq, _ := http.NewRequest(http.MethodPut, srv1.URL+"/v1/documents/eng/runbook.md", strings.NewReader("# Runbook\n\nAuto-bootstrap works.\n"))
+	putReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	putReq.Header.Set("Content-Type", "text/markdown")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT doc failed: resp=%v err=%v", putResp, err)
+	}
+	_ = putResp.Body.Close()
+	srv1.Close()
+	_ = rt1.Close()
+
+	// 2. Simulate ephemeral OpenFGA memory restart: tuples wiped, store remains empty.
+	resetFGA()
+
+	// 3. Second boot detects missing KB tuple and automatically self-heals all tuples!
+	rt2, err := buildServeRuntime(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("buildServeRuntime boot 2: %v", err)
+	}
+	defer func() { _ = rt2.Close() }()
+	srv2 := httptest.NewServer(rt2.HTTPHandler)
+	defer srv2.Close()
+
+	getReq, _ := http.NewRequest(http.MethodGet, srv2.URL+"/v1/documents/eng/runbook.md", nil)
+	getReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil || getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET doc after FGA wipe + restart failed: resp=%v err=%v", getResp, err)
+	}
+	_ = getResp.Body.Close()
+
+	// 4. Test CLI `knote revoke --reconcile --prune --json` against /v1/admin/reconcile.
+	var stdout, stderr bytes.Buffer
+	exitCode := runCLI([]string{"revoke", "--endpoint", srv2.URL, "--reconcile", "--prune", "--json"}, nil, &stdout, &stderr)
+	if exitCode != 0 {
+		t.Fatalf("knote revoke --reconcile failed: code=%d stderr=%s", exitCode, stderr.String())
+	}
+	var recOut gateway.ReconcileResult
+	if err := json.Unmarshal(stdout.Bytes(), &recOut); err != nil {
+		t.Fatalf("decode reconcile output %q: %v", stdout.String(), err)
+	}
+	if recOut.AuthoritativeCount == 0 || recOut.WrittenCount != 0 || recOut.DeletedCount != 0 {
+		t.Fatalf("unexpected reconcile result after clean heal: %+v", recOut)
 	}
 }

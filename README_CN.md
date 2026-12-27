@@ -70,7 +70,7 @@ flowchart TB
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
 ```
 
-### 2. 启动 OpenFGA 并导入模型
+### 2. 启动 OpenFGA（零手工自动初始化）
 
 ```bash
 docker run -d --name knote-openfga -p 127.0.0.1:8080:8080 \
@@ -80,7 +80,7 @@ docker run -d --name knote-openfga -p 127.0.0.1:8080:8080 \
   --authn-preshared-keys dev-openfga-token
 ```
 
-将 [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) 导入新建 Store，记录 `KNOTE_OPENFGA_STORE_ID` 与 `KNOTE_OPENFGA_MODEL_ID`。
+或者直接执行 `docker compose up -d` 一键拉起全套本地服务：`knote serve` 会自动幂等创建/复用 OpenFGA Store、上传内嵌的 OpenFGA 1.1 模型，并在检测到 OpenFGA 为空（例如内存模式重启）时从 `controlstore` 自动重放全部权威 Tuples。（生产环境仍可显式设置 `KNOTE_OPENFGA_STORE_ID` 与 `KNOTE_OPENFGA_MODEL_ID` 固定版本。）
 
 ### 3. 启动 `knote serve`
 
@@ -89,8 +89,6 @@ docker run -d --name knote-openfga -p 127.0.0.1:8080:8080 \
 ```bash
 export KNOTE_OPENFGA_ENDPOINT=http://127.0.0.1:8080
 export KNOTE_OPENFGA_API_TOKEN=dev-openfga-token
-export KNOTE_OPENFGA_STORE_ID=<store-ulid>
-export KNOTE_OPENFGA_MODEL_ID=<model-ulid>
 export KNOTE_MCP_JWT_SECRET="replace-with-32-byte-random-secret"
 
 ./bin/knote serve \

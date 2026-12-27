@@ -192,6 +192,30 @@ func structuralTupleSnapshot(state *kbState) (map[authz.Tuple]struct{}, error) {
 	return set, nil
 }
 
+func authoritativeTuplesFromState(state *kbState) ([]authz.Tuple, error) {
+	set, err := structuralTupleSnapshot(state)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range state.ACLGrants {
+		t := authz.Tuple{
+			User:     g.SubjectRef,
+			Relation: g.Relation,
+			Object:   g.ObjectRef,
+		}
+		if err := t.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: invalid acl grant tuple %+v: %v", ErrInvalidInput, t, err)
+		}
+		set[t] = struct{}{}
+	}
+	out := make([]authz.Tuple, 0, len(set))
+	for t := range set {
+		out = append(out, t)
+	}
+	sortTuples(out)
+	return out, nil
+}
+
 func diffTupleSets(before, after map[authz.Tuple]struct{}) (writes, deletes []authz.Tuple) {
 	for t := range before {
 		if _, ok := after[t]; !ok {

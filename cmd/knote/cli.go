@@ -174,6 +174,8 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 	sourcesRaw := fs.String("source", "", "comma-separated source file paths or folder prefixes to revoke")
 	retire := fs.Bool("retire", false, "globally retire resources in addition to cache epoch invalidation")
 	refresh := fs.Bool("refresh", false, "trigger /v1/admin/refresh instead of /v1/admin/revoke")
+	reconcile := fs.Bool("reconcile", false, "trigger /v1/admin/reconcile to replay authoritative controlstore tuples into OpenFGA")
+	prune := fs.Bool("prune", false, "with --reconcile, also delete OpenFGA tuples absent from controlstore")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -196,8 +198,21 @@ func runRevokeCommand(args []string, stdout, stderr io.Writer) int {
 
 	var targetURL string
 	var bodyBytes []byte
+	if *refresh && *reconcile {
+		fmt.Fprintln(stderr, "--refresh and --reconcile cannot be combined")
+		return 2
+	}
 	if *refresh {
 		targetURL = baseURL + "/v1/admin/refresh"
+	} else if *reconcile {
+		targetURL = baseURL + "/v1/admin/reconcile"
+		bodyBytes, err = json.Marshal(struct {
+			Prune bool `json:"prune,omitempty"`
+		}{Prune: *prune})
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	} else {
 		var resourceIDs []protocol.ResourceID
 		for _, part := range strings.Split(*resourcesRaw, ",") {

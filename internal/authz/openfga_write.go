@@ -11,7 +11,11 @@ import (
 
 // MaxTupleOperationsPerWrite keeps each OpenFGA transaction within the
 // service's default tuple-write limit.
-const MaxTupleOperationsPerWrite = 100
+const (
+	MaxTupleOperationsPerWrite = 100
+	MaxReconcileReadTuples     = 1_000_000
+	defaultReadTuplePageSize   = 100
+)
 
 type TupleWriteRequest struct {
 	StoreID              string  `json:"store_id"`
@@ -67,6 +71,13 @@ type TupleWriter interface {
 	ApplyTupleChanges(context.Context, TupleWriteRequest) error
 }
 
+// TupleReader reads tuples from an authorization store with optional exact
+// field filters (empty fields act as wildcards) and returns canonical sorted
+// unique tuples.
+type TupleReader interface {
+	ReadTuples(ctx context.Context, storeID string, filter Tuple) ([]Tuple, error)
+}
+
 type TupleWriterFunc func(context.Context, TupleWriteRequest) error
 
 func (f TupleWriterFunc) ApplyTupleChanges(ctx context.Context, request TupleWriteRequest) error {
@@ -76,7 +87,11 @@ func (f TupleWriterFunc) ApplyTupleChanges(ctx context.Context, request TupleWri
 	return f(ctx, request)
 }
 
-var _ TupleWriter = (*OpenFGAAuthorizer)(nil)
+var (
+	_ TupleWriter = (*OpenFGAAuthorizer)(nil)
+	_ TupleReader = (*OpenFGAAuthorizer)(nil)
+	_ TupleReader = (*LocalAuthorizer)(nil)
+)
 
 // ApplyTupleChanges writes deterministic transactional batches. Duplicate
 // writes and missing deletes are ignored so retrying a partial reconciliation
@@ -230,4 +245,90 @@ func openFGAWriteBatches(request TupleWriteRequest) ([]TupleWriteRequest, error)
 	}
 	flush()
 	return batches, nil
+}
+
+// ReadTuples paginates OpenFGA Read over storeID using optional filter fields
+// (empty fields act as wildcards) and returns deduplicated tuples in canonical
+// order.
+func (a *OpenFGAAuthorizer) ReadTuples(ctx context.Context, storeID string, filter Tuple) ([]Tuple, error) {
+	if a == nil || a.client == nil || ctx == nil {
+		return nil, fmt.Errorf("%w: OpenFGA tuple reader is not initialized", ErrInvalidRequest)
+	}
+	if err := validateStoreID(storeID); err != nil {
+		return nil, err
+	}
+	if storeID != a.config.StoreID {
+		return nil, fmt.Errorf("%w: configured store %q, requested %q", ErrModelMismatch, a.config.StoreID, storeID)
+	}
+	consistency, err := a.consistency(a.config.Consistency)
+	if err != nil {
+		return nil, err
+	}
+
+	var body fgaclient.ClientReadRequest
+	if filter.User != "" {
+		u := filter.User
+		body.User = &u
+	}
+	if filter.Relation != "" {
+		r := filter.Relation
+		body.Relation = &r
+	}
+	if filter.Object != "" {
+		o := filter.Object
+		body.Object = &o
+	}
+
+	pageSize := int32(defaultReadTuplePageSize)
+	continuation := ""
+	seen := make(map[Tuple]struct{})
+	out := make([]Tuple, 0)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, contextFailure(err)
+		}
+		callCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
+		opts := fgaclient.ClientReadOptions{
+			StoreId:     openfga.PtrString(storeID),
+			PageSize:    &pageSize,
+			Consistency: consistency,
+		}
+		if continuation != "" {
+			tok := continuation
+			opts.ContinuationToken = &tok
+		}
+		resp, err := a.client.Read(callCtx).Body(body).Options(opts).Execute()
+		cancel()
+		if err != nil {
+			return nil, classifyOpenFGAError(ctx, err)
+		}
+		if resp == nil {
+			return nil, fmt.Errorf("%w: tuple read response is nil", ErrMalformedResponse)
+		}
+		for _, item := range resp.GetTuples() {
+			key := item.GetKey()
+			t := Tuple{
+				User:     key.GetUser(),
+				Relation: key.GetRelation(),
+				Object:   key.GetObject(),
+			}
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			if len(seen) >= MaxReconcileReadTuples {
+				return nil, fmt.Errorf("%w: OpenFGA store exceeds %d tuples", ErrUnavailable, MaxReconcileReadTuples)
+			}
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+		next := resp.GetContinuationToken()
+		if next == "" || next == continuation {
+			break
+		}
+		continuation = next
+	}
+
+	sort.Slice(out, func(i, j int) bool { return tupleLess(out[i], out[j]) })
+	return out, nil
 }

@@ -70,7 +70,7 @@ See [`doc/architecture.md`](doc/architecture.md) and [`AGENTS.md`](AGENTS.md) fo
 CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
 ```
 
-### 2. Start OpenFGA & Import the Authorization Model
+### 2. Start OpenFGA (Auto-Bootstrapped)
 
 ```bash
 docker run -d --name knote-openfga -p 127.0.0.1:8080:8080 \
@@ -80,7 +80,7 @@ docker run -d --name knote-openfga -p 127.0.0.1:8080:8080 \
   --authn-preshared-keys dev-openfga-token
 ```
 
-Import [`internal/authz/model/authorization.fga`](internal/authz/model/authorization.fga) into a new OpenFGA store and record `KNOTE_OPENFGA_STORE_ID` and `KNOTE_OPENFGA_MODEL_ID`.
+Or launch the full local stack in one command with `docker compose up -d` — `knote serve` automatically creates/reuses the OpenFGA store, uploads the embedded OpenFGA 1.1 model, and replays authoritative tuples from `controlstore` if OpenFGA starts empty. (Set `KNOTE_OPENFGA_STORE_ID` and `KNOTE_OPENFGA_MODEL_ID` explicitly to pin IDs in production.)
 
 ### 3. Start `knote serve` with Managed Storage
 
@@ -89,8 +89,6 @@ Import [`internal/authz/model/authorization.fga`](internal/authz/model/authoriza
 ```bash
 export KNOTE_OPENFGA_ENDPOINT=http://127.0.0.1:8080
 export KNOTE_OPENFGA_API_TOKEN=dev-openfga-token
-export KNOTE_OPENFGA_STORE_ID=<store-ulid>
-export KNOTE_OPENFGA_MODEL_ID=<model-ulid>
 export KNOTE_MCP_JWT_SECRET="replace-with-32-byte-random-secret"
 
 ./bin/knote serve \

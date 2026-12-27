@@ -448,4 +448,50 @@ func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scop
 	if err != nil || decCarolReborn.Allowed {
 		t.Fatalf("expected carol denied on clean reborn doc (no zombie direct viewer): allowed=%v err=%v", decCarolReborn.Allowed, err)
 	}
+
+	// 9. AuthoritativeTuples + ReconcileOpenFGA heals a wiped/restarted empty authorizer
+	//    and optionally prunes stale tuples when prune=true.
+	wantTuples, err := store.AuthoritativeTuples(ctx, scope.TenantID, scope.KnowledgeBaseID)
+	if err != nil || len(wantTuples) == 0 {
+		t.Fatalf("AuthoritativeTuples: len=%d err=%v", len(wantTuples), err)
+	}
+	wipedFGA, err := authz.NewLocalAuthorizer(contractModelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs, err := NeedsOpenFGAReconcile(ctx, scope, contractStoreID, wipedFGA)
+	if err != nil || !needs {
+		t.Fatalf("NeedsOpenFGAReconcile on wiped FGA = (%v, %v), want (true, nil)", needs, err)
+	}
+	recRes, err := ReconcileOpenFGA(ctx, store, scope, contractStoreID, contractModelID, wipedFGA, wipedFGA, false)
+	if err != nil {
+		t.Fatalf("ReconcileOpenFGA heal: %v", err)
+	}
+	if recRes.AuthoritativeCount != len(wantTuples) || recRes.WrittenCount != len(wantTuples) || recRes.DeletedCount != 0 {
+		t.Fatalf("ReconcileOpenFGA heal result = %+v, want auth=%d written=%d deleted=0", recRes, len(wantTuples), len(wantTuples))
+	}
+	needsAfter, err := NeedsOpenFGAReconcile(ctx, scope, contractStoreID, wipedFGA)
+	if err != nil || needsAfter {
+		t.Fatalf("NeedsOpenFGAReconcile after heal = (%v, %v), want (false, nil)", needsAfter, err)
+	}
+	decHealed, err := wipedFGA.Check(ctx, authz.CheckRequest{
+		User: "user:alice", Relation: authz.RelationCanView, Object: rebornRes.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || !decHealed.Allowed {
+		t.Fatalf("expected alice allowed on healed FGA: allowed=%v err=%v", decHealed.Allowed, err)
+	}
+	// Inject a stale tuple and verify prune=true removes it.
+	stale := authz.Tuple{User: "user:carol", Relation: authz.RelationViewer, Object: rebornRes.Document.AuthzObject}
+	if err := wipedFGA.ApplyTupleChanges(ctx, authz.TupleWriteRequest{
+		StoreID: contractStoreID, AuthorizationModelID: contractModelID, Writes: []authz.Tuple{stale},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pruneRes, err := ReconcileOpenFGA(ctx, store, scope, contractStoreID, contractModelID, wipedFGA, wipedFGA, true)
+	if err != nil {
+		t.Fatalf("ReconcileOpenFGA prune: %v", err)
+	}
+	if pruneRes.WrittenCount != 0 || pruneRes.DeletedCount != 1 {
+		t.Fatalf("ReconcileOpenFGA prune result = %+v, want written=0 deleted=1", pruneRes)
+	}
 }

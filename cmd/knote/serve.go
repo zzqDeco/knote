@@ -57,11 +57,12 @@ type serveOptions struct {
 	DataDir        string
 	DBURL          string
 	ObjectStore    string
-	TenantID       string
-	KBID           string
-	OrgID          string
-	BootstrapAdmin string
-	ReadOnly       bool
+	TenantID         string
+	KBID             string
+	OrgID            string
+	OpenFGAStoreName string
+	BootstrapAdmin   string
+	ReadOnly         bool
 	ListenAddr     string
 	MCPStdio       bool
 	AllowedOrigins []string
@@ -192,6 +193,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 	tenantID := fs.String("tenant", envOrDefault(tenantIDEnv, "local"), "tenant identifier for managed online storage")
 	kbID := fs.String("kb", envOrDefault(kbIDEnv, "KnoteKB"), "knowledge base identifier for managed online storage")
 	orgID := fs.String("org", envOrDefault(orgIDEnv, "default"), "organization identifier for managed online storage")
+	openFGAStoreName := fs.String("openfga-store-name", strings.TrimSpace(os.Getenv(openFGAStoreNameEnv)), "OpenFGA store name used for auto-bootstrap when KNOTE_OPENFGA_STORE_ID is unset")
 	bootstrapAdmin := fs.String("bootstrap-admin", strings.TrimSpace(os.Getenv(bootstrapAdminEnv)), "initial organization admin user ID (idempotent)")
 	readOnly := fs.Bool("read-only", defaultReadOnly, "disable mutating document CRUD endpoints and MCP write tools")
 	listen := fs.String("listen", "127.0.0.1:8090", "HTTP listen address")
@@ -227,10 +229,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveOptions, int, error)
 		DataDir:        strings.TrimSpace(*dataDir),
 		DBURL:          strings.TrimSpace(*dbURL),
 		ObjectStore:    strings.TrimSpace(*objectStore),
-		TenantID:       strings.TrimSpace(*tenantID),
-		KBID:           strings.TrimSpace(*kbID),
-		OrgID:          strings.TrimSpace(*orgID),
-		BootstrapAdmin: strings.TrimSpace(*bootstrapAdmin),
+		TenantID:         strings.TrimSpace(*tenantID),
+		KBID:             strings.TrimSpace(*kbID),
+		OrgID:            strings.TrimSpace(*orgID),
+		OpenFGAStoreName: strings.TrimSpace(*openFGAStoreName),
+		BootstrapAdmin:   strings.TrimSpace(*bootstrapAdmin),
 		ReadOnly:       *readOnly,
 		ListenAddr:     strings.TrimSpace(*listen),
 		MCPStdio:       *mcpStdio,
@@ -259,10 +262,37 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 	backendName := permissionedBackendHybrid
 
-	openFGA, err := loadServeOpenFGAConfig()
+	scope := controlstore.Scope{
+		TenantID:        opts.TenantID,
+		KnowledgeBaseID: opts.KBID,
+		OrganizationID:  opts.OrgID,
+	}
+	if scope.TenantID == "" {
+		scope.TenantID = "local"
+	}
+	if scope.KnowledgeBaseID == "" {
+		scope.KnowledgeBaseID = "KnoteKB"
+	}
+	if scope.OrganizationID == "" {
+		scope.OrganizationID = "default"
+	}
+	if err := scope.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid managed storage scope: %w", err)
+	}
+
+	defaultStoreName := opts.OpenFGAStoreName
+	if defaultStoreName == "" {
+		defaultStoreName = fmt.Sprintf("knote-%s-%s", scope.TenantID, scope.KnowledgeBaseID)
+	}
+	bootstrapOpts, err := loadServeOpenFGABootstrapOptions(defaultStoreName)
 	if err != nil {
 		return nil, err
 	}
+	bootstrapRes, err := authz.BootstrapOpenFGA(ctx, bootstrapOpts)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap OpenFGA: %w", err)
+	}
+	openFGA := bootstrapRes.Config
 	protocolConsistency := protocol.ConsistencyHigherConsistency
 	if openFGA.Consistency == authz.ConsistencyMinimizeLatency {
 		protocolConsistency = protocol.ConsistencyMinimizeLatency
@@ -419,23 +449,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if err != nil {
 		return nil, err
 	}
-	scope := controlstore.Scope{
-		TenantID:        opts.TenantID,
-		KnowledgeBaseID: opts.KBID,
-		OrganizationID:  opts.OrgID,
-	}
-	if scope.TenantID == "" {
-		scope.TenantID = "local"
-	}
-	if scope.KnowledgeBaseID == "" {
-		scope.KnowledgeBaseID = "KnoteKB"
-	}
-	if scope.OrganizationID == "" {
-		scope.OrganizationID = "default"
-	}
-	if err := scope.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid managed storage scope: %w", err)
-	}
 
 	ctrlStore, err = controlstore.Open(ctx, dbDSN)
 	if err != nil {
@@ -455,6 +468,22 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 	if err := drainControlstoreOutbox(ctx, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer); err != nil {
 		return nil, fmt.Errorf("drain initial OpenFGA outbox: %w", err)
+	}
+	if !opts.ReadOnly {
+		needReconcile := bootstrapRes.StoreCreated
+		if !needReconcile {
+			needReconcile, err = controlstore.NeedsOpenFGAReconcile(ctx, scope, openFGA.StoreID, authorizer)
+			if err != nil {
+				return nil, fmt.Errorf("probe OpenFGA tuple state: %w", err)
+			}
+		}
+		if needReconcile {
+			if _, err := controlstore.ReconcileOpenFGA(
+				ctx, ctrlStore, scope, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, authorizer, false,
+			); err != nil {
+				return nil, fmt.Errorf("reconcile authoritative OpenFGA tuples: %w", err)
+			}
+		}
 	}
 
 	outboxCtx, cancel := context.WithCancel(context.Background())
@@ -565,11 +594,25 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if permMgr != nil {
 		mcpHandler.SetPermissionManager(permMgr, opts.ReadOnly)
 	}
+	reconciler := gateway.TupleReconcilerFunc(func(callCtx context.Context, prune bool) (gateway.ReconcileResult, error) {
+		res, err := controlstore.ReconcileOpenFGA(
+			callCtx, ctrlStore, scope, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, authorizer, prune,
+		)
+		if err != nil {
+			return gateway.ReconcileResult{}, err
+		}
+		return gateway.ReconcileResult{
+			AuthoritativeCount: res.AuthoritativeCount,
+			WrittenCount:       res.WrittenCount,
+			DeletedCount:       res.DeletedCount,
+		}, nil
+	})
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
 		Service:               service,
 		Scope:                 scopeMgr,
 		Documents:             docMgr,
 		Permissions:           permMgr,
+		Reconciler:            reconciler,
 		ReadOnly:              opts.ReadOnly,
 		Authenticator:         authBackend,
 		AdminToken:            adminToken,

@@ -470,6 +470,36 @@ func (a *LocalAuthorizer) Tuples() []Tuple {
 	return a.sortedTuplesLocked()
 }
 
+// ReadTuples implements TupleReader against the local in-memory tuple snapshot.
+func (a *LocalAuthorizer) ReadTuples(ctx context.Context, _ string, filter Tuple) ([]Tuple, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("%w: context is nil", ErrInvalidRequest)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, contextFailure(err)
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	all := a.sortedTuplesLocked()
+	if filter.User == "" && filter.Relation == "" && filter.Object == "" {
+		return all, nil
+	}
+	matched := make([]Tuple, 0)
+	for _, t := range all {
+		if filter.User != "" && t.User != filter.User {
+			continue
+		}
+		if filter.Relation != "" && t.Relation != filter.Relation {
+			continue
+		}
+		if filter.Object != "" && t.Object != filter.Object {
+			continue
+		}
+		matched = append(matched, t)
+	}
+	return matched, nil
+}
+
 func (a *LocalAuthorizer) Check(ctx context.Context, request CheckRequest) (Decision, error) {
 	decision := deniedDecision(request.AuthorizationModelID, "")
 	if ctx == nil {

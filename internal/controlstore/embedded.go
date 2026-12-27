@@ -758,6 +758,19 @@ func (s *EmbeddedStore) AckFGAOutbox(ctx context.Context, id int64) error {
 	return nil
 }
 
+func (s *EmbeddedStore) AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.kbs[kbKey(tenantID, kbID)]
+	if !ok {
+		return nil, fmt.Errorf("%w: knowledge base %s/%s", ErrNotFound, tenantID, kbID)
+	}
+	return authoritativeTuplesFromState(st)
+}
+
 func (s *EmbeddedStore) Close() error {
 	return nil
 }

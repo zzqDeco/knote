@@ -21,6 +21,7 @@ const (
 	permissionedIdentityWatermarkEnv = "KNOTE_PERMISSIONED_IDENTITY_WATERMARK"
 	openFGAEndpointEnv               = "KNOTE_OPENFGA_ENDPOINT"
 	openFGAStoreIDEnv                = "KNOTE_OPENFGA_STORE_ID"
+	openFGAStoreNameEnv              = "KNOTE_OPENFGA_STORE_NAME"
 	openFGAModelIDEnv                = "KNOTE_OPENFGA_MODEL_ID"
 	openFGATimeoutEnv                = "KNOTE_OPENFGA_TIMEOUT"
 	openFGAConsistencyEnv            = "KNOTE_OPENFGA_CONSISTENCY"
@@ -93,27 +94,26 @@ func permissionedFixturePrincipal() (string, error) {
 	}
 }
 
-func loadServeOpenFGAConfig() (authz.OpenFGAConfig, error) {
+func loadServeOpenFGABootstrapOptions(defaultStoreName string) (authz.OpenFGABootstrapOptions, error) {
 	endpoint, err := requiredPermissionedEnv(openFGAEndpointEnv)
 	if err != nil {
-		return authz.OpenFGAConfig{}, err
+		return authz.OpenFGABootstrapOptions{}, err
 	}
-	storeID, err := requiredPermissionedEnv(openFGAStoreIDEnv)
+	apiToken, err := requiredPermissionedEnv(authz.APITokenEnv)
 	if err != nil {
-		return authz.OpenFGAConfig{}, err
+		return authz.OpenFGABootstrapOptions{}, err
 	}
-	modelID, err := requiredPermissionedEnv(openFGAModelIDEnv)
-	if err != nil {
-		return authz.OpenFGAConfig{}, err
-	}
-	if _, err := requiredPermissionedEnv(authz.APITokenEnv); err != nil {
-		return authz.OpenFGAConfig{}, err
+	storeID := strings.TrimSpace(os.Getenv(openFGAStoreIDEnv))
+	modelID := strings.TrimSpace(os.Getenv(openFGAModelIDEnv))
+	storeName := strings.TrimSpace(os.Getenv(openFGAStoreNameEnv))
+	if storeName == "" {
+		storeName = strings.TrimSpace(defaultStoreName)
 	}
 	timeout := defaultOpenFGATimeout
 	if value := strings.TrimSpace(os.Getenv(openFGATimeoutEnv)); value != "" {
 		timeout, err = time.ParseDuration(value)
 		if err != nil || timeout <= 0 {
-			return authz.OpenFGAConfig{}, fmt.Errorf("%s must be a positive duration", openFGATimeoutEnv)
+			return authz.OpenFGABootstrapOptions{}, fmt.Errorf("%s must be a positive duration", openFGATimeoutEnv)
 		}
 	}
 	consistency := authz.ConsistencyHigherConsistency
@@ -123,12 +123,14 @@ func loadServeOpenFGAConfig() (authz.OpenFGAConfig, error) {
 		case string(authz.ConsistencyMinimizeLatency):
 			consistency = authz.ConsistencyMinimizeLatency
 		default:
-			return authz.OpenFGAConfig{}, fmt.Errorf("%s has unsupported value %q", openFGAConsistencyEnv, value)
+			return authz.OpenFGABootstrapOptions{}, fmt.Errorf("%s has unsupported value %q", openFGAConsistencyEnv, value)
 		}
 	}
-	return authz.OpenFGAConfig{
+	return authz.OpenFGABootstrapOptions{
 		Endpoint:             endpoint,
+		APIToken:             apiToken,
 		StoreID:              storeID,
+		StoreName:            storeName,
 		AuthorizationModelID: modelID,
 		Timeout:              timeout,
 		Consistency:          consistency,

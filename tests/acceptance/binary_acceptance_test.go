@@ -533,6 +533,44 @@ func newMockOpenFGAServer(t *testing.T) *mockOpenFGAServer {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case prefix + "/read":
+			var req struct {
+				TupleKey *struct {
+					User     string `json:"user"`
+					Relation string `json:"relation"`
+					Object   string `json:"object"`
+				} `json:"tuple_key"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var filter authz.Tuple
+			if req.TupleKey != nil {
+				filter = authz.Tuple{
+					User:     req.TupleKey.User,
+					Relation: req.TupleKey.Relation,
+					Object:   req.TupleKey.Object,
+				}
+			}
+			tuples, err := localFGA.ReadTuples(r.Context(), acceptanceStoreID, filter)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			items := make([]map[string]any, 0, len(tuples))
+			for _, tp := range tuples {
+				items = append(items, map[string]any{
+					"key": map[string]any{
+						"user":     tp.User,
+						"relation": tp.Relation,
+						"object":   tp.Object,
+					},
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tuples":             items,
+				"continuation_token": "",
+			})
+
 		case prefix + "/write":
 			var req struct {
 				AuthorizationModelID string `json:"authorization_model_id"`
