@@ -1,0 +1,178 @@
+# Production HA reference topology for knote.
+#
+# Stack:
+#   - postgres        : knote controlstore (PostgreSQL 17)
+#   - openfga-db      : OpenFGA ReBAC datastore (PostgreSQL 17)
+#   - openfga-migrate : One-shot OpenFGA schema migration
+#   - openfga         : OpenFGA 1.1 server (preshared API token)
+#   - redis           : Multi-replica cluster epoch & distributed rate limiting
+#   - minio           : Self-hosted S3-compatible CAS blob store (swap KNOTE_OBJECT_STORE
+#                       for AWS S3, Aliyun OSS, or Cloudflare R2 in managed clouds)
+#   - knote           : Published multi-arch distroless GHCR image
+#
+# Usage:
+#   cp .env.example .env  # or export the required secrets below
+#   docker compose -f deploy/docker-compose.prod.yml up -d
+#
+# To run multiple knote replicas behind a load balancer, remove the fixed host
+# port binding or deploy via Kubernetes/Nomad sharing the same PostgreSQL,
+# OpenFGA, Redis, and S3 bucket.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${KNOTE_PG_USER:-knote}
+      POSTGRES_PASSWORD: ${KNOTE_PG_PASSWORD:?set KNOTE_PG_PASSWORD}
+      POSTGRES_DB: ${KNOTE_PG_DB:-knote}
+    volumes:
+      - knote_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KNOTE_PG_USER:-knote} -d ${KNOTE_PG_DB:-knote}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  openfga-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${OPENFGA_PG_USER:-openfga}
+      POSTGRES_PASSWORD: ${OPENFGA_PG_PASSWORD:?set OPENFGA_PG_PASSWORD}
+      POSTGRES_DB: ${OPENFGA_PG_DB:-openfga}
+    volumes:
+      - openfga_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${OPENFGA_PG_USER:-openfga} -d ${OPENFGA_PG_DB:-openfga}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  openfga-migrate:
+    image: openfga/openfga:v1.15.1
+    depends_on:
+      openfga-db:
+        condition: service_healthy
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://${OPENFGA_PG_USER:-openfga}:${OPENFGA_PG_PASSWORD}@openfga-db:5432/${OPENFGA_PG_DB:-openfga}?sslmode=disable
+    command: ["migrate"]
+
+  openfga:
+    image: openfga/openfga:v1.15.1
+    restart: unless-stopped
+    depends_on:
+      openfga-migrate:
+        condition: service_completed_successfully
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://${OPENFGA_PG_USER:-openfga}:${OPENFGA_PG_PASSWORD}@openfga-db:5432/${OPENFGA_PG_DB:-openfga}?sslmode=disable
+      OPENFGA_AUTHN_METHOD: preshared
+      OPENFGA_AUTHN_PRESHARED_KEYS: ${KNOTE_OPENFGA_API_TOKEN:?set KNOTE_OPENFGA_API_TOKEN}
+      OPENFGA_PLAYGROUND_ENABLED: "false"
+    command: ["run"]
+    ports:
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/grpc_health_probe", "-addr=:8081"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    command: ["server", "/data", "--console-address", ":9001"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      S3_BUCKET: ${KNOTE_S3_BUCKET:-knote-blobs}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+        mc mb --ignore-existing "local/$$S3_BUCKET"
+
+  # Runs in the openfga pod/sidecar network namespace so loopback communication
+  # preserves knote's non-loopback HTTPS enforcement for OpenFGA.
+  knote:
+    image: ${KNOTE_IMAGE:-ghcr.io/zzqdeco/knote:latest}
+    restart: unless-stopped
+    network_mode: "service:openfga"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      openfga:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      KNOTE_OPENFGA_ENDPOINT: ${KNOTE_OPENFGA_ENDPOINT:-http://127.0.0.1:8080}
+      KNOTE_OPENFGA_API_TOKEN: ${KNOTE_OPENFGA_API_TOKEN}
+      KNOTE_OPENFGA_STORE_NAME: ${KNOTE_OPENFGA_STORE_NAME:-knote-prod}
+      KNOTE_DB_URL: ${KNOTE_DB_URL:-postgres://${KNOTE_PG_USER:-knote}:${KNOTE_PG_PASSWORD}@postgres:5432/${KNOTE_PG_DB:-knote}?sslmode=disable}
+      # For managed S3/OSS/R2 set:
+      #   s3://<bucket>/<prefix>?endpoint=https://<endpoint>&region=<region>
+      KNOTE_OBJECT_STORE: ${KNOTE_OBJECT_STORE:-s3://${KNOTE_S3_BUCKET:-knote-blobs}/knote?endpoint=http://minio:9000&region=us-east-1&path_style=true}
+      KNOTE_S3_ACCESS_KEY_ID: ${KNOTE_S3_ACCESS_KEY_ID:-${MINIO_ROOT_USER}}
+      KNOTE_S3_SECRET_ACCESS_KEY: ${KNOTE_S3_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD}}
+      KNOTE_CLUSTER_REDIS_URL: ${KNOTE_CLUSTER_REDIS_URL:-redis://redis:6379/0}
+      KNOTE_CLUSTER_SYNC_INTERVAL: ${KNOTE_CLUSTER_SYNC_INTERVAL:-100ms}
+      KNOTE_TENANT_ID: ${KNOTE_TENANT_ID:-default}
+      KNOTE_KB_ID: ${KNOTE_KB_ID:-KnoteKB}
+      KNOTE_ORG_ID: ${KNOTE_ORG_ID:-default}
+      KNOTE_BOOTSTRAP_ADMIN: ${KNOTE_BOOTSTRAP_ADMIN:-admin}
+      # Prefer KNOTE_MCP_JWKS_URL (OIDC RS256/ES256) in production:
+      KNOTE_MCP_JWKS_URL: ${KNOTE_MCP_JWKS_URL:-}
+      KNOTE_MCP_JWT_SECRET: ${KNOTE_MCP_JWT_SECRET:-}
+      KNOTE_MCP_JWT_ISSUER: ${KNOTE_MCP_JWT_ISSUER:-}
+      KNOTE_MCP_JWT_AUDIENCE: ${KNOTE_MCP_JWT_AUDIENCE:-}
+      KNOTE_ADMIN_TOKEN: ${KNOTE_ADMIN_TOKEN:?set KNOTE_ADMIN_TOKEN}
+      KNOTE_METRICS_TOKEN: ${KNOTE_METRICS_TOKEN:-}
+      KNOTE_GC_INTERVAL: ${KNOTE_GC_INTERVAL:-1h}
+      KNOTE_GC_MIN_AGE: ${KNOTE_GC_MIN_AGE:-1h}
+      KNOTE_EMBEDDING_ENDPOINT: ${KNOTE_EMBEDDING_ENDPOINT:-}
+      KNOTE_EMBEDDING_API_KEY: ${KNOTE_EMBEDDING_API_KEY:-}
+      KNOTE_EMBEDDING_MODEL: ${KNOTE_EMBEDDING_MODEL:-}
+    command:
+      - serve
+      - --listen=0.0.0.0:8090
+      - --enable-metrics=true
+
+volumes:
+  knote_pg_data:
+  openfga_pg_data:
+  redis_data:
+  minio_data:

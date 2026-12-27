@@ -1252,6 +1252,99 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 	}
 }
 
+func TestServeScheduledGCFlagsAndMetrics(t *testing.T) {
+	var stderr bytes.Buffer
+	opts, _, err := parseServeFlags([]string{"--data-dir", t.TempDir(), "--gc-interval", "30m", "--gc-min-age", "2h"}, &stderr)
+	if err != nil {
+		t.Fatalf("parseServeFlags valid gc flags: %v", err)
+	}
+	if opts.GCInterval != 30*time.Minute || opts.GCMinAge != 2*time.Hour {
+		t.Fatalf("unexpected parsed gc flags: interval=%v minAge=%v", opts.GCInterval, opts.GCMinAge)
+	}
+	if _, code, err := parseServeFlags([]string{"--data-dir", t.TempDir(), "--gc-interval", "-1s"}, &stderr); err == nil || code != 2 {
+		t.Fatalf("expected exit 2 on negative --gc-interval, got code=%d err=%v", code, err)
+	}
+	if _, code, err := parseServeFlags([]string{"--data-dir", t.TempDir(), "--gc-min-age", "-1s"}, &stderr); err == nil || code != 2 {
+		t.Fatalf("expected exit 2 on negative --gc-min-age, got code=%d err=%v", code, err)
+	}
+
+	const (
+		storeID = "01J00000000000000000000GCA"
+		modelID = "01J00000000000000000000GCM"
+		secret  = "test-scheduled-gc-jwt-secret-at-least-32-bytes"
+	)
+	localFGA, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fgaSrv := newInMemoryOpenFGAHTTPServer(t, storeID, modelID, localFGA)
+	t.Setenv("KNOTE_OPENFGA_ENDPOINT", fgaSrv.URL)
+	t.Setenv("KNOTE_OPENFGA_API_TOKEN", "test-fga-token")
+	t.Setenv("KNOTE_OPENFGA_STORE_ID", storeID)
+	t.Setenv("KNOTE_OPENFGA_MODEL_ID", modelID)
+	t.Setenv("KNOTE_MCP_JWT_SECRET", secret)
+
+	rt, err := buildServeRuntime(context.Background(), serveOptions{
+		DataDir:        t.TempDir(),
+		TenantID:       "acme",
+		KBID:           "GCKB",
+		OrgID:          "acme",
+		BootstrapAdmin: "alice",
+		GCInterval:     25 * time.Millisecond,
+		GCMinAge:       0,
+	})
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+	srv := httptest.NewServer(rt.HTTPHandler)
+	defer srv.Close()
+
+	aliceTok, err := gateway.SignHS256Token([]byte(secret), gateway.JWTClaims{
+		Subject:           "alice",
+		IdentityWatermark: "wm_alice_gc",
+		SessionID:         "sess_alice_gc",
+		ExpiresAt:         time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/documents/eng/temp.md", strings.NewReader("# Temp\n\nAuto-GC orphan body.\n"))
+	putReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	putReq.Header.Set("Content-Type", "text/markdown")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT temp.md failed: resp=%v err=%v", putResp, err)
+	}
+	_ = putResp.Body.Close()
+
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/documents/eng/temp.md", nil)
+	delReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE temp.md failed: resp=%v err=%v", delResp, err)
+	}
+	_ = delResp.Body.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var lastMetrics string
+	for time.Now().Before(deadline) {
+		mResp, err := http.Get(srv.URL + "/metrics")
+		if err == nil {
+			body, _ := io.ReadAll(mResp.Body)
+			_ = mResp.Body.Close()
+			lastMetrics = string(body)
+			if strings.Contains(lastMetrics, `knote_blob_gc_runs_total{mode="scheduled",outcome="ok"}`) &&
+				strings.Contains(lastMetrics, "knote_blob_gc_deleted_blobs_total 1") &&
+				strings.Contains(lastMetrics, "knote_outbox_pending 0") {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("scheduled GC did not sweep orphan and emit metrics in time; last /metrics:\n%s", lastMetrics)
+}
+
 func TestRateLimitRetryDelay(t *testing.T) {
 	now := time.Date(2026, 12, 27, 4, 0, 0, 0, time.UTC)
 	cases := []struct {

@@ -41,6 +41,18 @@ type adminActionKey struct {
 	status string
 }
 
+type blobGCKey struct {
+	mode    string
+	outcome string
+}
+
+// OutboxMetricsSnapshot captures point-in-time OpenFGA outbox backlog stats
+// exported on /metrics scrapes without importing internal/controlstore.
+type OutboxMetricsSnapshot struct {
+	PendingCount     int64
+	OldestAgeSeconds float64
+}
+
 type authEventKey struct {
 	event   string
 	stage   string
@@ -86,14 +98,21 @@ type Metrics struct {
 	mcpToolCalls     map[mcpToolKey]uint64
 	mcpToolDurations map[string]*latencyHistogram
 	adminActions     map[adminActionKey]uint64
+	blobGCRuns       map[blobGCKey]uint64
 	authorizedEvents map[authEventKey]uint64
 	stageDurations   map[string]*latencyHistogram
 
-	inflight            atomic.Int64
-	rateLimited         atomic.Uint64
-	concurrencyRejected atomic.Uint64
-	batchCheckRPCs      atomic.Uint64
-	batchChecks         atomic.Uint64
+	inflight             atomic.Int64
+	rateLimited          atomic.Uint64
+	concurrencyRejected  atomic.Uint64
+	batchCheckRPCs       atomic.Uint64
+	batchChecks          atomic.Uint64
+	outboxDrainOK        atomic.Uint64
+	outboxDrainErr       atomic.Uint64
+	outboxPending        atomic.Int64
+	outboxOldestAgeMs    atomic.Int64
+	blobGCDeleted        atomic.Uint64
+	blobGCReclaimedBytes atomic.Uint64
 }
 
 // NewMetrics allocates an empty, concurrency-safe Metrics registry.
@@ -106,6 +125,7 @@ func NewMetrics() *Metrics {
 		mcpToolCalls:     make(map[mcpToolKey]uint64),
 		mcpToolDurations: make(map[string]*latencyHistogram),
 		adminActions:     make(map[adminActionKey]uint64),
+		blobGCRuns:       make(map[blobGCKey]uint64),
 		authorizedEvents: make(map[authEventKey]uint64),
 		stageDurations:   make(map[string]*latencyHistogram),
 	}
@@ -205,6 +225,54 @@ func (m *Metrics) RecordAdminAction(action, status string) {
 	m.mu.Lock()
 	m.adminActions[adminActionKey{action: normAction, status: normStatus}]++
 	m.mu.Unlock()
+}
+
+// RecordOutboxDrain increments the OpenFGA outbox drain attempt counter.
+func (m *Metrics) RecordOutboxDrain(ok bool) {
+	if m == nil {
+		return
+	}
+	if ok {
+		m.outboxDrainOK.Add(1)
+	} else {
+		m.outboxDrainErr.Add(1)
+	}
+}
+
+// SetOutboxBacklog updates the current OpenFGA outbox backlog depth and age gauges.
+func (m *Metrics) SetOutboxBacklog(pending int64, oldestAge time.Duration) {
+	if m == nil {
+		return
+	}
+	if pending < 0 {
+		pending = 0
+	}
+	if oldestAge < 0 {
+		oldestAge = 0
+	}
+	m.outboxPending.Store(pending)
+	m.outboxOldestAgeMs.Store(oldestAge.Milliseconds())
+}
+
+// RecordBlobGC records one manual or scheduled Blob GC pass and reclaimed totals.
+func (m *Metrics) RecordBlobGC(mode, outcome string, deletedBlobs int, reclaimedBytes int64) {
+	if m == nil {
+		return
+	}
+	normMode := "manual"
+	if mode == "scheduled" {
+		normMode = "scheduled"
+	}
+	normOutcome := normalizeMetricOKError(outcome)
+	m.mu.Lock()
+	m.blobGCRuns[blobGCKey{mode: normMode, outcome: normOutcome}]++
+	m.mu.Unlock()
+	if deletedBlobs > 0 {
+		m.blobGCDeleted.Add(uint64(deletedBlobs))
+	}
+	if reclaimedBytes > 0 {
+		m.blobGCReclaimedBytes.Add(uint64(reclaimedBytes))
+	}
 }
 
 // TelemetrySink returns a closed-schema telemetry.Sink that folds validated
@@ -347,6 +415,21 @@ func (m *Metrics) WritePrometheus(w io.Writer, scope *ScopeStatus) error {
 		adminVals[i] = m.adminActions[k]
 	}
 
+	gcKeys := make([]blobGCKey, 0, len(m.blobGCRuns))
+	for k := range m.blobGCRuns {
+		gcKeys = append(gcKeys, k)
+	}
+	sort.Slice(gcKeys, func(i, j int) bool {
+		if gcKeys[i].mode != gcKeys[j].mode {
+			return gcKeys[i].mode < gcKeys[j].mode
+		}
+		return gcKeys[i].outcome < gcKeys[j].outcome
+	})
+	gcVals := make([]uint64, len(gcKeys))
+	for i, k := range gcKeys {
+		gcVals[i] = m.blobGCRuns[k]
+	}
+
 	eventKeys := make([]authEventKey, 0, len(m.authorizedEvents))
 	for k := range m.authorizedEvents {
 		eventKeys = append(eventKeys, k)
@@ -457,6 +540,33 @@ func (m *Metrics) WritePrometheus(w io.Writer, scope *ScopeStatus) error {
 	buf.WriteString("# HELP knote_openfga_batch_checks_total Total individual OpenFGA authorization checks evaluated in batches.\n")
 	buf.WriteString("# TYPE knote_openfga_batch_checks_total counter\n")
 	fmt.Fprintf(&buf, "knote_openfga_batch_checks_total %d\n", m.batchChecks.Load())
+
+	buf.WriteString("# HELP knote_outbox_pending Current number of pending OpenFGA outbox entries awaiting sync.\n")
+	buf.WriteString("# TYPE knote_outbox_pending gauge\n")
+	fmt.Fprintf(&buf, "knote_outbox_pending %d\n", m.outboxPending.Load())
+
+	buf.WriteString("# HELP knote_outbox_oldest_age_seconds Age in seconds of the oldest pending OpenFGA outbox entry.\n")
+	buf.WriteString("# TYPE knote_outbox_oldest_age_seconds gauge\n")
+	fmt.Fprintf(&buf, "knote_outbox_oldest_age_seconds %s\n", strconv.FormatFloat(float64(m.outboxOldestAgeMs.Load())/1000.0, 'f', 3, 64))
+
+	buf.WriteString("# HELP knote_outbox_drain_total Total OpenFGA outbox background drain cycles by outcome.\n")
+	buf.WriteString("# TYPE knote_outbox_drain_total counter\n")
+	fmt.Fprintf(&buf, "knote_outbox_drain_total{outcome=\"error\"} %d\n", m.outboxDrainErr.Load())
+	fmt.Fprintf(&buf, "knote_outbox_drain_total{outcome=\"ok\"} %d\n", m.outboxDrainOK.Load())
+
+	buf.WriteString("# HELP knote_blob_gc_runs_total Total orphan Blob GC runs by trigger mode and outcome.\n")
+	buf.WriteString("# TYPE knote_blob_gc_runs_total counter\n")
+	for i, k := range gcKeys {
+		fmt.Fprintf(&buf, "knote_blob_gc_runs_total{mode=%q,outcome=%q} %d\n", k.mode, k.outcome, gcVals[i])
+	}
+
+	buf.WriteString("# HELP knote_blob_gc_deleted_blobs_total Total orphan CAS blobs deleted by Blob GC.\n")
+	buf.WriteString("# TYPE knote_blob_gc_deleted_blobs_total counter\n")
+	fmt.Fprintf(&buf, "knote_blob_gc_deleted_blobs_total %d\n", m.blobGCDeleted.Load())
+
+	buf.WriteString("# HELP knote_blob_gc_reclaimed_bytes_total Total bytes reclaimed from orphan CAS blobs by Blob GC.\n")
+	buf.WriteString("# TYPE knote_blob_gc_reclaimed_bytes_total counter\n")
+	fmt.Fprintf(&buf, "knote_blob_gc_reclaimed_bytes_total %d\n", m.blobGCReclaimedBytes.Load())
 
 	_, err := w.Write(buf.Bytes())
 	return err

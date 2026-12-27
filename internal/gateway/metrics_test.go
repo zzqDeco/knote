@@ -359,3 +359,40 @@ func verifyHistogramInvariants(t *testing.T, body, metricName, labelMatch string
 			metricName, labelMatch, seenBucket, seenInf, seenCount, infBucket, countVal)
 	}
 }
+
+func TestOutboxAndBlobGCMetricsExposition(t *testing.T) {
+	m := gateway.NewMetrics()
+	m.RecordOutboxDrain(true)
+	m.RecordOutboxDrain(true)
+	m.RecordOutboxDrain(false)
+	m.SetOutboxBacklog(7, 12500*time.Millisecond)
+	m.RecordBlobGC("manual", "ok", 3, 2048)
+	m.RecordBlobGC("scheduled", "ok", 5, 4096)
+	m.RecordBlobGC("scheduled", "error", 0, 0)
+	m.RecordBlobGC("arbitrary_user_label", "weird", 0, 0)
+
+	var buf bytes.Buffer
+	if err := m.WritePrometheus(&buf, nil); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	body := buf.String()
+	for _, want := range []string{
+		"knote_outbox_pending 7",
+		"knote_outbox_oldest_age_seconds 12.500",
+		`knote_outbox_drain_total{outcome="error"} 1`,
+		`knote_outbox_drain_total{outcome="ok"} 2`,
+		`knote_blob_gc_runs_total{mode="manual",outcome="ok"} 1`,
+		`knote_blob_gc_runs_total{mode="manual",outcome="error"} 1`,
+		`knote_blob_gc_runs_total{mode="scheduled",outcome="ok"} 1`,
+		`knote_blob_gc_runs_total{mode="scheduled",outcome="error"} 1`,
+		"knote_blob_gc_deleted_blobs_total 8",
+		"knote_blob_gc_reclaimed_bytes_total 6144",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing metric line %q in:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "arbitrary_user_label") || strings.Contains(body, "weird") {
+		t.Fatalf("unnormalized high-cardinality label leaked:\n%s", body)
+	}
+}
