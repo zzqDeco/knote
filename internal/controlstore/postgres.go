@@ -1471,3 +1471,135 @@ func (s *PostgresStore) AckFGAOutbox(ctx context.Context, id int64) error {
 	}
 	return nil
 }
+
+func (s *PostgresStore) AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: begin authoritative tuples tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var wm Watermark
+	wm.Scope.TenantID = tenantID
+	wm.Scope.KnowledgeBaseID = kbID
+	err = tx.QueryRow(ctx, `
+SELECT org_id, catalog_revision, authz_epoch, updated_at
+FROM knote_knowledge_bases
+WHERE tenant_id = $1 AND kb_id = $2
+`, tenantID, kbID).Scan(&wm.Scope.OrganizationID, &wm.CatalogRevision, &wm.AuthzEpoch, &wm.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("%w: knowledge base %s/%s", ErrNotFound, tenantID, kbID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: authoritative tuples watermark: %w", err)
+	}
+	wm.UpdatedAt = wm.UpdatedAt.UTC()
+
+	st := &kbState{
+		Watermark: wm,
+		Folders:   make(map[string]FolderRecord),
+		Documents: make(map[protocol.ResourceID]DocumentRecord),
+		ACLGrants: make(map[string]ACLGrant),
+	}
+
+	fRows, err := tx.Query(ctx, `
+SELECT folder_path, parent_folder_path, depth, authz_object, created_at
+FROM knote_folders
+WHERE tenant_id = $1 AND kb_id = $2
+`, tenantID, kbID)
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: authoritative folders: %w", err)
+	}
+	for fRows.Next() {
+		var f FolderRecord
+		if err := fRows.Scan(&f.FolderPath, &f.ParentFolderPath, &f.Depth, &f.AuthzObject, &f.CreatedAt); err != nil {
+			fRows.Close()
+			return nil, fmt.Errorf("controlstore: scan folder: %w", err)
+		}
+		f.CreatedAt = f.CreatedAt.UTC()
+		st.Folders[f.FolderPath] = f
+	}
+	if err := fRows.Err(); err != nil {
+		fRows.Close()
+		return nil, err
+	}
+	fRows.Close()
+
+	// Load only structural fields (omit chunk_vectors_json and chunk_text).
+	docs, err := queryDocuments(ctx, tx, wm.Scope, `
+SELECT doc_id, doc_entity_id, source_key, display_path, folder_path, parent_authz_object, authz_object,
+       title, content_digest, size_bytes, etag, state, '{}'::jsonb, cross_claims_json,
+       '', '{}'::jsonb, updated_by, updated_at
+FROM knote_documents
+WHERE tenant_id = $1 AND kb_id = $2 AND state = $3
+`, tenantID, kbID, string(DocumentStateActive))
+	if err != nil {
+		return nil, err
+	}
+	docIDs := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		st.Documents[doc.DocID] = doc
+		docIDs = append(docIDs, string(doc.DocID))
+	}
+	if len(docIDs) > 0 {
+		cRows, err := tx.Query(ctx, `
+SELECT doc_id, ordinal, chunk_id, statement_entity_id, part_of_claim_id
+FROM knote_document_chunks
+WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = ANY($3)
+ORDER BY doc_id, ordinal
+`, tenantID, kbID, docIDs)
+		if err != nil {
+			return nil, fmt.Errorf("controlstore: authoritative chunk ids: %w", err)
+		}
+		for cRows.Next() {
+			var docIDStr, chunkIDStr, stmtIDStr, partOfIDStr string
+			var ordinal int
+			if err := cRows.Scan(&docIDStr, &ordinal, &chunkIDStr, &stmtIDStr, &partOfIDStr); err != nil {
+				cRows.Close()
+				return nil, fmt.Errorf("controlstore: scan authoritative chunk id: %w", err)
+			}
+			docID := protocol.ResourceID(docIDStr)
+			doc := st.Documents[docID]
+			doc.Chunks = append(doc.Chunks, ChunkRecord{
+				Ordinal:           ordinal,
+				ChunkID:           protocol.ResourceID(chunkIDStr),
+				StatementEntityID: protocol.ResourceID(stmtIDStr),
+				PartOfClaimID:     protocol.ResourceID(partOfIDStr),
+			})
+			st.Documents[docID] = doc
+		}
+		if err := cRows.Err(); err != nil {
+			cRows.Close()
+			return nil, err
+		}
+		cRows.Close()
+	}
+
+	aRows, err := tx.Query(ctx, `
+SELECT object_ref, relation, subject_ref, granted_by, granted_at
+FROM knote_acl_grants
+WHERE tenant_id = $1 AND kb_id = $2
+`, tenantID, kbID)
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: authoritative acl grants: %w", err)
+	}
+	for aRows.Next() {
+		var g ACLGrant
+		if err := aRows.Scan(&g.ObjectRef, &g.Relation, &g.SubjectRef, &g.GrantedBy, &g.GrantedAt); err != nil {
+			aRows.Close()
+			return nil, fmt.Errorf("controlstore: scan acl grant: %w", err)
+		}
+		g.GrantedAt = g.GrantedAt.UTC()
+		st.ACLGrants[aclGrantMapKey(g.ObjectRef, g.Relation, g.SubjectRef)] = g
+	}
+	if err := aRows.Err(); err != nil {
+		aRows.Close()
+		return nil, err
+	}
+	aRows.Close()
+
+	return authoritativeTuplesFromState(st)
+}

@@ -251,7 +251,122 @@ type Store interface {
 	PendingFGAOutbox(ctx context.Context, limit int) ([]FGAOutboxEntry, error)
 	AckFGAOutbox(ctx context.Context, id int64) error
 
+	AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error)
+
 	Close() error
+}
+
+// ReconcileResult reports the outcome of reconciling authoritative controlstore
+// tuples into an OpenFGA store.
+type ReconcileResult struct {
+	AuthoritativeCount int `json:"authoritative_count"`
+	WrittenCount       int `json:"written_count"`
+	DeletedCount       int `json:"deleted_count"`
+}
+
+// NeedsOpenFGAReconcile checks whether the canonical knowledge-base
+// organization tuple exists in the OpenFGA store; when missing (e.g. a newly
+// bootstrapped store or restarted ephemeral OpenFGA instance), a full
+// authoritative tuple replay is required.
+func NeedsOpenFGAReconcile(
+	ctx context.Context,
+	scope Scope,
+	storeID string,
+	reader authz.TupleReader,
+) (bool, error) {
+	if err := scope.Validate(); err != nil {
+		return false, err
+	}
+	if reader == nil {
+		return false, fmt.Errorf("%w: tuple reader is required", ErrInvalidInput)
+	}
+	found, err := reader.ReadTuples(ctx, storeID, kbOrganizationTuple(scope))
+	if err != nil {
+		return false, err
+	}
+	return len(found) == 0, nil
+}
+
+// ReconcileOpenFGA drains pending outbox entries and reconciles the complete
+// authoritative structural + ACL tuple snapshot for scope into OpenFGA. When
+// prune is true, tuples present in the store outside the authoritative snapshot
+// are deleted as well.
+func ReconcileOpenFGA(
+	ctx context.Context,
+	store Store,
+	scope Scope,
+	storeID, modelID string,
+	reader authz.TupleReader,
+	writer authz.TupleWriter,
+	prune bool,
+) (ReconcileResult, error) {
+	if store == nil || reader == nil || writer == nil {
+		return ReconcileResult{}, fmt.Errorf("%w: store, tuple reader, and tuple writer are required", ErrInvalidInput)
+	}
+	if err := scope.Validate(); err != nil {
+		return ReconcileResult{}, err
+	}
+	const drainBatch = 128
+	for round := 0; round < 64; round++ {
+		n, err := DrainFGAOutbox(ctx, store, storeID, modelID, writer, drainBatch)
+		if err != nil {
+			return ReconcileResult{}, err
+		}
+		if n < drainBatch {
+			break
+		}
+	}
+
+	want, err := store.AuthoritativeTuples(ctx, scope.TenantID, scope.KnowledgeBaseID)
+	if err != nil {
+		return ReconcileResult{}, err
+	}
+	have, err := reader.ReadTuples(ctx, storeID, authz.Tuple{})
+	if err != nil {
+		return ReconcileResult{}, err
+	}
+
+	haveSet := make(map[authz.Tuple]struct{}, len(have))
+	for _, t := range have {
+		haveSet[t] = struct{}{}
+	}
+	wantSet := make(map[authz.Tuple]struct{}, len(want))
+	for _, t := range want {
+		wantSet[t] = struct{}{}
+	}
+
+	var writes []authz.Tuple
+	for _, t := range want {
+		if _, exists := haveSet[t]; !exists {
+			writes = append(writes, t)
+		}
+	}
+	var deletes []authz.Tuple
+	if prune {
+		for _, t := range have {
+			if _, keep := wantSet[t]; !keep {
+				deletes = append(deletes, t)
+			}
+		}
+	}
+	sortTuples(writes)
+	sortTuples(deletes)
+
+	if len(writes) > 0 || len(deletes) > 0 {
+		if err := writer.ApplyTupleChanges(ctx, authz.TupleWriteRequest{
+			StoreID:              storeID,
+			AuthorizationModelID: modelID,
+			Writes:               writes,
+			Deletes:              deletes,
+		}); err != nil {
+			return ReconcileResult{}, fmt.Errorf("apply reconciled tuples: %w", err)
+		}
+	}
+	return ReconcileResult{
+		AuthoritativeCount: len(want),
+		WrittenCount:       len(writes),
+		DeletedCount:       len(deletes),
+	}, nil
 }
 
 // DrainFGAOutbox flushes up to limit pending OpenFGA outbox entries in strict

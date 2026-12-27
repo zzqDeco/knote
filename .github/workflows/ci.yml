@@ -42,7 +42,10 @@ jobs:
         run: go test ./...
 
       - name: OpenFGA authorization model tests
-        run: GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml
+        run: |
+          GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model test --tests internal/authz/model/authorization.fga.yaml
+          GOTOOLCHAIN=go1.25.12 go run github.com/openfga/cli/cmd/fga@v0.7.17 model transform --file internal/authz/model/authorization.fga --output-format json > /tmp/expected-authorization.json
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == json.load(open(sys.argv[2])), "authorization.json drifted from authorization.fga"' /tmp/expected-authorization.json internal/authz/model/authorization.json
 
       - name: Build CLI
         run: CGO_ENABLED=0 go build -o bin/knote ./cmd/knote

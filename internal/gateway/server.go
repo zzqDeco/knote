@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,26 @@ import (
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
+// ReconcileResult reports the content-free counts from an admin OpenFGA tuple
+// reconciliation pass.
+type ReconcileResult struct {
+	AuthoritativeCount int `json:"authoritative_count"`
+	WrittenCount       int `json:"written_count"`
+	DeletedCount       int `json:"deleted_count"`
+}
+
+// TupleReconciler replays authoritative control-plane tuples into OpenFGA.
+type TupleReconciler interface {
+	ReconcileTuples(ctx context.Context, prune bool) (ReconcileResult, error)
+}
+
+// TupleReconcilerFunc adapts a function into TupleReconciler.
+type TupleReconcilerFunc func(ctx context.Context, prune bool) (ReconcileResult, error)
+
+func (f TupleReconcilerFunc) ReconcileTuples(ctx context.Context, prune bool) (ReconcileResult, error) {
+	return f(ctx, prune)
+}
+
 const (
 	defaultMaxBodyBytes   int64 = 1 << 20 // 1 MiB
 	defaultReadHeaderWait       = 5 * time.Second
@@ -33,6 +54,7 @@ type ServerConfig struct {
 	Scope                 *ScopeManager
 	Documents             *authorized.DocumentManager
 	Permissions           *authorized.PermissionManager
+	Reconciler            TupleReconciler
 	ReadOnly              bool
 	Authenticator         Authenticator
 	AdminToken            string
@@ -364,6 +386,70 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 			})
 			writeJSONResponse(w, http.StatusOK, result)
 		}))
+
+		if cfg.Reconciler != nil {
+			mux.HandleFunc("/v1/admin/reconcile", observeRoute("/v1/admin/reconcile", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.Header().Set("Allow", http.MethodPost)
+					writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+					return
+				}
+				if !originAllowed(r.Header.Get("Origin"), allowedOrigins) {
+					writeJSONError(w, http.StatusForbidden, "forbidden_origin")
+					return
+				}
+				if !authorizeAdminBearer(r.Header.Get("Authorization"), cfg.AdminToken) {
+					metrics.RecordAuthFailure("/v1/admin/reconcile")
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				if cfg.ReadOnly {
+					metrics.RecordAdminAction("reconcile", "error")
+					audit.emit(AdminAuditEvent{Action: "reconcile", Status: "error"})
+					writeJSONError(w, http.StatusForbidden, "read_only")
+					return
+				}
+				var req struct {
+					Prune bool `json:"prune,omitempty"`
+				}
+				body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
+				if status != 0 {
+					metrics.RecordAdminAction("reconcile", "error")
+					audit.emit(AdminAuditEvent{Action: "reconcile", Status: "error"})
+					writeJSONError(w, status, errMsg)
+					return
+				}
+				if len(bytes.TrimSpace(body)) > 0 {
+					if !isJSONContentType(r.Header.Get("Content-Type")) {
+						metrics.RecordAdminAction("reconcile", "error")
+						audit.emit(AdminAuditEvent{Action: "reconcile", Status: "error"})
+						writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+						return
+					}
+					if err := decodeStrictJSON(body, &req); err != nil {
+						metrics.RecordAdminAction("reconcile", "error")
+						audit.emit(AdminAuditEvent{Action: "reconcile", Status: "error"})
+						writeJSONError(w, http.StatusBadRequest, "invalid_request")
+						return
+					}
+				}
+				result, err := cfg.Reconciler.ReconcileTuples(r.Context(), req.Prune)
+				if err != nil {
+					metrics.RecordAdminAction("reconcile", "error")
+					audit.emit(AdminAuditEvent{Action: "reconcile", Status: "error"})
+					writeJSONError(w, http.StatusInternalServerError, "reconcile_failed")
+					return
+				}
+				_ = cfg.Scope.SyncNow(r.Context())
+				metrics.RecordAdminAction("reconcile", "ok")
+				audit.emit(AdminAuditEvent{
+					Action: "reconcile",
+					Status: "ok",
+				})
+				writeJSONResponse(w, http.StatusOK, result)
+			}))
+		}
 	}
 
 	return mux, nil

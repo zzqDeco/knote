@@ -2,11 +2,14 @@ package model_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 
+	openfga "github.com/openfga/go-sdk"
 	"gopkg.in/yaml.v3"
 
 	"github.com/zzqDeco/knote/internal/authz"
@@ -128,5 +131,65 @@ func TestOpenFGATupleSnapshotPreflightRejectsDuplicateClaimBindings(t *testing.T
 				t.Fatalf("preflight error = %v, want %v", err, authz.ErrInvalidRequest)
 			}
 		})
+	}
+}
+
+func TestEmbeddedAuthorizationModelJSONParity(t *testing.T) {
+	if len(model.AuthorizationModelJSON) == 0 {
+		t.Fatal("embedded AuthorizationModelJSON is empty")
+	}
+	var req openfga.WriteAuthorizationModelRequest
+	if err := json.Unmarshal(model.AuthorizationModelJSON, &req); err != nil {
+		t.Fatalf("unmarshal AuthorizationModelJSON into WriteAuthorizationModelRequest: %v", err)
+	}
+	if req.SchemaVersion != "1.1" {
+		t.Fatalf("schema_version = %q, want 1.1", req.SchemaVersion)
+	}
+
+	jsonTypes := make(map[string]map[string]struct{}, len(req.TypeDefinitions))
+	for _, td := range req.TypeDefinitions {
+		rels := make(map[string]struct{})
+		if td.Relations != nil {
+			for rel := range *td.Relations {
+				rels[rel] = struct{}{}
+			}
+		}
+		jsonTypes[td.Type] = rels
+	}
+
+	dslTypes := make(map[string]map[string]struct{})
+	currentType := ""
+	for _, rawLine := range strings.Split(model.AuthorizationModel, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "type ") {
+			currentType = strings.TrimSpace(strings.TrimPrefix(line, "type "))
+			dslTypes[currentType] = make(map[string]struct{})
+			continue
+		}
+		if currentType != "" && strings.HasPrefix(line, "define ") {
+			rest := strings.TrimPrefix(line, "define ")
+			if idx := strings.IndexByte(rest, ':'); idx > 0 {
+				rel := strings.TrimSpace(rest[:idx])
+				dslTypes[currentType][rel] = struct{}{}
+			}
+		}
+	}
+
+	if len(jsonTypes) != len(dslTypes) {
+		t.Fatalf("type count mismatch: json=%d dsl=%d", len(jsonTypes), len(dslTypes))
+	}
+	for typeName, dslRels := range dslTypes {
+		jsonRels, ok := jsonTypes[typeName]
+		if !ok {
+			t.Fatalf("type %q missing from AuthorizationModelJSON", typeName)
+		}
+		if len(jsonRels) != len(dslRels) {
+			t.Fatalf("type %q relation count mismatch: json=%d dsl=%d", typeName, len(jsonRels), len(dslRels))
+		}
+		for rel := range dslRels {
+			if _, ok := jsonRels[rel]; !ok {
+				t.Fatalf("type %q relation %q missing from AuthorizationModelJSON", typeName, rel)
+			}
+		}
 	}
 }
