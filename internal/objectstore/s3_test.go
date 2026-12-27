@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,6 +131,63 @@ func (f *fakeS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		f.objects[key] = cp
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
+		if r.URL.Query().Get("list-type") == "2" {
+			prefix := r.URL.Query().Get("prefix")
+			cont := r.URL.Query().Get("continuation-token")
+			bucketBase := r.Host + strings.TrimRight(r.URL.Path, "/") + "/"
+			var keys []string
+			for fullKey := range f.objects {
+				if !strings.HasPrefix(fullKey, bucketBase) {
+					continue
+				}
+				objKey := strings.TrimPrefix(fullKey, bucketBase)
+				if strings.HasPrefix(objKey, prefix) {
+					keys = append(keys, objKey)
+				}
+			}
+			sort.Strings(keys)
+			start := 0
+			if cont != "" {
+				if idx, err := strconv.Atoi(cont); err == nil && idx >= 0 && idx <= len(keys) {
+					start = idx
+				}
+			}
+			end := len(keys)
+			isTrunc := false
+			nextTok := ""
+			if end-start > 1 {
+				end = start + 1
+				isTrunc = true
+				nextTok = strconv.Itoa(end)
+			}
+			type itemXML struct {
+				Key          string `xml:"Key"`
+				LastModified string `xml:"LastModified"`
+				Size         int64  `xml:"Size"`
+			}
+			type listXML struct {
+				XMLName               xml.Name  `xml:"ListBucketResult"`
+				IsTruncated           bool      `xml:"IsTruncated"`
+				NextContinuationToken string    `xml:"NextContinuationToken,omitempty"`
+				Contents              []itemXML `xml:"Contents"`
+			}
+			out := listXML{
+				IsTruncated:           isTrunc,
+				NextContinuationToken: nextTok,
+			}
+			lm := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC).Format(time.RFC3339)
+			for _, objKey := range keys[start:end] {
+				out.Contents = append(out.Contents, itemXML{
+					Key:          objKey,
+					LastModified: lm,
+					Size:         int64(len(f.objects[bucketBase+objKey])),
+				})
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_ = xml.NewEncoder(w).Encode(out)
+			return
+		}
 		data, ok := f.objects[key]
 		if !ok {
 			http.NotFound(w, r)
@@ -363,5 +422,54 @@ func TestS3StoreVirtualHostedAndOpenDSN(t *testing.T) {
 		UsePathStyle:    false,
 	}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("virtual-hosted IP endpoint err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestS3StoreWalkBlobsPaginatedSigV4(t *testing.T) {
+	ctx := context.Background()
+	_, srv := newFakeS3Server("walk-ak", "walk-sk", "", "us-east-1")
+	defer srv.Close()
+
+	store, err := NewS3Store(S3Config{
+		Endpoint:        srv.URL,
+		Region:          "us-east-1",
+		Bucket:          "knote-bucket",
+		Prefix:          "prod/kb1",
+		AccessKeyID:     "walk-ak",
+		SecretAccessKey: "walk-sk",
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := PutBytes(ctx, store, NamespaceBlobs, []byte("s3-blob-alpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := PutBytes(ctx, store, NamespaceBlobs, []byte("s3-blob-beta-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3, err := PutBytes(ctx, store, NamespaceBlobs, []byte("s3-blob-gamma-333"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seen := make(map[string]BlobInfo)
+	if err := store.WalkBlobs(ctx, NamespaceBlobs, func(info BlobInfo) error {
+		seen[string(info.Digest)] = info
+		return nil
+	}); err != nil {
+		t.Fatalf("S3 WalkBlobs: %v", err)
+	}
+	if len(seen) != 3 {
+		t.Fatalf("S3 WalkBlobs count = %d, want 3: %+v", len(seen), seen)
+	}
+	for _, want := range []BlobInfo{b1, b2, b3} {
+		got, ok := seen[string(want.Digest)]
+		if !ok || got.Size != want.Size || got.LastModified.IsZero() {
+			t.Fatalf("S3 WalkBlobs mismatch for %s: got=%+v ok=%v", want.Digest, got, ok)
+		}
 	}
 }

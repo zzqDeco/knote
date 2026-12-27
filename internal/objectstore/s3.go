@@ -3,6 +3,7 @@ package objectstore
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -363,7 +364,13 @@ func (s *S3Store) HeadBlob(ctx context.Context, ns Namespace, digest protocol.Co
 	if size > s.maxBlobBytes {
 		return BlobInfo{}, fmt.Errorf("%w: size %d exceeds max %d", ErrBlobTooLarge, size, s.maxBlobBytes)
 	}
-	return BlobInfo{Digest: digest, Size: size}, nil
+	var lastMod time.Time
+	if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+		if parsed, err := http.ParseTime(lm); err == nil {
+			lastMod = parsed.UTC()
+		}
+	}
+	return BlobInfo{Digest: digest, Size: size, LastModified: lastMod}, nil
 }
 
 // DeleteBlob idempotently removes an object via S3 DELETE (404 succeeds).
@@ -397,6 +404,123 @@ func (s *S3Store) DeleteBlob(ctx context.Context, ns Namespace, digest protocol.
 		return nil
 	}
 	return s3StatusError("DELETE", resp)
+}
+
+type s3ListBucketResult struct {
+	IsTruncated           bool   `xml:"IsTruncated"`
+	NextContinuationToken string `xml:"NextContinuationToken"`
+	Contents              []struct {
+		Key          string `xml:"Key"`
+		LastModified string `xml:"LastModified"`
+		Size         int64  `xml:"Size"`
+	} `xml:"Contents"`
+}
+
+// WalkBlobs paginates S3 ListObjectsV2 under [<prefix>/]<ns>/sha256/ using AWS
+// SigV4 and invokes fn for every valid content-addressed blob.
+func (s *S3Store) WalkBlobs(ctx context.Context, ns Namespace, fn func(BlobInfo) error) error {
+	if ctx == nil {
+		return fmt.Errorf("%w: context is nil", ErrInvalidConfig)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return fmt.Errorf("%w: walk callback is nil", ErrInvalidConfig)
+	}
+	if err := ns.Validate(); err != nil {
+		return err
+	}
+
+	keyPrefix := string(ns) + "/sha256/"
+	if s.prefix != "" {
+		keyPrefix = s.prefix + "/" + keyPrefix
+	}
+
+	continuation := ""
+	for page := 0; page < 100_000; page++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		u := *s.endpoint
+		u.RawQuery = ""
+		u.Fragment = ""
+		if s.usePathStyle {
+			u.Path = joinURLPath(s.endpoint.Path, s.bucket)
+		} else {
+			u.Host = s.bucket + "." + s.endpoint.Host
+			u.Path = joinURLPath(s.endpoint.Path)
+		}
+		q := url.Values{}
+		q.Set("list-type", "2")
+		q.Set("prefix", keyPrefix)
+		if continuation != "" {
+			q.Set("continuation-token", continuation)
+		}
+		u.RawQuery = q.Encode()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return fmt.Errorf("objectstore: build S3 ListObjectsV2 request: %w", err)
+		}
+		if err := signS3Request(req, s.creds, s.region, s.now(), emptyPayloadSHA256); err != nil {
+			return err
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("objectstore: S3 ListObjectsV2 failed: %w", err)
+		}
+		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("objectstore: read S3 ListObjectsV2 body: %w", readErr)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			snippet := strings.TrimSpace(string(rawBody))
+			if len(snippet) > maxS3ErrorBodyBytes {
+				snippet = snippet[:maxS3ErrorBodyBytes]
+			}
+			if snippet == "" {
+				return fmt.Errorf("objectstore: S3 LIST returned HTTP %d", resp.StatusCode)
+			}
+			return fmt.Errorf("objectstore: S3 LIST returned HTTP %d: %s", resp.StatusCode, snippet)
+		}
+
+		var parsed s3ListBucketResult
+		if err := xml.Unmarshal(rawBody, &parsed); err != nil {
+			return fmt.Errorf("objectstore: decode S3 ListObjectsV2 XML: %w", err)
+		}
+		for _, item := range parsed.Contents {
+			rel := strings.TrimPrefix(item.Key, keyPrefix)
+			if rel == item.Key {
+				continue
+			}
+			parts := strings.Split(rel, "/")
+			if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != digestHexLen || !strings.HasPrefix(parts[1], parts[0]) || !isLowerHexString(parts[1]) {
+				continue
+			}
+			var lastMod time.Time
+			if lm := strings.TrimSpace(item.LastModified); lm != "" {
+				if t, err := time.Parse(time.RFC3339Nano, lm); err == nil {
+					lastMod = t.UTC()
+				} else if t, err := time.Parse(time.RFC3339, lm); err == nil {
+					lastMod = t.UTC()
+				}
+			}
+			if err := fn(BlobInfo{
+				Digest:       protocol.ContentDigest(digestPrefix + parts[1]),
+				Size:         item.Size,
+				LastModified: lastMod,
+			}); err != nil {
+				return err
+			}
+		}
+		if !parsed.IsTruncated || parsed.NextContinuationToken == "" || parsed.NextContinuationToken == continuation {
+			break
+		}
+		continuation = parsed.NextContinuationToken
+	}
+	return nil
 }
 
 func s3StatusError(op string, resp *http.Response) error {

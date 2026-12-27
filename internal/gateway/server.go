@@ -55,6 +55,7 @@ type ServerConfig struct {
 	Documents             *authorized.DocumentManager
 	Permissions           *authorized.PermissionManager
 	Reconciler            TupleReconciler
+	BlobGC                *authorized.BlobGarbageCollector
 	ReadOnly              bool
 	Authenticator         Authenticator
 	AdminToken            string
@@ -445,6 +446,91 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				metrics.RecordAdminAction("reconcile", "ok")
 				audit.emit(AdminAuditEvent{
 					Action: "reconcile",
+					Status: "ok",
+				})
+				writeJSONResponse(w, http.StatusOK, result)
+			}))
+		}
+
+		if cfg.BlobGC != nil {
+			mux.HandleFunc("/v1/admin/gc", observeRoute("/v1/admin/gc", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.Header().Set("Allow", http.MethodPost)
+					writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+					return
+				}
+				if !originAllowed(r.Header.Get("Origin"), allowedOrigins) {
+					writeJSONError(w, http.StatusForbidden, "forbidden_origin")
+					return
+				}
+				if !authorizeAdminBearer(r.Header.Get("Authorization"), cfg.AdminToken) {
+					metrics.RecordAuthFailure("/v1/admin/gc")
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				var req struct {
+					DryRun        bool   `json:"dry_run,omitempty"`
+					MinAgeSeconds *int64 `json:"min_age_seconds,omitempty"`
+				}
+				body, status, errMsg := readBoundedBody(w, r.Body, maxBody)
+				if status != 0 {
+					metrics.RecordAdminAction("gc", "error")
+					audit.emit(AdminAuditEvent{Action: "gc", Status: "error"})
+					writeJSONError(w, status, errMsg)
+					return
+				}
+				if len(bytes.TrimSpace(body)) > 0 {
+					if !isJSONContentType(r.Header.Get("Content-Type")) {
+						metrics.RecordAdminAction("gc", "error")
+						audit.emit(AdminAuditEvent{Action: "gc", Status: "error"})
+						writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+						return
+					}
+					if err := decodeStrictJSON(body, &req); err != nil {
+						metrics.RecordAdminAction("gc", "error")
+						audit.emit(AdminAuditEvent{Action: "gc", Status: "error"})
+						writeJSONError(w, http.StatusBadRequest, "invalid_request")
+						return
+					}
+				}
+				minAge := authorized.DefaultGCMinAge
+				if req.MinAgeSeconds != nil {
+					if *req.MinAgeSeconds < 0 {
+						metrics.RecordAdminAction("gc", "error")
+						audit.emit(AdminAuditEvent{Action: "gc", Status: "error"})
+						writeJSONError(w, http.StatusBadRequest, "invalid_request")
+						return
+					}
+					minAge = time.Duration(*req.MinAgeSeconds) * time.Second
+				}
+				if !req.DryRun && cfg.ReadOnly {
+					metrics.RecordAdminAction("gc", "error")
+					audit.emit(AdminAuditEvent{Action: "gc", Status: "error"})
+					writeJSONError(w, http.StatusForbidden, "read_only")
+					return
+				}
+				result, err := cfg.BlobGC.Collect(r.Context(), authorized.BlobGCOptions{
+					DryRun: req.DryRun,
+					MinAge: minAge,
+				})
+				if err != nil {
+					metrics.RecordAdminAction("gc", "error")
+					audit.emit(AdminAuditEvent{Action: "gc", Status: "error"})
+					if errors.Is(err, authorized.ErrReadOnlyInstance) {
+						writeJSONError(w, http.StatusForbidden, "read_only")
+						return
+					}
+					if errors.Is(err, authorized.ErrDocumentInvalidInput) {
+						writeJSONError(w, http.StatusBadRequest, "invalid_request")
+						return
+					}
+					writeJSONError(w, http.StatusInternalServerError, "gc_failed")
+					return
+				}
+				metrics.RecordAdminAction("gc", "ok")
+				audit.emit(AdminAuditEvent{
+					Action: "gc",
 					Status: "ok",
 				})
 				writeJSONResponse(w, http.StatusOK, result)

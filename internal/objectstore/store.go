@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -45,8 +46,9 @@ var (
 
 // BlobInfo describes a verified content-addressed blob.
 type BlobInfo struct {
-	Digest protocol.ContentDigest
-	Size   int64
+	Digest       protocol.ContentDigest
+	Size         int64
+	LastModified time.Time
 }
 
 // Store is the content-addressed immutable blob data plane shared across
@@ -56,6 +58,7 @@ type Store interface {
 	GetBlob(ctx context.Context, ns Namespace, digest protocol.ContentDigest) ([]byte, error)
 	HeadBlob(ctx context.Context, ns Namespace, digest protocol.ContentDigest) (BlobInfo, error)
 	DeleteBlob(ctx context.Context, ns Namespace, digest protocol.ContentDigest) error
+	WalkBlobs(ctx context.Context, ns Namespace, fn func(BlobInfo) error) error
 }
 
 // Validate checks that a Namespace is canonical lowercase ASCII with no path

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS knote_documents (
     doc_id TEXT NOT NULL,
     doc_entity_id TEXT NOT NULL,
     source_key TEXT NOT NULL,
+    source_stem TEXT NOT NULL DEFAULT '',
     display_path TEXT NOT NULL,
     folder_path TEXT NOT NULL,
     parent_authz_object TEXT NOT NULL,
@@ -92,6 +93,7 @@ CREATE TABLE IF NOT EXISTS knote_document_links (
     chunk_ordinal INT NOT NULL,
     predicate TEXT NOT NULL,
     raw_target TEXT NOT NULL,
+    target_key TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (tenant_id, kb_id, source_doc_id, chunk_ordinal, predicate, raw_target)
 );
 
@@ -139,9 +141,14 @@ CREATE TABLE IF NOT EXISTS knote_fga_outbox (
     created_at TIMESTAMPTZ NOT NULL
 );
 
+ALTER TABLE knote_documents ADD COLUMN IF NOT EXISTS source_stem TEXT NOT NULL DEFAULT '';
+ALTER TABLE knote_document_links ADD COLUMN IF NOT EXISTS target_key TEXT NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_knote_docs_kb_state ON knote_documents (tenant_id, kb_id, state);
+CREATE INDEX IF NOT EXISTS idx_knote_docs_kb_state_stem ON knote_documents (tenant_id, kb_id, state, source_stem);
 CREATE INDEX IF NOT EXISTS idx_knote_chunks_kb_doc ON knote_document_chunks (tenant_id, kb_id, doc_id);
 CREATE INDEX IF NOT EXISTS idx_knote_links_kb_doc ON knote_document_links (tenant_id, kb_id, source_doc_id);
+CREATE INDEX IF NOT EXISTS idx_knote_links_kb_target_key ON knote_document_links (tenant_id, kb_id, target_key);
 CREATE INDEX IF NOT EXISTS idx_knote_acl_kb_obj ON knote_acl_grants (tenant_id, kb_id, object_ref);
 `
 
@@ -194,7 +201,7 @@ func (s *PostgresStore) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, postgresSchemaDDL); err != nil {
 		return fmt.Errorf("controlstore: migrate postgres schema: %w", err)
 	}
-	return nil
+	return s.backfillIndexKeys(ctx)
 }
 
 func (s *PostgresStore) Close() error {
@@ -429,6 +436,9 @@ func queryDocuments(ctx context.Context, q pgQuerier, scope Scope, sql string, a
 				rows.Close()
 				return nil, fmt.Errorf("controlstore: decode cross_claims: %w", err)
 			}
+			if len(doc.CrossClaims) == 0 {
+				doc.CrossClaims = nil
+			}
 		}
 		if len(vecJSON) > 0 {
 			var vecs map[protocol.ContentDigest][]float64
@@ -491,6 +501,7 @@ ORDER BY doc_id, ordinal
 		docID := protocol.ResourceID(docIDStr)
 		doc := docs[docID]
 		doc.Chunks = append(doc.Chunks, ch)
+		doc.ChunkCount = len(doc.Chunks)
 		docs[docID] = doc
 	}
 	if err := rows.Err(); err != nil {
@@ -550,13 +561,14 @@ ON CONFLICT (tenant_id, kb_id, folder_path) DO NOTHING
 		}
 		if _, err := tx.Exec(ctx, `
 INSERT INTO knote_documents (
-    tenant_id, kb_id, doc_id, doc_entity_id, source_key, display_path, folder_path,
+    tenant_id, kb_id, doc_id, doc_entity_id, source_key, source_stem, display_path, folder_path,
     parent_authz_object, authz_object, title, content_digest, size_bytes, etag, state,
     frontmatter_json, cross_claims_json, embedding_model, chunk_vectors_json, updated_by, updated_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 ON CONFLICT (tenant_id, kb_id, doc_id) DO UPDATE SET
     doc_entity_id = EXCLUDED.doc_entity_id,
     source_key = EXCLUDED.source_key,
+    source_stem = EXCLUDED.source_stem,
     display_path = EXCLUDED.display_path,
     folder_path = EXCLUDED.folder_path,
     parent_authz_object = EXCLUDED.parent_authz_object,
@@ -572,8 +584,8 @@ ON CONFLICT (tenant_id, kb_id, doc_id) DO UPDATE SET
     chunk_vectors_json = EXCLUDED.chunk_vectors_json,
     updated_by = EXCLUDED.updated_by,
     updated_at = EXCLUDED.updated_at
-`, tenantID, kbID, string(doc.DocID), string(doc.DocEntityID), doc.SourceKey, doc.DisplayPath,
-			doc.FolderPath, doc.ParentAuthzObject, doc.AuthzObject, doc.Title, string(doc.ContentDigest),
+`, tenantID, kbID, string(doc.DocID), string(doc.DocEntityID), doc.SourceKey, markdown.SourceKeyStem(doc.SourceKey),
+			doc.DisplayPath, doc.FolderPath, doc.ParentAuthzObject, doc.AuthzObject, doc.Title, string(doc.ContentDigest),
 			doc.SizeBytes, doc.ETag, string(doc.State), fmJSON, ccJSON, doc.EmbeddingModel, vecJSON,
 			doc.UpdatedBy, doc.UpdatedAt); err != nil {
 			return 0, fmt.Errorf("controlstore: upsert document %q: %w", doc.DisplayPath, err)
@@ -603,14 +615,18 @@ INSERT INTO knote_document_chunks (
 			}
 			for _, rl := range rawLinks {
 				if _, err := tx.Exec(ctx, `
-INSERT INTO knote_document_links (tenant_id, kb_id, source_doc_id, chunk_ordinal, predicate, raw_target)
-VALUES ($1,$2,$3,$4,$5,$6)
+INSERT INTO knote_document_links (tenant_id, kb_id, source_doc_id, chunk_ordinal, predicate, raw_target, target_key)
+VALUES ($1,$2,$3,$4,$5,$6,$7)
 ON CONFLICT DO NOTHING
-`, tenantID, kbID, string(doc.DocID), rl.ChunkOrdinal, string(rl.Predicate), rl.RawTarget); err != nil {
+`, tenantID, kbID, string(doc.DocID), rl.ChunkOrdinal, string(rl.Predicate), rl.RawTarget, markdown.LinkMatchKey(rl.RawTarget)); err != nil {
 					return 0, fmt.Errorf("controlstore: insert link: %w", err)
 				}
 			}
 		}
+	}
+
+	if err := updateCrossClaimsOnlyTx(ctx, tx, tenantID, kbID, plan.CrossClaimOnlyDocs); err != nil {
+		return 0, err
 	}
 
 	for _, rem := range plan.ACLRemoved {
@@ -757,11 +773,7 @@ func (s *PostgresStore) UpsertDocument(ctx context.Context, req UpsertDocumentRe
 	if err != nil {
 		return MutationResult{}, err
 	}
-	st, err := loadKBStateTx(ctx, tx, wm, false)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	planned, err := planUpsertDocument(st, req, now)
+	planned, err := planUpsertDocumentPostgresTx(ctx, tx, wm, req, now)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -800,11 +812,7 @@ func (s *PostgresStore) DeleteDocument(ctx context.Context, scope Scope, rawPath
 	if err != nil {
 		return MutationResult{}, err
 	}
-	st, err := loadKBStateTx(ctx, tx, wm, false)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	planned, err := planDeleteDocument(st, rawPath, ifMatchETag, actor, now)
+	planned, err := planDeleteDocumentPostgresTx(ctx, tx, wm, rawPath, ifMatchETag, now)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -849,11 +857,7 @@ func (s *PostgresStore) MoveDocument(
 	if err != nil {
 		return MutationResult{}, err
 	}
-	st, err := loadKBStateTx(ctx, tx, wm, false)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	planned, err := planMoveDocument(st, fromPath, toPath, rawMarkdown, contentDigest, ifMatchETag, actor, now)
+	planned, err := planMoveDocumentPostgresTx(ctx, tx, wm, fromPath, toPath, rawMarkdown, contentDigest, ifMatchETag, actor, now)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -946,33 +950,67 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, tenantID, kbID, pathP
 	if err != nil {
 		return nil, err
 	}
-	docs, err := queryDocuments(ctx, s.pool, wm.Scope, `
-SELECT doc_id, doc_entity_id, source_key, display_path, folder_path, parent_authz_object, authz_object,
-       title, content_digest, size_bytes, etag, state, frontmatter_json, cross_claims_json,
-       embedding_model, chunk_vectors_json, updated_by, updated_at
-FROM knote_documents
-WHERE tenant_id = $1 AND kb_id = $2 AND state = $3
-ORDER BY display_path
+	rows, err := s.pool.Query(ctx, `
+SELECT d.doc_id, d.doc_entity_id, d.source_key, d.display_path, d.folder_path,
+       d.parent_authz_object, d.authz_object, d.title, d.content_digest, d.size_bytes,
+       d.etag, d.state, d.frontmatter_json, d.cross_claims_json, d.embedding_model,
+       d.updated_by, d.updated_at,
+       (SELECT COUNT(*) FROM knote_document_chunks c
+        WHERE c.tenant_id = d.tenant_id AND c.kb_id = d.kb_id AND c.doc_id = d.doc_id) AS chunk_count
+FROM knote_documents d
+WHERE d.tenant_id = $1 AND d.kb_id = $2 AND d.state = $3
+ORDER BY d.display_path
 `, tenantID, kbID, string(DocumentStateActive))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("controlstore: list documents: %w", err)
 	}
-	filtered := make(map[protocol.ResourceID]DocumentRecord, len(docs))
-	order := make([]protocol.ResourceID, 0, len(docs))
-	for _, d := range docs {
-		if normalizedPrefix != "" && !protocol.MatchesQueryPathPrefix(d.SourceKey, normalizedPrefix) {
+	var out []DocumentRecord
+	for rows.Next() {
+		var (
+			doc                               DocumentRecord
+			docID, docEntityID, digest, state string
+			fmJSON, ccJSON                    []byte
+		)
+		if err := rows.Scan(
+			&docID, &docEntityID, &doc.SourceKey, &doc.DisplayPath, &doc.FolderPath,
+			&doc.ParentAuthzObject, &doc.AuthzObject, &doc.Title, &digest, &doc.SizeBytes,
+			&doc.ETag, &state, &fmJSON, &ccJSON, &doc.EmbeddingModel,
+			&doc.UpdatedBy, &doc.UpdatedAt, &doc.ChunkCount,
+		); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("controlstore: scan listed document: %w", err)
+		}
+		if normalizedPrefix != "" && !protocol.MatchesQueryPathPrefix(doc.SourceKey, normalizedPrefix) {
 			continue
 		}
-		filtered[d.DocID] = d
-		order = append(order, d.DocID)
+		doc.Scope = wm.Scope
+		doc.DocID = protocol.ResourceID(docID)
+		doc.DocEntityID = protocol.ResourceID(docEntityID)
+		doc.ContentDigest = protocol.ContentDigest(digest)
+		doc.State = DocumentState(state)
+		doc.UpdatedAt = doc.UpdatedAt.UTC()
+		if len(fmJSON) > 0 {
+			if err := json.Unmarshal(fmJSON, &doc.Frontmatter); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("controlstore: decode frontmatter: %w", err)
+			}
+		}
+		if len(ccJSON) > 0 {
+			if err := json.Unmarshal(ccJSON, &doc.CrossClaims); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("controlstore: decode cross_claims: %w", err)
+			}
+			if len(doc.CrossClaims) == 0 {
+				doc.CrossClaims = nil
+			}
+		}
+		out = append(out, doc)
 	}
-	if err := attachChunksToDocs(ctx, s.pool, tenantID, kbID, filtered); err != nil {
-		return nil, err
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("controlstore: iterate listed documents: %w", err)
 	}
-	out := make([]DocumentRecord, 0, len(order))
-	for _, id := range order {
-		out = append(out, filtered[id])
-	}
+	rows.Close()
 	return out, nil
 }
 
@@ -1217,7 +1255,7 @@ func (s *PostgresStore) EnsureFolder(ctx context.Context, scope Scope, rawFolder
 	if err != nil {
 		return FolderRecord{}, nil, 0, err
 	}
-	st, err := loadKBStateTx(ctx, tx, wm, false)
+	st, err := loadFoldersOnlyStateTx(ctx, tx, wm, nil)
 	if err != nil {
 		return FolderRecord{}, nil, 0, err
 	}
@@ -1336,11 +1374,7 @@ func (s *PostgresStore) RecordRevocation(ctx context.Context, scope Scope, resou
 	if err != nil {
 		return Watermark{}, err
 	}
-	st, err := loadKBStateTx(ctx, tx, wm, false)
-	if err != nil {
-		return Watermark{}, err
-	}
-	planned, err := planRevocation(st, resourceIDs, retire, now)
+	planned, err := planRevocationPostgresTx(ctx, tx, wm, resourceIDs, retire, now)
 	if err != nil {
 		return Watermark{}, err
 	}
@@ -1602,4 +1636,35 @@ WHERE tenant_id = $1 AND kb_id = $2
 	aRows.Close()
 
 	return authoritativeTuplesFromState(st)
+}
+
+func (s *PostgresStore) ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, `
+SELECT DISTINCT content_digest
+FROM knote_documents
+WHERE content_digest <> ''
+`)
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: query referenced blobs: %w", err)
+	}
+	refs := make(map[protocol.ContentDigest]struct{})
+	for rows.Next() {
+		var dig string
+		if err := rows.Scan(&dig); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("controlstore: scan referenced blob: %w", err)
+		}
+		if dig != "" {
+			refs[protocol.ContentDigest(dig)] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	return refs, nil
 }

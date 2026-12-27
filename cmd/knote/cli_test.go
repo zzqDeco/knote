@@ -1093,4 +1093,50 @@ func TestServeAutoBootstrapSelfHealAndAdminReconcile(t *testing.T) {
 	if recOut.AuthoritativeCount == 0 || recOut.WrittenCount != 0 || recOut.DeletedCount != 0 {
 		t.Fatalf("unexpected reconcile result after clean heal: %+v", recOut)
 	}
+
+	// 5. Overwrite runbook.md so v1 blob becomes an orphan, then run `knote gc --dry-run` and `knote gc --min-age 0s`.
+	putReq2, _ := http.NewRequest(http.MethodPut, srv2.URL+"/v1/documents/eng/runbook.md", strings.NewReader("# Runbook v2\n\nUpdated body.\n"))
+	putReq2.Header.Set("Authorization", "Bearer "+aliceTok)
+	putReq2.Header.Set("Content-Type", "text/markdown")
+	putResp2, err := http.DefaultClient.Do(putReq2)
+	if err != nil || putResp2.StatusCode != http.StatusOK {
+		t.Fatalf("PUT runbook v2 failed: resp=%v err=%v", putResp2, err)
+	}
+	_ = putResp2.Body.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"gc", "--endpoint", srv2.URL, "--dry-run", "--min-age", "0s", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote gc --dry-run failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var gcDry struct {
+		DryRun       bool `json:"dry_run"`
+		ScannedBlobs int  `json:"scanned_blobs"`
+		OrphanBlobs  int  `json:"orphan_blobs"`
+		DeletedBlobs int  `json:"deleted_blobs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &gcDry); err != nil {
+		t.Fatalf("decode gc dry-run output %q: %v", stdout.String(), err)
+	}
+	if !gcDry.DryRun || gcDry.ScannedBlobs != 2 || gcDry.OrphanBlobs != 1 || gcDry.DeletedBlobs != 0 {
+		t.Fatalf("unexpected gc dry-run result: %+v", gcDry)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"gc", "--endpoint", srv2.URL, "--min-age", "0s", "--json"}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("knote gc failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var gcRun struct {
+		DryRun         bool  `json:"dry_run"`
+		OrphanBlobs    int   `json:"orphan_blobs"`
+		DeletedBlobs   int   `json:"deleted_blobs"`
+		ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &gcRun); err != nil {
+		t.Fatalf("decode gc run output %q: %v", stdout.String(), err)
+	}
+	if gcRun.DryRun || gcRun.OrphanBlobs != 1 || gcRun.DeletedBlobs != 1 || gcRun.ReclaimedBytes <= 0 {
+		t.Fatalf("unexpected gc run result: %+v", gcRun)
+	}
 }

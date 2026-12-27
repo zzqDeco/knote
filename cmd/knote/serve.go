@@ -607,12 +607,17 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 			DeletedCount:       res.DeletedCount,
 		}, nil
 	})
+	blobGC, err := authorized.NewBlobGarbageCollector(ctrlStore, objStore, opts.ReadOnly)
+	if err != nil {
+		return nil, fmt.Errorf("initialize blob garbage collector: %w", err)
+	}
 	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
 		Service:               service,
 		Scope:                 scopeMgr,
 		Documents:             docMgr,
 		Permissions:           permMgr,
 		Reconciler:            reconciler,
+		BlobGC:                blobGC,
 		ReadOnly:              opts.ReadOnly,
 		Authenticator:         authBackend,
 		AdminToken:            adminToken,

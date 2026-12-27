@@ -262,6 +262,10 @@ func (s *batchMemoObjectStore) DeleteBlob(ctx context.Context, ns objectstore.Na
 	return s.inner.DeleteBlob(ctx, ns, digest)
 }
 
+func (s *batchMemoObjectStore) WalkBlobs(ctx context.Context, ns objectstore.Namespace, fn func(objectstore.BlobInfo) error) error {
+	return s.inner.WalkBlobs(ctx, ns, fn)
+}
+
 // FilterHandlesByPathPrefix filters an already-authorized slice of resource
 // handles to those belonging to documents matching normalizedPrefix.
 func (l *CatalogEvidenceLoader) FilterHandlesByPathPrefix(

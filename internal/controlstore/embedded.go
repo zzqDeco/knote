@@ -771,6 +771,23 @@ func (s *EmbeddedStore) AuthoritativeTuples(ctx context.Context, tenantID, kbID 
 	return authoritativeTuplesFromState(st)
 }
 
+func (s *EmbeddedStore) ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	refs := make(map[protocol.ContentDigest]struct{})
+	for _, st := range s.kbs {
+		for _, doc := range st.Documents {
+			if doc.ContentDigest != "" {
+				refs[doc.ContentDigest] = struct{}{}
+			}
+		}
+	}
+	return refs, nil
+}
+
 func (s *EmbeddedStore) Close() error {
 	return nil
 }

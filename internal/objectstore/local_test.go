@@ -58,8 +58,8 @@ func TestLocalStoreRoundTripAndZeroByte(t *testing.T) {
 			if err != nil {
 				t.Fatalf("HeadBlob: %v", err)
 			}
-			if head != info {
-				t.Fatalf("HeadBlob = %+v, want %+v", head, info)
+			if head.Digest != info.Digest || head.Size != info.Size || head.LastModified.IsZero() {
+				t.Fatalf("HeadBlob = %+v, want digest=%s size=%d and non-zero LastModified", head, info.Digest, info.Size)
 			}
 
 			got, err := store.GetBlob(ctx, tc.ns, digest)
@@ -277,5 +277,50 @@ func TestOpenLocalDSNs(t *testing.T) {
 
 	if _, err := Open("gcs://bucket"); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("unsupported scheme err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestLocalStoreWalkBlobsSortedAndSkipsTempFiles(t *testing.T) {
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	store, err := NewLocalStore(LocalConfig{RootDir: rootDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info1, err := PutBytes(ctx, store, NamespaceBlobs, []byte("blob-one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info2, err := PutBytes(ctx, store, NamespaceBlobs, []byte("blob-two-longer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Plant an in-flight temp file inside shard directory; WalkBlobs must skip it.
+	hex1, _ := ParseDigestHex(info1.Digest)
+	tmpFile := filepath.Join(rootDir, "blobs", "sha256", hex1[:2], ".cas-inflight.tmp")
+	if err := os.WriteFile(tmpFile, []byte("partial"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var walked []BlobInfo
+	if err := store.WalkBlobs(ctx, NamespaceBlobs, func(info BlobInfo) error {
+		walked = append(walked, info)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkBlobs: %v", err)
+	}
+	if len(walked) != 2 {
+		t.Fatalf("WalkBlobs count = %d, want 2: %+v", len(walked), walked)
+	}
+	if walked[0].Digest >= walked[1].Digest {
+		t.Fatalf("WalkBlobs not sorted: %+v", walked)
+	}
+	for _, b := range walked {
+		if b.LastModified.IsZero() || b.Size <= 0 {
+			t.Fatalf("WalkBlobs missing size/LastModified: %+v", b)
+		}
+		if b.Digest != info1.Digest && b.Digest != info2.Digest {
+			t.Fatalf("unexpected blob %+v", b)
+		}
 	}
 }

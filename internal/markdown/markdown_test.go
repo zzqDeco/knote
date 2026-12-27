@@ -107,3 +107,52 @@ func TestUniqueBasenameAmbiguityAndUTF8Split(t *testing.T) {
 		t.Fatalf("CompactClaimText len=%d suffix=%q", len([]rune(compact)), compact[len(compact)-5:])
 	}
 }
+
+func TestLinkMatchKeyCoversEveryResolvedTarget(t *testing.T) {
+	sourcePaths := []string{
+		"sources/eng/ledger.md",
+		"sources/eng/v1.2.md",
+		"sources/auth/spec.txt",
+		"sources/docs/guide.md",
+	}
+	known, unique := BuildUniqueBasenameIndex(sourcePaths)
+	cases := []struct {
+		from   string
+		target string
+		want   string
+	}{
+		{"sources/docs/guide.md", "../eng/ledger.md", "sources/eng/ledger.md"},
+		{"sources/docs/guide.md", "../eng/ledger", "sources/eng/ledger.md"},
+		{"sources/docs/guide.md", "eng/ledger.md#section", "sources/eng/ledger.md"},
+		{"sources/docs/guide.md", "ledger", "sources/eng/ledger.md"},
+		{"sources/docs/guide.md", "../eng/v1.2.md", "sources/eng/v1.2.md"},
+		{"sources/docs/guide.md", "../eng/v1.2", "sources/eng/v1.2.md"},
+		{"sources/docs/guide.md", "v1.2", "sources/eng/v1.2.md"},
+		{"sources/docs/guide.md", "auth/spec?v=1", "sources/auth/spec.txt"},
+		{"sources/docs/guide.md", "spec", "sources/auth/spec.txt"},
+	}
+	for _, tc := range cases {
+		resolved, ok := ResolveSourceLink(tc.from, tc.target, known, unique)
+		if !ok || resolved != tc.want {
+			t.Fatalf("ResolveSourceLink(%q, %q) = (%q, %v), want (%q, true)", tc.from, tc.target, resolved, ok, tc.want)
+		}
+		lk := LinkMatchKey(tc.target)
+		keys := ChangedPathMatchKeys(resolved)
+		found := false
+		for _, k := range keys {
+			if k == lk {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("LinkMatchKey(%q) = %q not in ChangedPathMatchKeys(%q) = %v", tc.target, lk, resolved, keys)
+		}
+	}
+	if k := LinkMatchKey("https://example.com/a.md"); k != "" {
+		t.Fatalf("external URL LinkMatchKey = %q, want empty", k)
+	}
+	if k := LinkMatchKey("#heading-only"); k != "" {
+		t.Fatalf("anchor LinkMatchKey = %q, want empty", k)
+	}
+}

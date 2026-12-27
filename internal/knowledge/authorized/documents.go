@@ -304,6 +304,10 @@ func (m *DocumentManager) ListDocuments(
 
 	docSummaries := make([]DocumentSummary, 0, len(allowedDocs))
 	for _, doc := range allowedDocs {
+		chunkCount := doc.ChunkCount
+		if chunkCount == 0 {
+			chunkCount = len(doc.Chunks)
+		}
 		docSummaries = append(docSummaries, DocumentSummary{
 			Path:          doc.DisplayPath,
 			SourceKey:     doc.SourceKey,
@@ -313,7 +317,7 @@ func (m *DocumentManager) ListDocuments(
 			ETag:          doc.ETag,
 			ContentDigest: string(doc.ContentDigest),
 			SizeBytes:     doc.SizeBytes,
-			ChunkCount:    len(doc.Chunks),
+			ChunkCount:    chunkCount,
 			UpdatedBy:     doc.UpdatedBy,
 			UpdatedAt:     doc.UpdatedAt,
 		})
