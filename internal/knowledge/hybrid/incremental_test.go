@@ -474,7 +474,7 @@ func TestCatalogEngineCJKBigramGateOutOfDomainRejectionAndIndexDocDemotion(t *te
 			"本文系统对比了多任务召回、双塔模型与跨域迁移方法，并附有返回目录链接 [[README]]。\n")
 	agentRLRes := upsert("blog/agent-rl.md",
 		"# AgentRL 智能体强化学习训练架构\n\n"+
-			"在大语言模型工具调用场景中，通过多轮环境反馈和策略梯度优化提升自主规划能力。计算机系统层面使用异步采样提高吞吐。\n")
+			"在大语言模型工具调用场景中，通过多轮环境反馈和策略梯度优化提升自主规划能力。采样温度与时间步阈值可调节探索率，计算机系统表面特征采用异步采样提高吞吐。\n")
 	readmeRes := upsert("blog/README.md",
 		"# 博客文章目录与索引\n\n"+
 			"- [[cold-start-recsys|推荐系统冷启动方法综述]]\n"+
@@ -540,15 +540,26 @@ func TestCatalogEngineCJKBigramGateOutOfDomainRejectionAndIndexDocDemotion(t *te
 		return leg, pre
 	}
 
-	// 1. Out-of-domain Chinese queries (single-char noise and incidental generic word) return 0 hits!
+	// 1. Out-of-domain Chinese queries (even with incidental tech words like 温度/时间/计算机/表面/阈值) return 0 hits!
 	for _, ood := range []string{
 		"法式牛角可颂面包黄油起酥工艺",
-		"量子计算机超导量子比特表面码纠错",
+		"法式牛角可颂面包黄油起酥烘焙温度与发酵时间",
+		"量子计算机超导量子比特表面码纠错阈值",
 	} {
 		leg, _ := runBoth(ood)
 		if len(leg.Candidates) != 0 {
 			t.Fatalf("expected 0 candidates for out-of-domain query %q, got %+v", ood, leg.Candidates)
 		}
+	}
+
+	// 1b. Mixed CJK+Latin query boosts paper/system identifier cleanly.
+	mixedRes, _ := runBoth("AgentRL 强化学习工具调用")
+	if len(mixedRes.Candidates) == 0 {
+		t.Fatalf("expected hits for mixed CJK+Latin query")
+	}
+	mixedTop := mixedRes.Candidates[0].Resource.ResourceID
+	if mixedTop != agentRLRes.Document.DocEntityID && mixedTop != agentRLRes.Document.Chunks[0].StatementEntityID {
+		t.Fatalf("mixed CJK+Latin query top = %s, want agent-rl article", mixedTop)
 	}
 
 	// 2. Substantive Chinese topic/paraphrase queries rank the substantive article ABOVE blog/README.md!

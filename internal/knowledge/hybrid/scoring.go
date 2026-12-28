@@ -59,16 +59,25 @@ func scoreScopedBM25(
 		}
 	}
 	hasMultiCharTerm := queryBigrams > 0 || queryLatins > 0
+	isMixedCJKLatin := queryBigrams > 0 && queryLatins > 0
+	maxTermIDF := math.Log(1.0 + (float64(docCount)+0.5)/0.5)
 
 	rawScores := make(map[protocol.ResourceID]float64)
 	matchedBigrams := make(map[protocol.ResourceID]int)
 	matchedLatins := make(map[protocol.ResourceID]int)
+	matchedMultiCharIDF := make(map[protocol.ResourceID]float64)
+	totalMultiCharIDF := 0.0
 	matched := make([]protocol.ResourceID, 0)
 	for _, term := range qTerms {
-		posting := postings[term]
-		if len(posting) == 0 {
-			continue
+		isUnigram, isBigram, isLatin := classifyQueryTerm(term)
+		termWeight := 1.0
+		if hasMultiCharTerm && isUnigram {
+			termWeight = cjkUnigramWeight
+		} else if isMixedCJKLatin && isLatin && len(term) >= 3 {
+			termWeight = 2.0
 		}
+
+		posting := postings[term]
 		matched = matched[:0]
 		for _, id := range posting {
 			if _, ok := allowedSet[id]; ok {
@@ -77,14 +86,15 @@ func scoreScopedBM25(
 		}
 		freq := len(matched)
 		if freq == 0 {
+			if isBigram || isLatin {
+				totalMultiCharIDF += termWeight * maxTermIDF
+			}
 			continue
 		}
-		isUnigram, isBigram, isLatin := classifyQueryTerm(term)
-		termWeight := 1.0
-		if hasMultiCharTerm && isUnigram {
-			termWeight = cjkUnigramWeight
-		}
 		termIDF := math.Log(1.0 + (float64(docCount)-float64(freq)+0.5)/(float64(freq)+0.5))
+		if isBigram || isLatin {
+			totalMultiCharIDF += termWeight * termIDF
+		}
 		for _, id := range matched {
 			doc := docs[id]
 			if doc.length == 0 {
@@ -96,8 +106,10 @@ func scoreScopedBM25(
 			}
 			if isBigram {
 				matchedBigrams[id]++
+				matchedMultiCharIDF[id] += termWeight * termIDF
 			} else if isLatin {
 				matchedLatins[id]++
+				matchedMultiCharIDF[id] += termWeight * termIDF
 			}
 			lengthNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(doc.length)/avgdl))
 			tfFloat := float64(tf)
@@ -117,7 +129,7 @@ func scoreScopedBM25(
 			if queryBigrams >= 2 && matchedBigrams[id] == 0 {
 				continue
 			}
-			if queryBigrams >= 6 && (matchedBigrams[id] < 2 || (float64(matchedBigrams[id])/float64(queryBigrams) < 0.20 && raw < 6.0)) {
+			if queryBigrams >= 5 && (matchedBigrams[id] < 2 || (totalMultiCharIDF > 0 && matchedMultiCharIDF[id]/totalMultiCharIDF < 0.22)) {
 				continue
 			}
 		}

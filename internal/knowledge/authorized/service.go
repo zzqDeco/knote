@@ -27,7 +27,7 @@ const (
 	maxPrimitiveLimit            = 100
 	defaultMaxDiscoveryResources = primitive.MaxRetrieveAllowedResources
 	defaultEvidenceCacheTTL      = 15 * time.Second
-	maxSupportingChunksPerItem   = 4
+	maxSupportingChunksPerItem   = 2
 	maxSupportingChunksTotal     = 16
 )
 
@@ -51,8 +51,13 @@ type Options struct {
 	// DisableClaimListObjects excludes authz.TypeClaim from StreamedListObjects
 	// pushdown so multi-branch claim intersections stay on bounded BatchCheck
 	// while document and entity continue using O(authorized) StreamedListObjects.
-	DisableClaimListObjects       bool
-	ListObjectsThreshold          int
+	DisableClaimListObjects bool
+	// PreserveRequestConsistencyOnLiveGates honors authorization.Consistency
+	// (e.g., minimize_latency with OpenFGA cache-controller invalidation and
+	// ScopeManager epoch rotation) on QueryCache revalidation and OpenCitation
+	// checks instead of overriding them to higher_consistency.
+	PreserveRequestConsistencyOnLiveGates bool
+	ListObjectsThreshold                  int
 	// TraversalListObjectsThreshold enables OpenFGA StreamedListObjects pushdown
 	// during Claim traversal, final evidence gating, and cache revalidation when
 	// > 0 and unique objects of an eligible type (document, entity, claim) meet
@@ -72,9 +77,10 @@ type Service struct {
 	evidenceLimit                 int
 	maxDiscoveryResources         int
 	evidenceCacheTTL              time.Duration
-	disableListObjectsPushdown    bool
-	disableClaimListObjects       bool
-	listObjectsThreshold          int
+	disableListObjectsPushdown            bool
+	disableClaimListObjects               bool
+	preserveRequestConsistencyOnLiveGates bool
+	listObjectsThreshold                  int
 	traversalListObjectsThreshold int
 	traversal                     traversalConfig
 	traversalDigest               traversalPlanDigest
@@ -168,9 +174,10 @@ func New(options Options) (*Service, error) {
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
 		maxDiscoveryResources:      maxDiscovery,
 		evidenceCacheTTL:              evidenceCacheTTL,
-		disableListObjectsPushdown:    options.DisableListObjectsPushdown,
-		disableClaimListObjects:       options.DisableClaimListObjects,
-		listObjectsThreshold:          listObjectsThreshold,
+		disableListObjectsPushdown:            options.DisableListObjectsPushdown,
+		disableClaimListObjects:               options.DisableClaimListObjects,
+		preserveRequestConsistencyOnLiveGates: options.PreserveRequestConsistencyOnLiveGates,
+		listObjectsThreshold:                  listObjectsThreshold,
 		traversalListObjectsThreshold: options.TraversalListObjectsThreshold,
 		traversal:                     traversal, traversalDigest: traversalDigest,
 		now: options.Now, telemetry: options.Telemetry,
@@ -1593,7 +1600,9 @@ func (s *Service) checkCachedDecisionBindings(
 	if budget == nil {
 		checked, err = s.checkLiveObjects(ctx, authorization, stage, boundaries)
 	} else {
-		authorization.Consistency = protocol.ConsistencyHigherConsistency
+		if !s.preserveRequestConsistencyOnLiveGates {
+			authorization.Consistency = protocol.ConsistencyHigherConsistency
+		}
 		checked, err = s.checkTraversalResources(ctx, authorization, stage, boundaries, budget)
 	}
 	if err != nil {
