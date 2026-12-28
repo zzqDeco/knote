@@ -967,3 +967,364 @@ func TestGatewayAdminRevokeBySourcePathsAndFolderPrefix(t *testing.T) {
 		t.Fatalf("unrevoked shared-guide.md should stay readable: res=%+v err=%+v", sharedRes, rpcErr)
 	}
 }
+
+type staticTestKBResolver struct {
+	rt *gateway.KBRuntime
+}
+
+func (r *staticTestKBResolver) DefaultKB() string {
+	return r.rt.KBID
+}
+
+func (r *staticTestKBResolver) ResolveKB(_ context.Context, kbID string) (*gateway.KBRuntime, error) {
+	trimmed := strings.TrimSpace(kbID)
+	if trimmed == "" || trimmed == r.rt.KBID {
+		return r.rt, nil
+	}
+	return nil, gateway.ErrKBNotFound
+}
+
+func (r *staticTestKBResolver) ListVisibleKBs(_ context.Context, _ string) (gateway.ListKBsResult, error) {
+	return gateway.ListKBsResult{
+		DefaultKB: r.rt.KBID,
+		KnowledgeBases: []gateway.KBSummary{{
+			KBID:      r.rt.KBID,
+			TenantID:  r.rt.TenantID,
+			OrgID:     r.rt.OrgID,
+			IsDefault: true,
+		}},
+	}, nil
+}
+
+func (r *staticTestKBResolver) CreateKB(_ context.Context, _, _ string) (gateway.KBSummary, error) {
+	return gateway.KBSummary{}, gateway.ErrKBInvalidInput
+}
+
+func TestGatewayMCPToolsCallAcceptsMetaAndRejectsInvalidEnvelopes(t *testing.T) {
+	ctx := context.Background()
+	control, objects, fga, scope := setupOnlineStoresAndACL(t)
+
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           control,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatalf("NewCatalogEngine: %v", err)
+	}
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         objects,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatalf("NewCatalogEvidenceLoader: %v", err)
+	}
+	cache, err := authorized.NewQueryCache(64)
+	if err != nil {
+		t.Fatalf("NewQueryCache: %v", err)
+	}
+	authSvc, err := authorized.New(authorized.Options{
+		Backend:          engine,
+		Authorizer:       fga,
+		Loader:           loader,
+		Cache:            cache,
+		RetrieverVersion: "meta-test-v1",
+		RetrieveLimit:    20,
+		EvidenceLimit:    8,
+	})
+	if err != nil {
+		t.Fatalf("authorized.New: %v", err)
+	}
+	docMgr, err := authorized.NewDocumentManager(authorized.DocumentManagerOptions{
+		Control:              control,
+		Objects:              objects,
+		Authorizer:           fga,
+		TupleWriter:          fga,
+		Scope:                scope,
+		StoreID:              testStoreID,
+		AuthorizationModelID: testModelID,
+	})
+	if err != nil {
+		t.Fatalf("NewDocumentManager: %v", err)
+	}
+	permMgr, err := authorized.NewPermissionManager(authorized.PermissionManagerOptions{
+		Control:              control,
+		Authorizer:           fga,
+		TupleWriter:          fga,
+		Scope:                scope,
+		StoreID:              testStoreID,
+		AuthorizationModelID: testModelID,
+	})
+	if err != nil {
+		t.Fatalf("NewPermissionManager: %v", err)
+	}
+	scopeMgr, err := gateway.NewScopeManager(ctx, gateway.ScopeManagerOptions{
+		StoreID:              testStoreID,
+		AuthorizationModelID: testModelID,
+		BackendName:          hybrid.Mode,
+		Cache:                cache,
+		ScopeProvider:        loader,
+		AutoSyncScope:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewScopeManager: %v", err)
+	}
+	resolver := &staticTestKBResolver{
+		rt: &gateway.KBRuntime{
+			KBID:        scope.KnowledgeBaseID,
+			TenantID:    scope.TenantID,
+			OrgID:       scope.OrganizationID,
+			Service:     authSvc,
+			Scope:       scopeMgr,
+			Documents:   docMgr,
+			Permissions: permMgr,
+		},
+	}
+	auth, err := gateway.NewHS256JWTAuthenticator(gateway.HS256Config{
+		Secret:   []byte(testJWTSecret),
+		Issuer:   "https://auth.example.internal",
+		Audience: "knote-mcp",
+	})
+	if err != nil {
+		t.Fatalf("NewHS256JWTAuthenticator: %v", err)
+	}
+	httpHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
+		Service:       authSvc,
+		Scope:         scopeMgr,
+		Documents:     docMgr,
+		Permissions:   permMgr,
+		KBResolver:    resolver,
+		Authenticator: auth,
+		ServerVersion: "meta-test-1.0",
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	srv := httptest.NewServer(httpHandler)
+	defer srv.Close()
+
+	mcpHandler, err := gateway.NewMCPHandler(authSvc, scopeMgr, "meta-test-1.0")
+	if err != nil {
+		t.Fatalf("NewMCPHandler: %v", err)
+	}
+	mcpHandler.SetDocumentManager(docMgr, false)
+	mcpHandler.SetPermissionManager(permMgr, false)
+	mcpHandler.SetKBResolver(resolver)
+
+	aliceToken, err := gateway.SignHS256Token([]byte(testJWTSecret), gateway.JWTClaims{
+		Subject:           "alice",
+		IdentityWatermark: "wm_alice",
+		Issuer:            "https://auth.example.internal",
+		Audience:          gateway.Audience{"knote-mcp"},
+		ExpiresAt:         time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignHS256Token: %v", err)
+	}
+
+	type rpcErrShape struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	postRaw := func(rawBody string) (int, map[string]any, *rpcErrShape) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(rawBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+aliceToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		var decoded struct {
+			Result map[string]any `json:"result"`
+			Error  *rpcErrShape   `json:"error"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+			t.Fatalf("decode RPC response (status=%d body=%s): %v", resp.StatusCode, buf.String(), err)
+		}
+		return resp.StatusCode, decoded.Result, decoded.Error
+	}
+
+	// 1. tools/call with _meta + task succeeds across CRUD, listing, scope status, and retrieval.
+	status, res, rpcErr := postRaw(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"knote_put_document","arguments":{"path":"eng/meta.md","content":"# Meta Test\n\nMETA_ENVELOPE_TOKEN_42 uses OpenFGA.\n"},"_meta":{"progressToken":"fx-1","client":"fx"},"task":{"ttl":60000}}}`)
+	if status != http.StatusOK || rpcErr != nil || res["isError"] == true {
+		t.Fatalf("knote_put_document with _meta+task failed: status=%d res=%+v err=%+v", status, res, rpcErr)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "knote_list_kbs_with_meta_and_empty_args",
+			body: `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"knote_list_kbs","arguments":{},"_meta":{"progressToken":"fx-1","client":"fx"},"task":{"ttl":60000}}}`,
+		},
+		{
+			name: "knote_list_kbs_with_meta_omitted_args",
+			body: `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"knote_list_kbs","_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "knote_list_kbs_with_meta_null_args",
+			body: `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"knote_list_kbs","arguments":null,"_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "knote_scope_status_with_meta_omitted_args",
+			body: `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"knote_scope_status","_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "knote_scope_status_with_meta_null_args",
+			body: `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"knote_scope_status","arguments":null,"_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "knote_list_documents_with_meta_omitted_args",
+			body: `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"knote_list_documents","_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "knote_list_documents_with_meta_null_args",
+			body: `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"knote_list_documents","arguments":null,"_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "knote_read_document_with_meta_and_task",
+			body: `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"knote_read_document","arguments":{"path":"eng/meta.md"},"_meta":{"progressToken":"fx-1","client":"fx"},"task":{"ttl":60000}}}`,
+		},
+		{
+			name: "knote_retrieve_evidence_with_meta_and_task",
+			body: `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":"META_ENVELOPE_TOKEN_42"},"_meta":{"progressToken":"fx-1","client":"fx"},"task":{"ttl":60000}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, gotRes, gotErr := postRaw(tc.body)
+			if st != http.StatusOK || gotErr != nil || gotRes["isError"] == true {
+				t.Fatalf("%s failed: status=%d res=%+v err=%+v", tc.name, st, gotRes, gotErr)
+			}
+		})
+	}
+
+	// 2. Required-argument tools still fail closed with -32602 when arguments are omitted/null.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "retrieve_omitted_args",
+			body: `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"knote_retrieve_evidence","_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "retrieve_null_args",
+			body: `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":null,"_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "read_document_omitted_args",
+			body: `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"knote_read_document","_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "read_document_null_args",
+			body: `{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"knote_read_document","arguments":null,"_meta":{"progressToken":7}}}`,
+		},
+		// 3. Unknown or smuggled inner tool arguments STILL fail closed even with _meta present.
+		{
+			name: "list_kbs_unknown_inner_arg_with_meta",
+			body: `{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"knote_list_kbs","arguments":{"bogus":true},"_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "retrieve_smuggled_principal_with_meta",
+			body: `{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":"OpenFGA","principal_id":"alice"},"_meta":{"progressToken":7}}}`,
+		},
+		// 4. Malformed outer tools/call params fail closed with -32602.
+		{
+			name: "params_null",
+			body: `{"jsonrpc":"2.0","id":17,"method":"tools/call","params":null}`,
+		},
+		{
+			name: "params_array",
+			body: `{"jsonrpc":"2.0","id":18,"method":"tools/call","params":[]}`,
+		},
+		{
+			name: "params_string",
+			body: `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":"str"}`,
+		},
+		{
+			name: "params_missing_name",
+			body: `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"arguments":{},"_meta":{"progressToken":7}}}`,
+		},
+		{
+			name: "params_wrong_case_Name",
+			body: `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"Name":"knote_list_kbs","arguments":{}}}`,
+		},
+		{
+			name: "params_non_string_name",
+			body: `{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":123,"arguments":{}}}`,
+		},
+		{
+			name: "params_non_object_meta",
+			body: `{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"knote_list_kbs","_meta":"not-an-object"}}`,
+		},
+		{
+			name: "params_non_object_arguments",
+			body: `{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"knote_list_kbs","arguments":[1,2]}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, gotRes, gotErr := postRaw(tc.body)
+			if st != http.StatusOK || gotErr == nil || gotErr.Code != -32602 {
+				t.Fatalf("%s: expected JSON-RPC -32602, got status=%d res=%+v err=%+v", tc.name, st, gotRes, gotErr)
+			}
+		})
+	}
+
+	// Trailing JSON in rawParams directly via HandleRPC (bypassing outer jsonRPCRequest framing).
+	trailingResp, _, _ := mcpHandler.HandleRPC(ctx, []byte(`{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"knote_list_kbs"}{}}`), gateway.PrincipalClaims{
+		PrincipalID:       "alice",
+		IdentityWatermark: "wm_alice",
+	})
+	if trailingResp.Error == nil || (trailingResp.Error.Code != -32700 && trailingResp.Error.Code != -32602) {
+		t.Fatalf("expected parse/invalid_params error for trailing JSON, got %+v", trailingResp)
+	}
+
+	// 5. Stdio transport accepts _meta + omitted arguments too.
+	stdioClaims := gateway.PrincipalClaims{
+		PrincipalID:       "alice",
+		IdentityWatermark: "wm_alice_stdio",
+		SessionID:         "sess_stdio_meta",
+		Consistency:       protocol.ConsistencyHigherConsistency,
+	}
+	stdioInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"knote_list_kbs","_meta":{"progressToken":"stdio-1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":"META_ENVELOPE_TOKEN_42"},"_meta":{"progressToken":2},"task":{"ttl":60000}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"knote_list_kbs","arguments":{"bogus":1},"_meta":{"progressToken":3}}}`,
+	}, "\n") + "\n"
+	var stdioOut bytes.Buffer
+	if err := mcpHandler.ServeStdio(ctx, strings.NewReader(stdioInput), &stdioOut, stdioClaims); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdioOut.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 stdio lines, got %d:\n%s", len(lines), stdioOut.String())
+	}
+	for i, wantErr := range []bool{false, false, true} {
+		var r struct {
+			Result map[string]any `json:"result"`
+			Error  *rpcErrShape   `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[i]), &r); err != nil {
+			t.Fatalf("stdio line %d decode: %v", i, err)
+		}
+		if wantErr {
+			if r.Error == nil || r.Error.Code != -32602 {
+				t.Fatalf("stdio line %d: expected -32602, got %+v", i, r)
+			}
+		} else {
+			if r.Error != nil || r.Result["isError"] == true {
+				t.Fatalf("stdio line %d failed: %+v", i, r)
+			}
+		}
+	}
+}
