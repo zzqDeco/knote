@@ -3,6 +3,7 @@ package hybrid
 import (
 	"context"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -241,6 +242,7 @@ func (e *CatalogEngine) Retrieve(ctx context.Context, req primitive.RetrieveRequ
 			finalScores = FuseRRF(bm25Scores, vectorScores, allowedIDs)
 		}
 	}
+	finalScores = applySourceStructureAdjustments(req.Query, allowedIDs, snap.baseResources, finalScores)
 
 	candidates := make([]primitive.CandidateHandle, 0, len(allowedIDs))
 	for _, handle := range req.AllowedResources {
@@ -404,6 +406,7 @@ func (e *CatalogEngine) RetrievePreAuthorized(
 			finalScores = FuseRRF(bm25Scores, vectorScores, allowedIDs)
 		}
 	}
+	finalScores = applySourceStructureAdjustments(req.Query, allowedIDs, snap.baseResources, finalScores)
 
 	type scoredID struct {
 		id    protocol.ResourceID
@@ -460,7 +463,55 @@ const (
 	// cross-document Claim edges so direct document matches outrank 1-hop
 	// neighbors, which in turn outrank deeper multi-hop neighbors.
 	crossDocClaimTransitionScore = 0.85
+
+	// crossDocIndexClaimTransitionScore applies stronger decay to cross-document
+	// links pointing into directory/index pages (README.md, index.md) so
+	// back-to-TOC links do not crowd substantive articles out of top results.
+	crossDocIndexClaimTransitionScore = 0.40
+
+	// indexDocScoreFactor gently demotes directory/index pages (README.md,
+	// index.md) on substantive topic queries while still letting them surface
+	// when no substantive doc matches or when the query targets an index/TOC.
+	indexDocScoreFactor = 0.55
 )
+
+func isIndexDocumentSourceKey(sourceKey string) bool {
+	base := strings.ToLower(path.Base(strings.TrimSpace(sourceKey)))
+	return base == "readme.md" || base == "index.md"
+}
+
+func queryTargetsIndexDocument(query string) bool {
+	lower := strings.ToLower(query)
+	for _, marker := range []string{"readme", "index", "目录", "索引", "导航"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func applySourceStructureAdjustments(
+	query string,
+	allowedIDs []protocol.ResourceID,
+	baseResources map[protocol.ResourceID]baseResourceEntry,
+	scores map[protocol.ResourceID]float64,
+) map[protocol.ResourceID]float64 {
+	if len(scores) == 0 || queryTargetsIndexDocument(query) {
+		return scores
+	}
+	adjusted := make(map[protocol.ResourceID]float64, len(scores))
+	for _, id := range allowedIDs {
+		score, ok := scores[id]
+		if !ok || score <= 0 {
+			continue
+		}
+		if base, exists := baseResources[id]; exists && isIndexDocumentSourceKey(base.SourceKey) {
+			score *= indexDocScoreFactor
+		}
+		adjusted[id] = score
+	}
+	return adjusted
+}
 
 // Expand executes one deterministic structural hop over the MVCC snapshot's
 // source-backed claim edges.
@@ -587,6 +638,8 @@ func (e *CatalogEngine) Expand(ctx context.Context, req primitive.ExpandRequest)
 			targetID = claim.ClaimResourceID
 			if claim.PredicateKey == partOfPred {
 				score = partOfTransitionScore
+			} else if isIndexDocumentSourceKey(snap.baseResources[claim.ObjectResourceID].SourceKey) {
+				score = crossDocIndexClaimTransitionScore
 			} else {
 				score = crossDocClaimTransitionScore
 			}

@@ -69,6 +69,7 @@ type ServerConfig struct {
 	MaxConcurrentRequests int
 	AdminAuditWriter      io.Writer
 	AdminAuditNow         func() time.Time
+	ErrorLog              io.Writer
 	Metrics               *Metrics
 	DisableMetrics        bool
 	MetricsToken          string
@@ -89,6 +90,9 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	}
 	if metrics != nil {
 		mcpHandler.SetMetrics(metrics)
+	}
+	if cfg.ErrorLog != nil {
+		mcpHandler.SetErrorLog(cfg.ErrorLog)
 	}
 	if cfg.Documents != nil {
 		mcpHandler.SetDocumentManager(cfg.Documents, cfg.ReadOnly)

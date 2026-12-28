@@ -2,6 +2,7 @@ package hybrid
 
 import (
 	"math"
+	"unicode"
 
 	"github.com/zzqDeco/knote/internal/protocol"
 )
@@ -10,8 +11,9 @@ const (
 	// Mode identifies the pure-Go hybrid primitive backend in primitive results.
 	Mode = "hybrid"
 
-	bm25K1 = 1.2
-	bm25B  = 0.75
+	bm25K1           = 1.2
+	bm25B            = 0.75
+	cjkUnigramWeight = 0.20
 )
 
 type claimRow struct {
@@ -46,7 +48,21 @@ func scoreScopedBM25(
 	}
 	avgdl := float64(totalLen) / float64(docCount)
 
+	queryBigrams := 0
+	queryLatins := 0
+	for _, term := range qTerms {
+		_, isBigram, isLatin := classifyQueryTerm(term)
+		if isBigram {
+			queryBigrams++
+		} else if isLatin {
+			queryLatins++
+		}
+	}
+	hasMultiCharTerm := queryBigrams > 0 || queryLatins > 0
+
 	rawScores := make(map[protocol.ResourceID]float64)
+	matchedBigrams := make(map[protocol.ResourceID]int)
+	matchedLatins := make(map[protocol.ResourceID]int)
 	matched := make([]protocol.ResourceID, 0)
 	for _, term := range qTerms {
 		posting := postings[term]
@@ -63,6 +79,11 @@ func scoreScopedBM25(
 		if freq == 0 {
 			continue
 		}
+		isUnigram, isBigram, isLatin := classifyQueryTerm(term)
+		termWeight := 1.0
+		if hasMultiCharTerm && isUnigram {
+			termWeight = cjkUnigramWeight
+		}
 		termIDF := math.Log(1.0 + (float64(docCount)-float64(freq)+0.5)/(float64(freq)+0.5))
 		for _, id := range matched {
 			doc := docs[id]
@@ -73,9 +94,14 @@ func scoreScopedBM25(
 			if tf == 0 {
 				continue
 			}
+			if isBigram {
+				matchedBigrams[id]++
+			} else if isLatin {
+				matchedLatins[id]++
+			}
 			lengthNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(doc.length)/avgdl))
 			tfFloat := float64(tf)
-			rawScores[id] += termIDF * (tfFloat * (bm25K1 + 1.0)) / (tfFloat + lengthNorm)
+			rawScores[id] += termWeight * termIDF * (tfFloat * (bm25K1 + 1.0)) / (tfFloat + lengthNorm)
 		}
 	}
 	if len(rawScores) == 0 {
@@ -84,14 +110,41 @@ func scoreScopedBM25(
 
 	scores := make(map[protocol.ResourceID]float64, len(rawScores))
 	for id, raw := range rawScores {
-		if raw > 0 {
-			scores[id] = raw / (raw + 1.0)
+		if raw <= 0 {
+			continue
 		}
+		if matchedLatins[id] == 0 {
+			if queryBigrams >= 2 && matchedBigrams[id] == 0 {
+				continue
+			}
+			if queryBigrams >= 6 && (matchedBigrams[id] < 2 || (float64(matchedBigrams[id])/float64(queryBigrams) < 0.20 && raw < 6.0)) {
+				continue
+			}
+		}
+		scores[id] = raw / (raw + 1.0)
 	}
 	if len(scores) == 0 {
 		return nil
 	}
 	return scores
+}
+
+func classifyQueryTerm(term string) (isCJKUnigram, isCJKBigram, isLatin bool) {
+	var runes [3]rune
+	n := 0
+	for _, r := range term {
+		if n < 3 {
+			runes[n] = r
+		}
+		n++
+	}
+	if n == 1 && unicode.Is(unicode.Han, runes[0]) {
+		return true, false, false
+	}
+	if n == 2 && unicode.Is(unicode.Han, runes[0]) && unicode.Is(unicode.Han, runes[1]) {
+		return false, true, false
+	}
+	return false, false, true
 }
 
 func claimMatchesFilters(claim claimRow, filters []protocol.GraphFilter) bool {

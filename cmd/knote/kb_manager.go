@@ -175,6 +175,7 @@ func (m *kbRuntimeManager) mountKB(ctx context.Context, scope controlstore.Scope
 		RetrieverVersion:              permissionedRetrieverVersion,
 		RetrieveLimit:                 12,
 		EvidenceLimit:                 8,
+		DisableClaimListObjects:       true,
 		TraversalListObjectsThreshold: authz.MaxBatchChecks,
 		Traversal:                     productionTraversalConfig(),
 		Telemetry:                     m.telemetrySink,

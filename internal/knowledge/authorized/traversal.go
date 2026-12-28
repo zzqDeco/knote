@@ -70,6 +70,7 @@ type TraversalReport struct {
 	FinalFilterDroppedCount    int                `json:"final_filter_dropped_count"`
 	HopDrops                   []TraversalHopDrop `json:"hop_drops"`
 	BatchCheckRPCCount         int                `json:"batch_check_rpc_count"`
+	BatchCheckCount            int                `json:"batch_check_count,omitempty"`
 	BatchCheckFailureCount     int                `json:"batch_check_failure_count,omitempty"`
 	BatchCheckLatency          time.Duration      `json:"batch_check_latency"`
 	QueryLatency               time.Duration      `json:"query_latency"`
@@ -255,8 +256,9 @@ type traversalBudget struct {
 	context           context.Context
 	limits            protocol.TraversalLimits
 	now               func() time.Time
-	startedAt         time.Time
+	startedAt          time.Time
 	batchChecks        int
+	batchCheckItems    int
 	batchCheckFailures int
 	policyDenied       bool
 	batchCheckLatency  time.Duration
@@ -326,6 +328,12 @@ func (b *traversalBudget) recordBatchCheck(elapsed time.Duration) {
 
 func (b *traversalBudget) recordBatchCheckLatency(startedAt time.Time) {
 	b.recordBatchCheck(b.now().UTC().Sub(startedAt))
+}
+
+func (b *traversalBudget) recordBatchCheckItems(count int) {
+	if count > 0 {
+		b.batchCheckItems += count
+	}
 }
 
 func (b *traversalBudget) recordBatchCheckFailure() {
@@ -401,6 +409,7 @@ func (b *traversalBudget) report() TraversalReport {
 		FinalFilterDroppedCount:    b.finalCandidates - b.finalAllowed,
 		HopDrops:                   append([]TraversalHopDrop(nil), b.hopDrops...),
 		BatchCheckRPCCount:         b.batchChecks,
+		BatchCheckCount:            b.batchCheckItems,
 		BatchCheckFailureCount:     b.batchCheckFailures,
 		BatchCheckLatency:          b.batchCheckLatency,
 		QueryLatency:               latency,
@@ -448,7 +457,8 @@ func traversalTelemetryRecord(report TraversalReport, evidence protocol.Evidence
 		Counts: telemetry.Counts{
 			Samples: 1, Candidates: uint64(hopCandidates), Allowed: uint64(hopAllowed), Dropped: uint64(hopDropped),
 			EvidenceItems: uint64(len(evidence.Items)), SelectedPaths: uint64(report.SelectedPathCount),
-			CompletePaths: uint64(report.CompletePathCount), BatchCheckRPCs: uint64(report.BatchCheckRPCCount),
+			CompletePaths: uint64(report.CompletePathCount),
+			BatchChecks:   uint64(report.BatchCheckCount), BatchCheckRPCs: uint64(report.BatchCheckRPCCount),
 			FinalFilterCandidates: uint64(report.FinalFilterCandidateCount),
 			FinalFilterAllowed:    uint64(report.FinalFilterAllowedCount),
 			FinalFilterDropped:    uint64(report.FinalFilterDroppedCount),
@@ -1161,6 +1171,7 @@ func (s *Service) checkTraversalResources(
 			startedAt := budget.now().UTC()
 			decisions, callErr := s.authorizer.BatchCheck(ctx, request)
 			budget.recordBatchCheckLatency(startedAt)
+			budget.recordBatchCheckItems(len(request.Checks))
 			if err := budget.check(); err != nil {
 				return nil, err
 			}
@@ -1246,6 +1257,7 @@ dispatchLoop:
 	for chunkIndex, chunk := range chunks {
 		outcome := outcomes[chunkIndex]
 		budget.recordBatchCheck(outcome.elapsed)
+		budget.recordBatchCheckItems(len(chunk.request.Checks))
 		if err := budget.check(); err != nil {
 			return nil, err
 		}
@@ -1275,7 +1287,7 @@ func (s *Service) checkTraversalObjectsWithListPushdown(
 	var fallbackEntries []indexedObject
 
 	for idx, obj := range objects {
-		objType, eligible := listObjectsEligibleType(obj)
+		objType, eligible := s.isListObjectsEligible(obj)
 		if !eligible {
 			fallbackEntries = append(fallbackEntries, indexedObject{idx: idx, obj: obj})
 			continue
@@ -1479,6 +1491,7 @@ func (s *Service) checkTraversalObjectsWithListPushdown(
 			startedAt := budget.now().UTC()
 			decisions, callErr := s.authorizer.BatchCheck(ctx, request)
 			budget.recordBatchCheckLatency(startedAt)
+			budget.recordBatchCheckItems(len(request.Checks))
 			if err := budget.check(); err != nil {
 				return nil, err
 			}

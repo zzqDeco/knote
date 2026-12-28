@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 
+	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -16,6 +17,34 @@ var (
 	// ErrRevocationUnavailable is the generic revocation application error.
 	ErrRevocationUnavailable = errors.New("revocation could not be applied")
 )
+
+// ClassifyQueryFailure classifies an error returned by RetrieveEvidence into a
+// closed-cardinality server-side operational reason, distinguishing genuine
+// backend/timeout/budget failures (isBackendError=true) from normal empty-match
+// or policy-denial outcomes (isBackendError=false) without leaking content.
+func ClassifyQueryFailure(res EvidenceResult, err error) (reason string, isBackendError bool) {
+	if err == nil {
+		return "", false
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, authz.ErrTimeout):
+		return "timeout", true
+	case errors.Is(err, context.Canceled):
+		return "canceled", true
+	case errors.Is(err, errTraversalBudgetExceeded):
+		return "budget_exceeded", true
+	case errors.Is(err, authz.ErrUnavailable):
+		return "authz_unavailable", true
+	case res.Traversal != nil && res.Traversal.BatchCheckFailureCount > 0 && !res.Traversal.policyDenied:
+		return "authz_unavailable", true
+	case errors.Is(err, errNoEvidence),
+		errors.Is(err, ErrProtectedContentUnavailable),
+		errors.Is(err, ErrCitationUnavailable):
+		return "", false
+	default:
+		return "unavailable", true
+	}
+}
 
 func evidenceResourceIDs(
 	handles []protocol.ResourceHandle,

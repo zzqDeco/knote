@@ -3,6 +3,7 @@ package gateway_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/gateway"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
@@ -394,5 +396,165 @@ func TestOutboxAndBlobGCMetricsExposition(t *testing.T) {
 	}
 	if strings.Contains(body, "arbitrary_user_label") || strings.Contains(body, "weird") {
 		t.Fatalf("unnormalized high-cardinality label leaked:\n%s", body)
+	}
+}
+
+type failingAuthzStub struct {
+	err error
+}
+
+func (f failingAuthzStub) BatchCheck(_ context.Context, _ authz.BatchCheckRequest) ([]authz.Decision, error) {
+	return nil, f.err
+}
+
+func TestGatewayBackendErrorMetricsAndContentFreeErrorLog(t *testing.T) {
+	h := newGatewayTestHarness(t)
+	metrics := gateway.NewMetrics()
+	var errLog bytes.Buffer
+
+	// 1. Normal no-match query on healthy service must NOT increment backend_errors or write ErrorLog.
+	authBackend, err := gateway.NewHS256JWTAuthenticator(gateway.HS256Config{
+		Secret:   []byte(testJWTSecret),
+		Issuer:   "https://auth.example.internal",
+		Audience: "knote-mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthyHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
+		Service:       h.service,
+		Scope:         h.scope,
+		Authenticator: authBackend,
+		Metrics:       metrics,
+		ErrorLog:      &errLog,
+		ServerVersion: "test-errlog-1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthySrv := httptest.NewServer(healthyHandler)
+	defer healthySrv.Close()
+
+	aliceTok := h.signToken("alice", "wm_alice")
+	postQuery := func(baseURL, query string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "knote_retrieve_evidence",
+				"arguments": map[string]any{"query": query},
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+aliceTok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+	}
+
+	const secretNoMatchQuery = "SECRET_NO_MATCH_QUERY_CANARY_8812"
+	postQuery(healthySrv.URL, secretNoMatchQuery)
+	if errLog.Len() != 0 {
+		t.Fatalf("expected silent ErrorLog on normal empty match, got: %s", errLog.String())
+	}
+
+	// 2. Backend timeout/unavailable increments knote_gateway_backend_errors_total and emits content-free JSON log.
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         h.control,
+		Objects:         h.objects,
+		TenantID:        h.scopeCfg.TenantID,
+		KnowledgeBaseID: h.scopeCfg.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           h.control,
+		TenantID:        h.scopeCfg.TenantID,
+		KnowledgeBaseID: h.scopeCfg.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := authorized.NewQueryCache(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeoutSvc, err := authorized.New(authorized.Options{
+		Backend:          engine,
+		Authorizer:       failingAuthzStub{err: authz.ErrTimeout},
+		Loader:           loader,
+		Cache:            cache,
+		RetrieverVersion: "timeout-test-v1",
+		Traversal: authorized.TraversalConfig{
+			Enabled:          true,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicatePartOf},
+			ResourceKinds:    []protocol.GraphResourceKind{protocol.GraphResourceClaim, protocol.GraphResourceEntity},
+			Direction:        protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 2, MaxFrontierWidth: 16, MaxCandidatesPerHop: 16,
+				MaxTotalResources: 256, MaxBatchChecks: 32, MaxWallClockMillis: 5_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeoutScope, err := gateway.NewScopeManager(context.Background(), gateway.ScopeManagerOptions{
+		StoreID:              testStoreID,
+		AuthorizationModelID: testModelID,
+		BackendName:          hybrid.Mode,
+		Cache:                cache,
+		ScopeProvider:        loader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeoutHandler, err := gateway.NewHTTPHandler(gateway.ServerConfig{
+		Service:       timeoutSvc,
+		Scope:         timeoutScope,
+		Authenticator: authBackend,
+		Metrics:       metrics,
+		ErrorLog:      &errLog,
+		ServerVersion: "test-errlog-1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeoutSrv := httptest.NewServer(timeoutHandler)
+	defer timeoutSrv.Close()
+
+	const secretTimeoutQuery = "TOP_SECRET_TIMEOUT_QUERY_9944"
+	postQuery(timeoutSrv.URL, secretTimeoutQuery)
+
+	if errLog.Len() == 0 {
+		t.Fatalf("expected content-free JSON warning in ErrorLog on authz timeout")
+	}
+	logStr := errLog.String()
+	if strings.Contains(logStr, secretTimeoutQuery) || strings.Contains(logStr, "alice") || strings.Contains(logStr, string(h.docAliceID)) {
+		t.Fatalf("ErrorLog leaked sensitive query/principal/resource data: %s", logStr)
+	}
+	var logEntry map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logStr)), &logEntry); err != nil {
+		t.Fatalf("ErrorLog is not valid JSON: %v (%s)", err, logStr)
+	}
+	if logEntry["event"] != "mcp_backend_error" || logEntry["tool"] != "knote_retrieve_evidence" {
+		t.Fatalf("unexpected ErrorLog entry: %+v", logEntry)
+	}
+
+	var prom bytes.Buffer
+	if err := metrics.WritePrometheus(&prom, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prom.String(), `knote_gateway_backend_errors_total{tool="knote_retrieve_evidence",reason="authz_unavailable"} 1`) {
+		t.Fatalf("expected knote_gateway_backend_errors_total counter in /metrics:\n%s", prom.String())
 	}
 }
