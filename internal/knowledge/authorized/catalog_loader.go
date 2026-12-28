@@ -69,9 +69,10 @@ type catalogResourceBinding struct {
 }
 
 type catalogLoaderSnapshot struct {
-	watermark controlstore.Watermark
-	docs      map[protocol.ResourceID]controlstore.DocumentRecord
-	resources map[protocol.ResourceID]catalogResourceBinding
+	watermark    controlstore.Watermark
+	docs         map[protocol.ResourceID]controlstore.DocumentRecord
+	resources    map[protocol.ResourceID]catalogResourceBinding
+	docResources map[protocol.ResourceID][]protocol.ResourceID
 }
 
 // NewCatalogEvidenceLoader constructs a CatalogEvidenceLoader.
@@ -637,134 +638,157 @@ func (l *CatalogEvidenceLoader) syncSnapshot(ctx context.Context) (*catalogLoade
 		return built, nil
 	}
 
-	nextDocs := make(map[protocol.ResourceID]controlstore.DocumentRecord, len(l.current.docs)+len(delta.UpsertedDocs))
+	next := &catalogLoaderSnapshot{
+		watermark:    delta.Watermark,
+		docs:         make(map[protocol.ResourceID]controlstore.DocumentRecord, len(l.current.docs)+len(delta.UpsertedDocs)),
+		resources:    make(map[protocol.ResourceID]catalogResourceBinding, len(l.current.resources)+len(delta.UpsertedDocs)*6),
+		docResources: make(map[protocol.ResourceID][]protocol.ResourceID, len(l.current.docResources)+len(delta.UpsertedDocs)),
+	}
 	for k, v := range l.current.docs {
-		nextDocs[k] = v
+		next.docs[k] = v
+	}
+	for k, v := range l.current.resources {
+		next.resources[k] = v
+	}
+	for k, v := range l.current.docResources {
+		next.docResources[k] = v
 	}
 	for _, id := range delta.RemovedDocIDs {
-		delete(nextDocs, id)
+		removeDocFromCatalogLoaderSnapshot(next, id)
 	}
 	for _, doc := range delta.UpsertedDocs {
+		removeDocFromCatalogLoaderSnapshot(next, doc.DocID)
 		if doc.State == controlstore.DocumentStateActive {
-			nextDocs[doc.DocID] = doc
-		} else {
-			delete(nextDocs, doc.DocID)
+			indexDocIntoCatalogLoaderSnapshot(next, doc)
 		}
 	}
-	docsSlice := make([]controlstore.DocumentRecord, 0, len(nextDocs))
-	for _, doc := range nextDocs {
-		docsSlice = append(docsSlice, doc)
-	}
-	built := buildCatalogLoaderSnapshot(delta.Watermark, docsSlice)
-	l.current = built
-	return built, nil
+	l.current = next
+	return next, nil
 }
 
 func buildCatalogLoaderSnapshot(wm controlstore.Watermark, docs []controlstore.DocumentRecord) *catalogLoaderSnapshot {
 	snap := &catalogLoaderSnapshot{
-		watermark: wm,
-		docs:      make(map[protocol.ResourceID]controlstore.DocumentRecord, len(docs)),
-		resources: make(map[protocol.ResourceID]catalogResourceBinding, len(docs)*6),
+		watermark:    wm,
+		docs:         make(map[protocol.ResourceID]controlstore.DocumentRecord, len(docs)),
+		resources:    make(map[protocol.ResourceID]catalogResourceBinding, len(docs)*6),
+		docResources: make(map[protocol.ResourceID][]protocol.ResourceID, len(docs)),
 	}
-	projVer := wm.ProjectionVersion()
-	aclVer := wm.ACLWatermark()
-
 	for _, doc := range docs {
 		if doc.State != controlstore.DocumentStateActive {
 			continue
 		}
-		snap.docs[doc.DocID] = doc
-
-		docHex := strings.TrimPrefix(string(doc.ContentDigest), "sha256:")
-		srcVer := "src_" + docHex[:min(24, len(docHex))]
-		docContentVer := "content_" + docHex[:min(24, len(docHex))]
-
-		makeHandle := func(id protocol.ResourceID, rt protocol.ResourceType, authzID string, authzResID protocol.ResourceID, dig protocol.ContentDigest, contentVer string) protocol.ResourceHandle {
-			return protocol.ResourceHandle{
-				ResourceID:              id,
-				Type:                    rt,
-				TenantID:                doc.Scope.TenantID,
-				KnowledgeBaseID:         doc.Scope.KnowledgeBaseID,
-				AuthorizationID:         authzID,
-				AuthorizationResourceID: authzResID,
-				ContentDigest:           dig,
-				Versions: protocol.ResourceVersions{
-					Source:     srcVer,
-					Content:    contentVer,
-					ACL:        aclVer,
-					Index:      projVer,
-					Graph:      projVer,
-					Projection: projVer,
-				},
-				ServingState: protocol.ServingActive,
-			}
-		}
-
-		snap.resources[doc.DocID] = catalogResourceBinding{
-			handle:        makeHandle(doc.DocID, protocol.ResourceDocument, doc.AuthzObject, doc.DocID, doc.ContentDigest, docContentVer),
-			docID:         doc.DocID,
-			sourceKey:     doc.SourceKey,
-			chunkOrdinal:  -1,
-			crossClaimIdx: -1,
-		}
-
-		title := strings.TrimSpace(doc.Title)
-		if title == "" {
-			title = doc.SourceKey
-		}
-		titleDig := protocol.NewContentDigest(title)
-		snap.resources[doc.DocEntityID] = catalogResourceBinding{
-			handle:        makeHandle(doc.DocEntityID, protocol.ResourceEntity, "entity:"+string(doc.DocEntityID), doc.DocEntityID, titleDig, contentVerForDigest(titleDig)),
-			docID:         doc.DocID,
-			sourceKey:     doc.SourceKey,
-			chunkOrdinal:  -1,
-			isDocEntity:   true,
-			crossClaimIdx: -1,
-		}
-
-		chunkOrdinalByID := make(map[protocol.ResourceID]int, len(doc.Chunks))
-		for ord, ch := range doc.Chunks {
-			chunkOrdinalByID[ch.ChunkID] = ord
-			chVer := contentVerForDigest(ch.ChunkDigest)
-			snap.resources[ch.ChunkID] = catalogResourceBinding{
-				handle:        makeHandle(ch.ChunkID, protocol.ResourceChunk, doc.AuthzObject, doc.DocID, ch.ChunkDigest, chVer),
-				docID:         doc.DocID,
-				sourceKey:     doc.SourceKey,
-				chunkOrdinal:  ord,
-				crossClaimIdx: -1,
-			}
-			snap.resources[ch.StatementEntityID] = catalogResourceBinding{
-				handle:        makeHandle(ch.StatementEntityID, protocol.ResourceEntity, "entity:"+string(ch.StatementEntityID), ch.StatementEntityID, ch.ChunkDigest, chVer),
-				docID:         doc.DocID,
-				sourceKey:     doc.SourceKey,
-				chunkOrdinal:  ord,
-				crossClaimIdx: -1,
-			}
-			snap.resources[ch.PartOfClaimID] = catalogResourceBinding{
-				handle:        makeHandle(ch.PartOfClaimID, protocol.ResourceClaim, "claim:"+string(ch.PartOfClaimID), ch.PartOfClaimID, ch.PartOfClaimDigest, contentVerForDigest(ch.PartOfClaimDigest)),
-				docID:         doc.DocID,
-				sourceKey:     doc.SourceKey,
-				chunkOrdinal:  ord,
-				isPartOfClaim: true,
-				crossClaimIdx: -1,
-			}
-		}
-
-		for idx, cc := range doc.CrossClaims {
-			ord, ok := chunkOrdinalByID[cc.SourceChunkID]
-			if !ok {
-				continue
-			}
-			snap.resources[cc.ClaimID] = catalogResourceBinding{
-				handle:        makeHandle(cc.ClaimID, protocol.ResourceClaim, "claim:"+string(cc.ClaimID), cc.ClaimID, cc.ContentDigest, contentVerForDigest(cc.ContentDigest)),
-				docID:         doc.DocID,
-				sourceKey:     doc.SourceKey,
-				chunkOrdinal:  ord,
-				crossClaimIdx: idx,
-			}
-		}
+		indexDocIntoCatalogLoaderSnapshot(snap, doc)
 	}
 	return snap
+}
+
+func removeDocFromCatalogLoaderSnapshot(snap *catalogLoaderSnapshot, docID protocol.ResourceID) {
+	if ids, ok := snap.docResources[docID]; ok {
+		for _, resID := range ids {
+			delete(snap.resources, resID)
+		}
+		delete(snap.docResources, docID)
+	}
+	delete(snap.docs, docID)
+}
+
+func indexDocIntoCatalogLoaderSnapshot(snap *catalogLoaderSnapshot, doc controlstore.DocumentRecord) {
+	if doc.State != controlstore.DocumentStateActive {
+		return
+	}
+	snap.docs[doc.DocID] = doc
+
+	docHex := strings.TrimPrefix(string(doc.ContentDigest), "sha256:")
+	srcVer := "src_" + docHex[:min(24, len(docHex))]
+	docContentVer := "content_" + docHex[:min(24, len(docHex))]
+
+	makeHandle := func(id protocol.ResourceID, rt protocol.ResourceType, authzID string, authzResID protocol.ResourceID, dig protocol.ContentDigest, contentVer string) protocol.ResourceHandle {
+		return protocol.ResourceHandle{
+			ResourceID:              id,
+			Type:                    rt,
+			TenantID:                doc.Scope.TenantID,
+			KnowledgeBaseID:         doc.Scope.KnowledgeBaseID,
+			AuthorizationID:         authzID,
+			AuthorizationResourceID: authzResID,
+			ContentDigest:           dig,
+			Versions: protocol.ResourceVersions{
+				Source:  srcVer,
+				Content: contentVer,
+			},
+			ServingState: protocol.ServingActive,
+		}
+	}
+
+	ownedIDs := make([]protocol.ResourceID, 0, 2+len(doc.Chunks)*3+len(doc.CrossClaims))
+	putBinding := func(id protocol.ResourceID, b catalogResourceBinding) {
+		snap.resources[id] = b
+		ownedIDs = append(ownedIDs, id)
+	}
+
+	putBinding(doc.DocID, catalogResourceBinding{
+		handle:        makeHandle(doc.DocID, protocol.ResourceDocument, doc.AuthzObject, doc.DocID, doc.ContentDigest, docContentVer),
+		docID:         doc.DocID,
+		sourceKey:     doc.SourceKey,
+		chunkOrdinal:  -1,
+		crossClaimIdx: -1,
+	})
+
+	title := strings.TrimSpace(doc.Title)
+	if title == "" {
+		title = doc.SourceKey
+	}
+	titleDig := protocol.NewContentDigest(title)
+	putBinding(doc.DocEntityID, catalogResourceBinding{
+		handle:        makeHandle(doc.DocEntityID, protocol.ResourceEntity, "entity:"+string(doc.DocEntityID), doc.DocEntityID, titleDig, contentVerForDigest(titleDig)),
+		docID:         doc.DocID,
+		sourceKey:     doc.SourceKey,
+		chunkOrdinal:  -1,
+		isDocEntity:   true,
+		crossClaimIdx: -1,
+	})
+
+	chunkOrdinalByID := make(map[protocol.ResourceID]int, len(doc.Chunks))
+	for ord, ch := range doc.Chunks {
+		chunkOrdinalByID[ch.ChunkID] = ord
+		chVer := contentVerForDigest(ch.ChunkDigest)
+		putBinding(ch.ChunkID, catalogResourceBinding{
+			handle:        makeHandle(ch.ChunkID, protocol.ResourceChunk, doc.AuthzObject, doc.DocID, ch.ChunkDigest, chVer),
+			docID:         doc.DocID,
+			sourceKey:     doc.SourceKey,
+			chunkOrdinal:  ord,
+			crossClaimIdx: -1,
+		})
+		putBinding(ch.StatementEntityID, catalogResourceBinding{
+			handle:        makeHandle(ch.StatementEntityID, protocol.ResourceEntity, "entity:"+string(ch.StatementEntityID), ch.StatementEntityID, ch.ChunkDigest, chVer),
+			docID:         doc.DocID,
+			sourceKey:     doc.SourceKey,
+			chunkOrdinal:  ord,
+			crossClaimIdx: -1,
+		})
+		putBinding(ch.PartOfClaimID, catalogResourceBinding{
+			handle:        makeHandle(ch.PartOfClaimID, protocol.ResourceClaim, "claim:"+string(ch.PartOfClaimID), ch.PartOfClaimID, ch.PartOfClaimDigest, contentVerForDigest(ch.PartOfClaimDigest)),
+			docID:         doc.DocID,
+			sourceKey:     doc.SourceKey,
+			chunkOrdinal:  ord,
+			isPartOfClaim: true,
+			crossClaimIdx: -1,
+		})
+	}
+
+	for idx, cc := range doc.CrossClaims {
+		ord, ok := chunkOrdinalByID[cc.SourceChunkID]
+		if !ok {
+			continue
+		}
+		putBinding(cc.ClaimID, catalogResourceBinding{
+			handle:        makeHandle(cc.ClaimID, protocol.ResourceClaim, "claim:"+string(cc.ClaimID), cc.ClaimID, cc.ContentDigest, contentVerForDigest(cc.ContentDigest)),
+			docID:         doc.DocID,
+			sourceKey:     doc.SourceKey,
+			chunkOrdinal:  ord,
+			crossClaimIdx: idx,
+		})
+	}
+	snap.docResources[doc.DocID] = ownedIDs
 }
 
 func bindingMatchesRequested(stored, requested protocol.ResourceHandle) bool {

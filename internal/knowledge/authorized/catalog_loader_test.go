@@ -894,3 +894,158 @@ func TestCatalogRetrieveDeduplicatesGetBlobAndAvoidsCacheHitListObjects(t *testi
 		t.Fatalf("expected live BatchCheck calls on cache hit, got 0")
 	}
 }
+
+func TestCatalogEvidenceLoaderIncrementalCoWParity(t *testing.T) {
+	ctx := context.Background()
+	scope := controlstore.Scope{TenantID: "tenant-cow", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+	objects, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := controlstore.NewMemoryStore()
+	defer control.Close()
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+
+	putDoc := func(path, body, ifMatch string) controlstore.MutationResult {
+		t.Helper()
+		info, err := objectstore.PutBytes(ctx, objects, objectstore.NamespaceBlobs, []byte(body))
+		if err != nil {
+			t.Fatalf("PutBytes(%s): %v", path, err)
+		}
+		res, err := control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+			Scope:         scope,
+			Path:          path,
+			RawMarkdown:   body,
+			ContentDigest: info.Digest,
+			IfMatchETag:   ifMatch,
+			UpdatedBy:     "alice",
+		})
+		if err != nil {
+			t.Fatalf("UpsertDocument(%s): %v", path, err)
+		}
+		return res
+	}
+
+	incLoader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         objects,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: initial docs + sync snapshot.
+	a1 := putDoc("eng/alpha.md", "# Alpha\n\nLinks to [[beta]].\n", "")
+	b1 := putDoc("eng/beta.md", "# Beta\n\nOriginal beta body.\n", "")
+	c1 := putDoc("ops/gamma.md", "# Gamma\n\nUnchanged doc across deltas.\n", "")
+	if _, err := incLoader.ActiveResourceIDs(ctx, []protocol.ResourceID{a1.Document.DocID, b1.Document.DocID, c1.Document.DocID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2: update beta, add delta, move alpha -> eng/alpha-moved.md, delete beta.
+	b2 := putDoc("eng/beta.md", "# Beta Updated\n\nUpdated beta paragraph.\n", b1.Document.ETag)
+	if _, err := incLoader.ActiveResourceIDs(ctx, []protocol.ResourceID{b2.Document.DocID}); err != nil {
+		t.Fatal(err)
+	}
+	d1 := putDoc("eng/delta.md", "# Delta\n\nLinks to [[gamma]].\n", "")
+	if _, err := control.MoveDocument(ctx, scope, "eng/alpha.md", "eng/alpha-moved.md", "# Alpha\n\nLinks to [[beta]].\n", a1.Document.ContentDigest, a1.Document.ETag, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.DeleteDocument(ctx, scope, "eng/beta.md", b2.Document.ETag, "alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Compare incremental loader against a brand-new fresh-snapshot loader.
+	freshLoader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         objects,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	candidates := []protocol.ResourceID{
+		a1.Document.DocID, a1.Document.DocEntityID,
+		b1.Document.DocID, b1.Document.DocEntityID,
+		c1.Document.DocID, c1.Document.DocEntityID, c1.Document.Chunks[0].ChunkID,
+		d1.Document.DocID, d1.Document.DocEntityID, d1.Document.Chunks[0].ChunkID,
+	}
+	incActive, err := incLoader.ActiveResourceIDs(ctx, candidates)
+	if err != nil {
+		t.Fatalf("incLoader.ActiveResourceIDs: %v", err)
+	}
+	freshActive, err := freshLoader.ActiveResourceIDs(ctx, candidates)
+	if err != nil {
+		t.Fatalf("freshLoader.ActiveResourceIDs: %v", err)
+	}
+	if len(incActive) != len(freshActive) {
+		t.Fatalf("ActiveResourceIDs mismatch: inc=%v fresh=%v", incActive, freshActive)
+	}
+	for i := range incActive {
+		if incActive[i] != freshActive[i] {
+			t.Fatalf("ActiveResourceIDs[%d] = %s, want %s", i, incActive[i], freshActive[i])
+		}
+	}
+
+	// Verify revocation targets for unchanged gamma (including incoming cross-claim from delta) match identically.
+	incRev, err := incLoader.ResolveRevocationTargets(ctx, []string{"ops/gamma.md"})
+	if err != nil {
+		t.Fatalf("incLoader.ResolveRevocationTargets: %v", err)
+	}
+	freshRev, err := freshLoader.ResolveRevocationTargets(ctx, []string{"ops/gamma.md"})
+	if err != nil {
+		t.Fatalf("freshLoader.ResolveRevocationTargets: %v", err)
+	}
+	if len(incRev) != len(freshRev) {
+		t.Fatalf("ResolveRevocationTargets mismatch: inc=%v fresh=%v", incRev, freshRev)
+	}
+	for i := range incRev {
+		if incRev[i] != freshRev[i] {
+			t.Fatalf("ResolveRevocationTargets[%d] = %s, want %s", i, incRev[i], freshRev[i])
+		}
+	}
+
+	// Verify unchanged doc c1 loads identically via incremental CoW snapshot.
+	sc, err := incLoader.CurrentAuthorizationScope(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cHex := strings.TrimPrefix(string(c1.Document.ContentDigest), "sha256:")
+	ch := c1.Document.Chunks[0]
+	chHex := strings.TrimPrefix(string(ch.ChunkDigest), "sha256:")
+	handle := protocol.ResourceHandle{
+		ResourceID:              ch.ChunkID,
+		Type:                    protocol.ResourceChunk,
+		TenantID:                scope.TenantID,
+		KnowledgeBaseID:         scope.KnowledgeBaseID,
+		AuthorizationID:         c1.Document.AuthzObject,
+		AuthorizationResourceID: c1.Document.DocID,
+		ContentDigest:           ch.ChunkDigest,
+		Versions: protocol.ResourceVersions{
+			Source:     "src_" + cHex[:min(24, len(cHex))],
+			Content:    "content_" + chHex[:min(24, len(chHex))],
+			ACL:        sc.ACLWatermark,
+			Index:      sc.ProjectionVersion,
+			Graph:      sc.ProjectionVersion,
+			Projection: sc.ProjectionVersion,
+		},
+		ServingState: protocol.ServingActive,
+	}
+	incItems, err := incLoader.Load(ctx, []protocol.ResourceHandle{handle})
+	if err != nil {
+		t.Fatalf("incLoader.Load unchanged doc: %v", err)
+	}
+	freshItems, err := freshLoader.Load(ctx, []protocol.ResourceHandle{handle})
+	if err != nil {
+		t.Fatalf("freshLoader.Load unchanged doc: %v", err)
+	}
+	if len(incItems) != 1 || len(freshItems) != 1 || incItems[0].Content != freshItems[0].Content {
+		t.Fatalf("loaded content mismatch: inc=%+v fresh=%+v", incItems, freshItems)
+	}
+}

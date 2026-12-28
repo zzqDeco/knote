@@ -565,10 +565,29 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 			return nil, err
 		}
 	}
-	if existingKBs, err := ctrlStore.ListKnowledgeBases(ctx, scope.TenantID); err == nil {
-		for _, sc := range existingKBs {
-			if _, err := kbMgr.mountKB(ctx, sc, sc.KnowledgeBaseID == scope.KnowledgeBaseID); err != nil {
-				return nil, err
+	if !opts.ReadOnly {
+		if existingKBs, err := ctrlStore.ListKnowledgeBases(ctx, scope.TenantID); err == nil {
+			for _, sc := range existingKBs {
+				kbMgr.mu.RLock()
+				_, alreadyMounted := kbMgr.mounted[sc.KnowledgeBaseID]
+				kbMgr.mu.RUnlock()
+				if alreadyMounted {
+					continue
+				}
+				needReconcile := bootstrapRes.StoreCreated
+				if !needReconcile {
+					needReconcile, err = controlstore.NeedsOpenFGAReconcile(ctx, sc, openFGA.StoreID, authorizer)
+					if err != nil {
+						return nil, fmt.Errorf("probe OpenFGA tuple state for %s: %w", sc.KnowledgeBaseID, err)
+					}
+				}
+				if needReconcile {
+					if _, err := controlstore.ReconcileOpenFGA(
+						ctx, ctrlStore, sc, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, authorizer, false,
+					); err != nil {
+						return nil, fmt.Errorf("reconcile authoritative OpenFGA tuples for %s: %w", sc.KnowledgeBaseID, err)
+					}
+				}
 			}
 		}
 	}

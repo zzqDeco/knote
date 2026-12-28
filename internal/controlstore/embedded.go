@@ -760,23 +760,36 @@ func (s *EmbeddedStore) PendingFGAOutbox(ctx context.Context, limit int) ([]FGAO
 }
 
 func (s *EmbeddedStore) AckFGAOutbox(ctx context.Context, id int64) error {
+	return s.AckFGAOutboxBatch(ctx, []int64{id})
+}
+
+func (s *EmbeddedStore) AckFGAOutboxBatch(ctx context.Context, ids []int64) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := -1
-	for i, e := range s.outbox {
-		if e.ID == id {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
+	if len(ids) == 0 {
 		return nil
 	}
-	prev := append([]FGAOutboxEntry(nil), s.outbox...)
-	s.outbox = append(s.outbox[:idx], s.outbox[idx+1:]...)
+	removeSet := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		removeSet[id] = struct{}{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := make([]FGAOutboxEntry, 0, len(s.outbox))
+	removed := 0
+	for _, e := range s.outbox {
+		if _, ok := removeSet[e.ID]; ok {
+			removed++
+			continue
+		}
+		next = append(next, e)
+	}
+	if removed == 0 {
+		return nil
+	}
+	prev := s.outbox
+	s.outbox = next
 	if err := s.persistLocked(); err != nil {
 		s.outbox = prev
 		return err

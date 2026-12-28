@@ -421,6 +421,21 @@ func ReconcileOpenFGA(
 	}, nil
 }
 
+// batchOutboxAcker is an optional Store extension allowing DrainFGAOutbox to
+// acknowledge an entire batch of applied outbox IDs in a single persistence
+// round-trip instead of N individual deletes/fsyncs.
+type batchOutboxAcker interface {
+	AckFGAOutboxBatch(ctx context.Context, ids []int64) error
+}
+
+// transactionalOutboxDrainer is an optional Store extension (implemented by
+// PostgresStore) that claims a FIFO batch under FOR UPDATE so concurrent
+// replicas serialize outbox replay without duplicate writes or out-of-order
+// grant/revoke application, and deletes all applied IDs in one SQL statement.
+type transactionalOutboxDrainer interface {
+	DrainOutboxBatch(ctx context.Context, limit int, apply func(FGAOutboxEntry) error) (int, error)
+}
+
 // DrainFGAOutbox flushes up to limit pending OpenFGA outbox entries in strict
 // FIFO order through writer and acknowledges each applied entry.
 func DrainFGAOutbox(
@@ -436,22 +451,57 @@ func DrainFGAOutbox(
 	if limit <= 0 {
 		limit = 64
 	}
+	applyEntry := func(entry FGAOutboxEntry) error {
+		if len(entry.Writes) == 0 && len(entry.Deletes) == 0 {
+			return nil
+		}
+		req := authz.TupleWriteRequest{
+			StoreID:              storeID,
+			AuthorizationModelID: modelID,
+			Writes:               entry.Writes,
+			Deletes:              entry.Deletes,
+		}
+		if err := writer.ApplyTupleChanges(ctx, req); err != nil {
+			return fmt.Errorf("apply outbox %d: %w", entry.ID, err)
+		}
+		return nil
+	}
+	if drainer, ok := store.(transactionalOutboxDrainer); ok {
+		return drainer.DrainOutboxBatch(ctx, limit, applyEntry)
+	}
+
 	entries, err := store.PendingFGAOutbox(ctx, limit)
 	if err != nil {
 		return 0, err
 	}
+	if len(entries) == 0 {
+		return 0, nil
+	}
+	if batchAcker, ok := store.(batchOutboxAcker); ok {
+		ackedIDs := make([]int64, 0, len(entries))
+		var applyErr error
+		for _, entry := range entries {
+			if err := applyEntry(entry); err != nil {
+				applyErr = err
+				break
+			}
+			ackedIDs = append(ackedIDs, entry.ID)
+		}
+		if len(ackedIDs) > 0 {
+			if ackErr := batchAcker.AckFGAOutboxBatch(ctx, ackedIDs); ackErr != nil {
+				if applyErr != nil {
+					return 0, applyErr
+				}
+				return 0, fmt.Errorf("ack outbox batch: %w", ackErr)
+			}
+		}
+		return len(ackedIDs), applyErr
+	}
+
 	applied := 0
 	for _, entry := range entries {
-		if len(entry.Writes) > 0 || len(entry.Deletes) > 0 {
-			req := authz.TupleWriteRequest{
-				StoreID:              storeID,
-				AuthorizationModelID: modelID,
-				Writes:               entry.Writes,
-				Deletes:              entry.Deletes,
-			}
-			if err := writer.ApplyTupleChanges(ctx, req); err != nil {
-				return applied, fmt.Errorf("apply outbox %d: %w", entry.ID, err)
-			}
+		if err := applyEntry(entry); err != nil {
+			return applied, err
 		}
 		if err := store.AckFGAOutbox(ctx, entry.ID); err != nil {
 			return applied, fmt.Errorf("ack outbox %d: %w", entry.ID, err)
