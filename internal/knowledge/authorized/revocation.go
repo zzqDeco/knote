@@ -74,7 +74,9 @@ func (s *Service) checkLiveObjects(
 	if ctx == nil {
 		return nil, ErrProtectedContentUnavailable
 	}
-	authorization.Consistency = protocol.ConsistencyHigherConsistency
+	if !s.preserveRequestConsistencyOnLiveGates {
+		authorization.Consistency = protocol.ConsistencyHigherConsistency
+	}
 	return s.checkObjects(ctx, authorization, stage, resources)
 }
 

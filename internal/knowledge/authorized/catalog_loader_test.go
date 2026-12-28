@@ -1052,14 +1052,16 @@ func TestCatalogEvidenceLoaderIncrementalCoWParity(t *testing.T) {
 }
 
 type claimListObjectsSpyAuthz struct {
-	delegate        *authz.LocalAuthorizer
-	claimListCalls  int
-	entityListCalls int
-	batchCheckCalls int
+	delegate           *authz.LocalAuthorizer
+	claimListCalls     int
+	entityListCalls    int
+	batchCheckCalls    int
+	batchConsistencies []authz.Consistency
 }
 
 func (s *claimListObjectsSpyAuthz) BatchCheck(ctx context.Context, req authz.BatchCheckRequest) ([]authz.Decision, error) {
 	s.batchCheckCalls++
+	s.batchConsistencies = append(s.batchConsistencies, req.Consistency)
 	return s.delegate.BatchCheck(ctx, req)
 }
 
@@ -1307,5 +1309,70 @@ func TestRetrieveEvidenceCompactsMultiChunkDocEntityAndRanksRelevantChunks(t *te
 		Traversal: &authorized.TraversalReport{BatchCheckFailureCount: 1},
 	}, noEvErr); !isBackend || reason != "authz_unavailable" {
 		t.Fatalf("ClassifyQueryFailure(BatchCheckFailureCount>0) = (%q, %v), want (\"authz_unavailable\", true)", reason, isBackend)
+	}
+
+	// 4. PreserveRequestConsistencyOnLiveGates=true honors minimize_latency on warm QueryCache hits & OpenCitation.
+	minSpy := &claimListObjectsSpyAuthz{delegate: fga}
+	minCache, err := authorized.NewQueryCache(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minSvc, err := authorized.New(authorized.Options{
+		Backend:                               engine,
+		Authorizer:                            minSpy,
+		Loader:                                loader,
+		Cache:                                 minCache,
+		RetrieverVersion:                      "compact-minlat-v1",
+		RetrieveLimit:                         12,
+		EvidenceLimit:                         5,
+		DisableClaimListObjects:               true,
+		PreserveRequestConsistencyOnLiveGates: true,
+		TraversalListObjectsThreshold:         authz.MaxBatchChecks,
+		Traversal: authorized.TraversalConfig{
+			Enabled:               true,
+			BatchCheckConcurrency: 2,
+			PredicateSources:      []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicatePartOf, protocol.ClaimPredicateRelatedTo},
+			ResourceKinds:         []protocol.GraphResourceKind{protocol.GraphResourceClaim, protocol.GraphResourceEntity},
+			Direction:             protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 2, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
+				MaxTotalResources: 10_000, MaxBatchChecks: 512, MaxWallClockMillis: 15_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minAuth := func(reqID string) protocol.AuthorizationContext {
+		a := authFor(reqID)
+		a.Consistency = protocol.ConsistencyMinimizeLatency
+		return a
+	}
+	minRes1, err := minSvc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: minAuth("req-min-1"),
+		Question:      "COMPACT_NEEDLE_771",
+		TopK:          3,
+	})
+	if err != nil {
+		t.Fatalf("minSvc cold RetrieveEvidence: %v", err)
+	}
+	minSpy.batchConsistencies = nil
+	if _, err := minSvc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: minAuth("req-min-2"),
+		Question:      "COMPACT_NEEDLE_771",
+		TopK:          3,
+	}); err != nil {
+		t.Fatalf("minSvc warm RetrieveEvidence: %v", err)
+	}
+	if _, err := minSvc.OpenCitation(ctx, minAuth("req-min-cite"), minRes1.Evidence, minRes1.Evidence.Items[0].Citation.Handle); err != nil {
+		t.Fatalf("minSvc OpenCitation: %v", err)
+	}
+	if len(minSpy.batchConsistencies) == 0 {
+		t.Fatalf("expected BatchCheck calls on warm cache + OpenCitation")
+	}
+	for i, c := range minSpy.batchConsistencies {
+		if c != authz.ConsistencyMinimizeLatency {
+			t.Fatalf("live gate BatchCheck[%d] consistency = %q, want %q", i, c, authz.ConsistencyMinimizeLatency)
+		}
 	}
 }
