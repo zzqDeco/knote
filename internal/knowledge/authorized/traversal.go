@@ -354,6 +354,22 @@ func (b *traversalBudget) recordHop(
 	})
 }
 
+func (b *traversalBudget) recordHopCounts(
+	hop int,
+	phase TraversalPhase,
+	candidateCount int,
+	allowedCount int,
+	deniedCount int,
+) {
+	if deniedCount > 0 {
+		b.recordPolicyDenial()
+	}
+	b.hopDrops = append(b.hopDrops, TraversalHopDrop{
+		Hop: hop, Phase: phase, CandidateCount: candidateCount,
+		AllowedCount: allowedCount, DroppedCount: deniedCount,
+	})
+}
+
 func (b *traversalBudget) setSelectedPaths(count int) {
 	b.selectedPaths = count
 }
@@ -1271,10 +1287,6 @@ func (s *Service) checkTraversalObjectsWithListPushdown(
 	isPreLoad := isPreLoadTraversalStage(stage)
 	var typesToFetch []string
 	for objType, entries := range byType {
-		if len(entries) < s.traversalListObjectsThreshold {
-			fallbackEntries = append(fallbackEntries, entries...)
-			continue
-		}
 		if isPreLoad {
 			if allowedSet, ok := budget.preLoadListSet(objType); ok {
 				for _, e := range entries {
@@ -1289,6 +1301,10 @@ func (s *Service) checkTraversalObjectsWithListPushdown(
 				}
 				continue
 			}
+		}
+		if len(entries) < s.traversalListObjectsThreshold {
+			fallbackEntries = append(fallbackEntries, entries...)
+			continue
 		}
 		typesToFetch = append(typesToFetch, objType)
 	}

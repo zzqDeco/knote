@@ -198,6 +198,12 @@ type DeleteDocumentResult struct {
 	AuthzEpoch      int64  `json:"authz_epoch"`
 }
 
+// documentWithoutVectorsReader is an optional controlstore extension that
+// omits chunk_vectors_json when loading document metadata for ReadDocument.
+type documentWithoutVectorsReader interface {
+	GetDocumentWithoutVectors(ctx context.Context, tenantID, kbID, rawPath string) (controlstore.DocumentRecord, error)
+}
+
 // DocumentManager enforces fail-closed, anti-oracle ReBAC checks before every
 // online document list, read, create, update, delete, or move operation.
 type DocumentManager struct {
@@ -430,7 +436,12 @@ func (m *DocumentManager) ReadDocument(
 		return ReadDocumentResult{}, ErrProtectedContentUnavailable
 	}
 
-	doc, err := m.control.GetDocumentByPath(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey)
+	var doc controlstore.DocumentRecord
+	if reader, ok := m.control.(documentWithoutVectorsReader); ok {
+		doc, err = reader.GetDocumentWithoutVectors(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey)
+	} else {
+		doc, err = m.control.GetDocumentByPath(ctx, m.scope.TenantID, m.scope.KnowledgeBaseID, sourceKey)
+	}
 	if err != nil {
 		return ReadDocumentResult{}, ErrProtectedContentUnavailable
 	}

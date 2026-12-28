@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 import (
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1769,5 +1772,147 @@ func TestServeMultiKBIsolationDynamicCreateAndCLIRouting(t *testing.T) {
 	_ = roResp.Body.Close()
 	if roResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 read_only on POST /v1/admin/kbs, got %d", roResp.StatusCode)
+	}
+}
+
+func TestServeReadOnlyStartupPerformsZeroMutations(t *testing.T) {
+	clearKnoteEnv(t)
+
+	const (
+		storeID = "01J00000000000000000000R01"
+		modelID = "01J00000000000000000000R02"
+		secret  = "test-read-only-zero-mutations-jwt-secret-32-bytes"
+		admin   = "test-read-only-admin-token"
+	)
+	localFGA, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseFGA := newInMemoryOpenFGAHTTPServer(t, storeID, modelID, localFGA)
+	defer baseFGA.Close()
+
+	var fgaWriteCalls atomic.Int64
+	var fgaTracking atomic.Bool
+	spyFGA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fgaTracking.Load() && r.Method == http.MethodPost &&
+			(strings.HasSuffix(r.URL.Path, "/write") ||
+				r.URL.Path == "/stores" ||
+				strings.HasSuffix(r.URL.Path, "/authorization-models")) {
+			fgaWriteCalls.Add(1)
+		}
+		baseFGA.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer spyFGA.Close()
+
+	t.Setenv(openFGAEndpointEnv, spyFGA.URL)
+	t.Setenv(authz.APITokenEnv, "test-fga-token")
+	t.Setenv(openFGAStoreIDEnv, storeID)
+	t.Setenv(openFGAModelIDEnv, modelID)
+	t.Setenv(mcpJWTSecretEnv, secret)
+	t.Setenv(adminTokenEnv, admin)
+
+	dataDir := t.TempDir()
+	ctx := context.Background()
+	seedRT, err := buildServeRuntime(ctx, serveOptions{
+		DataDir:        dataDir,
+		TenantID:       "acme",
+		KBID:           "eng",
+		OrgID:          "acme",
+		BootstrapAdmin: "alice",
+	})
+	if err != nil {
+		t.Fatalf("seed buildServeRuntime: %v", err)
+	}
+	seedSrv := httptest.NewServer(seedRT.HTTPHandler)
+	aliceTok, err := gateway.SignHS256Token([]byte(secret), gateway.JWTClaims{
+		Subject: "alice", IdentityWatermark: "wm_alice_ro", SessionID: "s_alice_ro", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReq, _ := http.NewRequest(http.MethodPut, seedSrv.URL+"/v1/documents/eng/doc.md", strings.NewReader("# RO Doc\n\nREAD_ONLY_CANARY_ZERO_WRITES.\n"))
+	putReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	putReq.Header.Set("Content-Type", "text/markdown")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusCreated {
+		t.Fatalf("seed PUT failed: resp=%v err=%v", putResp, err)
+	}
+	_ = putResp.Body.Close()
+	seedSrv.Close()
+	if err := seedRT.Close(); err != nil {
+		t.Fatalf("seedRT.Close: %v", err)
+	}
+
+	controlFile := filepath.Join(dataDir, "control.json")
+	beforeBytes, err := os.ReadFile(controlFile)
+	if err != nil {
+		t.Fatalf("read control.json: %v", err)
+	}
+	if err := os.Chmod(controlFile, 0o444); err != nil {
+		t.Fatalf("chmod control.json read-only: %v", err)
+	}
+	defer func() { _ = os.Chmod(controlFile, 0o644) }()
+
+	// Enable OpenFGA write tracking and boot --read-only (even with --bootstrap-admin set!).
+	fgaTracking.Store(true)
+	roRT, err := buildServeRuntime(ctx, serveOptions{
+		DataDir:        dataDir,
+		TenantID:       "acme",
+		KBID:           "eng",
+		OrgID:          "acme",
+		BootstrapAdmin: "bob", // must NOT write bootstrap grant on read-only replica
+		ReadOnly:       true,
+	})
+	if err != nil {
+		t.Fatalf("read-only buildServeRuntime failed: %v", err)
+	}
+	defer func() { _ = roRT.Close() }()
+	roSrv := httptest.NewServer(roRT.HTTPHandler)
+	defer roSrv.Close()
+
+	// Verify reads and MCP retrieval work without writing to OpenFGA or control.json.
+	getReq, _ := http.NewRequest(http.MethodGet, roSrv.URL+"/v1/documents/eng/doc.md", nil)
+	getReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil || getResp.StatusCode != http.StatusOK {
+		t.Fatalf("read-only GET failed: resp=%v err=%v", getResp, err)
+	}
+	_ = getResp.Body.Close()
+
+	mcpReq, _ := http.NewRequest(http.MethodPost, roSrv.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"knote_retrieve_evidence","arguments":{"query":"READ_ONLY_CANARY_ZERO_WRITES"}}}`))
+	mcpReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatalf("read-only MCP retrieve: %v", err)
+	}
+	mcpBody, _ := io.ReadAll(mcpResp.Body)
+	_ = mcpResp.Body.Close()
+	if mcpResp.StatusCode != http.StatusOK || !strings.Contains(string(mcpBody), "READ_ONLY_CANARY_ZERO_WRITES") {
+		t.Fatalf("read-only MCP retrieve unexpected status=%d body=%s", mcpResp.StatusCode, mcpBody)
+	}
+
+	// Admin reconcile must be rejected on read-only instance.
+	recReq, _ := http.NewRequest(http.MethodPost, roSrv.URL+"/v1/admin/reconcile", strings.NewReader(`{"prune":false}`))
+	recReq.Header.Set("Authorization", "Bearer "+admin)
+	recReq.Header.Set("Content-Type", "application/json")
+	recResp, err := http.DefaultClient.Do(recReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = recResp.Body.Close()
+	if recResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only reconcile status=%d, want 403", recResp.StatusCode)
+	}
+
+	if got := fgaWriteCalls.Load(); got != 0 {
+		t.Fatalf("read-only startup/serving issued %d OpenFGA write calls, want 0", got)
+	}
+	afterBytes, err := os.ReadFile(controlFile)
+	if err != nil {
+		t.Fatalf("re-read control.json: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("control.json was mutated during read-only startup/serving")
 	}
 }

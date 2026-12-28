@@ -58,6 +58,88 @@ type Backend interface {
 	Expand(context.Context, ExpandRequest) (ExpandResult, error)
 }
 
+// PreAuthorizedRetrieveRequest executes pre-ranking authorization pushdown
+// directly inside an in-process MVCC backend snapshot without materializing or
+// paging every resource handle in the knowledge base through Discover.
+type PreAuthorizedRetrieveRequest struct {
+	Authorization   protocol.AuthorizationContext
+	ResourceTypes   []protocol.ResourceType
+	AllowedAuthzIDs map[string]struct{}
+	PathPrefix      string
+	Query           string
+	Limit           int
+}
+
+func (r PreAuthorizedRetrieveRequest) Validate() error {
+	if err := r.Authorization.Validate(); err != nil {
+		return fmt.Errorf("authorization: %w", err)
+	}
+	if strings.TrimSpace(r.Query) == "" {
+		return fmt.Errorf("query is required")
+	}
+	if len(r.Query) > maxPrimitiveTextBytes {
+		return fmt.Errorf("query exceeds the primitive text limit")
+	}
+	if err := validatePrimitiveLimit(r.Limit); err != nil {
+		return err
+	}
+	if len(r.ResourceTypes) == 0 || len(r.ResourceTypes) > 4 {
+		return fmt.Errorf("resource_types must contain between 1 and 4 values")
+	}
+	for index, resourceType := range r.ResourceTypes {
+		switch resourceType {
+		case protocol.ResourceDocument, protocol.ResourceChunk, protocol.ResourceEntity,
+			protocol.ResourceClaim:
+		default:
+			return fmt.Errorf("resource_types[%d] is unsupported", index)
+		}
+		if index > 0 && resourceType <= r.ResourceTypes[index-1] {
+			return fmt.Errorf("resource_types must be strictly sorted and unique")
+		}
+	}
+	return nil
+}
+
+// PreAuthorizedRetrieveResult carries ranked pre-authorized candidates together
+// with discovery-phase evaluation counts for traversal telemetry parity.
+type PreAuthorizedRetrieveResult struct {
+	Mode            string
+	Candidates      []CandidateHandle
+	EvaluatedCount  int
+	AuthorizedCount int
+	DeniedCount     int
+}
+
+func (r PreAuthorizedRetrieveResult) ValidateFor(req PreAuthorizedRetrieveRequest) error {
+	if err := req.Validate(); err != nil {
+		return fmt.Errorf("pre-authorized retrieve request: %w", err)
+	}
+	if err := validatePrimitiveMode(r.Mode); err != nil {
+		return fmt.Errorf("pre-authorized retrieve mode: %w", err)
+	}
+	if err := validateCandidatesForAuthorization(r.Candidates, req.Limit, req.Authorization); err != nil {
+		return err
+	}
+	for index, candidate := range r.Candidates {
+		if !containsResourceType(req.ResourceTypes, candidate.Resource.Type) {
+			return fmt.Errorf("candidate %d has a type outside the pre-authorized request", index)
+		}
+		if _, ok := req.AllowedAuthzIDs[candidate.Resource.AuthorizationID]; !ok {
+			return fmt.Errorf("candidate %d is outside the pre-authorized object set", index)
+		}
+	}
+	return nil
+}
+
+// PreAuthorizedRetriever is an optional Backend extension implemented by
+// in-process MVCC engines to push a pre-authorized ListObjects set directly
+// into scoped ranking without paging through Discover or hitting the 10,000
+// wire-handle Retrieve cap.
+type PreAuthorizedRetriever interface {
+	ActiveResourceCountForTypes(ctx context.Context, authorization protocol.AuthorizationContext, resourceTypes []protocol.ResourceType) (int, error)
+	RetrievePreAuthorized(ctx context.Context, req PreAuthorizedRetrieveRequest) (PreAuthorizedRetrieveResult, error)
+}
+
 type CandidateHandle struct {
 	Resource protocol.ResourceHandle `json:"resource"`
 	Score    float64                 `json:"score"`

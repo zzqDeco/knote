@@ -302,7 +302,7 @@ FOR UPDATE
 	return wm, nil
 }
 
-func loadKBStateTx(ctx context.Context, tx pgx.Tx, wm Watermark, loadACL bool) (*kbState, error) {
+func loadKBACLAndFoldersTx(ctx context.Context, tx pgx.Tx, wm Watermark) (*kbState, error) {
 	tenantID, kbID := wm.Scope.TenantID, wm.Scope.KnowledgeBaseID
 	st := &kbState{
 		Watermark: wm,
@@ -336,56 +336,7 @@ WHERE tenant_id = $1 AND kb_id = $2
 	}
 	fRows.Close()
 
-	// 2. Documents (if not pure ACL mutation).
-	if !loadACL {
-		docs, err := queryDocuments(ctx, tx, wm.Scope, `
-SELECT doc_id, doc_entity_id, source_key, display_path, folder_path, parent_authz_object, authz_object,
-       title, content_digest, size_bytes, etag, state, frontmatter_json, cross_claims_json,
-       embedding_model, chunk_vectors_json, updated_by, updated_at
-FROM knote_documents
-WHERE tenant_id = $1 AND kb_id = $2
-`, tenantID, kbID)
-		if err != nil {
-			return nil, err
-		}
-		for _, doc := range docs {
-			st.Documents[doc.DocID] = doc
-		}
-		if err := attachChunksToDocs(ctx, tx, tenantID, kbID, st.Documents); err != nil {
-			return nil, err
-		}
-
-		// 3. Raw links.
-		lRows, err := tx.Query(ctx, `
-SELECT source_doc_id, chunk_ordinal, predicate, raw_target
-FROM knote_document_links
-WHERE tenant_id = $1 AND kb_id = $2
-ORDER BY source_doc_id, chunk_ordinal, predicate, raw_target
-`, tenantID, kbID)
-		if err != nil {
-			return nil, fmt.Errorf("controlstore: query links: %w", err)
-		}
-		for lRows.Next() {
-			var docIDStr, predStr, rawTarget string
-			var ordinal int
-			if err := lRows.Scan(&docIDStr, &ordinal, &predStr, &rawTarget); err != nil {
-				lRows.Close()
-				return nil, fmt.Errorf("controlstore: scan link: %w", err)
-			}
-			docID := protocol.ResourceID(docIDStr)
-			st.RawLinks[docID] = append(st.RawLinks[docID], markdown.RawLink{
-				ChunkOrdinal: ordinal,
-				Predicate:    protocol.ClaimPredicateSourceKey(predStr),
-				RawTarget:    rawTarget,
-			})
-		}
-		if err := lRows.Err(); err != nil {
-			lRows.Close()
-			return nil, fmt.Errorf("controlstore: iterate links: %w", err)
-		}
-		lRows.Close()
-	}
-
+	// 2. Authoritative ACL grants.
 	aRows, err := tx.Query(ctx, `
 SELECT object_ref, relation, subject_ref, granted_by, granted_at
 FROM knote_acl_grants
@@ -995,6 +946,16 @@ func (s *PostgresStore) MoveDocument(
 }
 
 func (s *PostgresStore) GetDocumentByPath(ctx context.Context, tenantID, kbID, rawPath string) (DocumentRecord, error) {
+	return s.getDocumentByPath(ctx, tenantID, kbID, rawPath, true)
+}
+
+// GetDocumentWithoutVectors loads active document metadata and chunks without
+// decoding chunk_vectors_json (used by read paths that never inspect embeddings).
+func (s *PostgresStore) GetDocumentWithoutVectors(ctx context.Context, tenantID, kbID, rawPath string) (DocumentRecord, error) {
+	return s.getDocumentByPath(ctx, tenantID, kbID, rawPath, false)
+}
+
+func (s *PostgresStore) getDocumentByPath(ctx context.Context, tenantID, kbID, rawPath string, includeVectors bool) (DocumentRecord, error) {
 	if err := checkCtx(ctx); err != nil {
 		return DocumentRecord{}, err
 	}
@@ -1006,10 +967,14 @@ func (s *PostgresStore) GetDocumentByPath(ctx context.Context, tenantID, kbID, r
 	if err != nil {
 		return DocumentRecord{}, fmt.Errorf("%w: document %q", ErrNotFound, displayPath)
 	}
+	vecCol := "chunk_vectors_json"
+	if !includeVectors {
+		vecCol = "'{}'::jsonb"
+	}
 	docs, err := queryDocuments(ctx, s.pool, wm.Scope, `
 SELECT doc_id, doc_entity_id, source_key, display_path, folder_path, parent_authz_object, authz_object,
        title, content_digest, size_bytes, etag, state, frontmatter_json, cross_claims_json,
-       embedding_model, chunk_vectors_json, updated_by, updated_at
+       embedding_model, `+vecCol+`, updated_by, updated_at
 FROM knote_documents
 WHERE tenant_id = $1 AND kb_id = $2 AND source_key = $3 AND state = $4
 `, tenantID, kbID, sourceKey, string(DocumentStateActive))
@@ -1054,6 +1019,11 @@ WHERE tenant_id = $1 AND kb_id = $2 AND doc_id = $3 AND state = $4
 	return m[docs[0].DocID], nil
 }
 
+func escapeSQLLikePrefix(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
 func (s *PostgresStore) ListDocuments(ctx context.Context, tenantID, kbID, pathPrefix string) ([]DocumentRecord, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
@@ -1066,17 +1036,27 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, tenantID, kbID, pathP
 	if err != nil {
 		return nil, err
 	}
+	prefixExact := strings.TrimSuffix(normalizedPrefix, "/")
+	prefixLike := ""
+	if prefixExact != "" {
+		prefixLike = escapeSQLLikePrefix(prefixExact) + "/%"
+	}
 	rows, err := s.pool.Query(ctx, `
 SELECT d.doc_id, d.doc_entity_id, d.source_key, d.display_path, d.folder_path,
        d.parent_authz_object, d.authz_object, d.title, d.content_digest, d.size_bytes,
-       d.etag, d.state, d.frontmatter_json, d.cross_claims_json, d.embedding_model,
-       d.updated_by, d.updated_at,
-       (SELECT COUNT(*) FROM knote_document_chunks c
-        WHERE c.tenant_id = d.tenant_id AND c.kb_id = d.kb_id AND c.doc_id = d.doc_id) AS chunk_count
+       d.etag, d.state, d.embedding_model, d.updated_by, d.updated_at,
+       COALESCE(c.cnt, 0) AS chunk_count
 FROM knote_documents d
+LEFT JOIN (
+    SELECT doc_id, COUNT(*) AS cnt
+    FROM knote_document_chunks
+    WHERE tenant_id = $1 AND kb_id = $2
+    GROUP BY doc_id
+) c ON c.doc_id = d.doc_id
 WHERE d.tenant_id = $1 AND d.kb_id = $2 AND d.state = $3
+  AND ($4 = '' OR d.source_key = $4 OR d.source_key LIKE $5 ESCAPE '\')
 ORDER BY d.display_path
-`, tenantID, kbID, string(DocumentStateActive))
+`, tenantID, kbID, string(DocumentStateActive), prefixExact, prefixLike)
 	if err != nil {
 		return nil, fmt.Errorf("controlstore: list documents: %w", err)
 	}
@@ -1085,13 +1065,11 @@ ORDER BY d.display_path
 		var (
 			doc                               DocumentRecord
 			docID, docEntityID, digest, state string
-			fmJSON, ccJSON                    []byte
 		)
 		if err := rows.Scan(
 			&docID, &docEntityID, &doc.SourceKey, &doc.DisplayPath, &doc.FolderPath,
 			&doc.ParentAuthzObject, &doc.AuthzObject, &doc.Title, &digest, &doc.SizeBytes,
-			&doc.ETag, &state, &fmJSON, &ccJSON, &doc.EmbeddingModel,
-			&doc.UpdatedBy, &doc.UpdatedAt, &doc.ChunkCount,
+			&doc.ETag, &state, &doc.EmbeddingModel, &doc.UpdatedBy, &doc.UpdatedAt, &doc.ChunkCount,
 		); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("controlstore: scan listed document: %w", err)
@@ -1105,21 +1083,6 @@ ORDER BY d.display_path
 		doc.ContentDigest = protocol.ContentDigest(digest)
 		doc.State = DocumentState(state)
 		doc.UpdatedAt = doc.UpdatedAt.UTC()
-		if len(fmJSON) > 0 {
-			if err := json.Unmarshal(fmJSON, &doc.Frontmatter); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("controlstore: decode frontmatter: %w", err)
-			}
-		}
-		if len(ccJSON) > 0 {
-			if err := json.Unmarshal(ccJSON, &doc.CrossClaims); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("controlstore: decode cross_claims: %w", err)
-			}
-			if len(doc.CrossClaims) == 0 {
-				doc.CrossClaims = nil
-			}
-		}
 		out = append(out, doc)
 	}
 	if err := rows.Err(); err != nil {
@@ -1454,7 +1417,7 @@ func (s *PostgresStore) ApplyACLMutation(ctx context.Context, req ACLMutationReq
 	if err != nil {
 		return Watermark{}, 0, err
 	}
-	st, err := loadKBStateTx(ctx, tx, wm, true)
+	st, err := loadKBACLAndFoldersTx(ctx, tx, wm)
 	if err != nil {
 		return Watermark{}, 0, err
 	}
@@ -1620,6 +1583,102 @@ func (s *PostgresStore) AckFGAOutbox(ctx context.Context, id int64) error {
 		return fmt.Errorf("controlstore: ack outbox %d: %w", id, err)
 	}
 	return nil
+}
+
+func (s *PostgresStore) AckFGAOutboxBatch(ctx context.Context, ids []int64) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := s.pool.Exec(ctx, `DELETE FROM knote_fga_outbox WHERE id = ANY($1)`, ids); err != nil {
+		return fmt.Errorf("controlstore: ack outbox batch: %w", err)
+	}
+	return nil
+}
+
+func (s *PostgresStore) DrainOutboxBatch(ctx context.Context, limit int, apply func(FGAOutboxEntry) error) (int, error) {
+	if err := checkCtx(ctx); err != nil {
+		return 0, err
+	}
+	if limit <= 0 {
+		limit = 64
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("controlstore: begin outbox drain tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+SELECT id, tenant_id, kb_id, org_id, writes_json, deletes_json, created_at
+FROM knote_fga_outbox
+ORDER BY id ASC
+LIMIT $1
+FOR UPDATE
+`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("controlstore: lock outbox batch: %w", err)
+	}
+	var entries []FGAOutboxEntry
+	for rows.Next() {
+		var (
+			e            FGAOutboxEntry
+			wJSON, dJSON []byte
+		)
+		if err := rows.Scan(&e.ID, &e.Scope.TenantID, &e.Scope.KnowledgeBaseID, &e.Scope.OrganizationID, &wJSON, &dJSON, &e.CreatedAt); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("controlstore: scan locked outbox: %w", err)
+		}
+		e.CreatedAt = e.CreatedAt.UTC()
+		if len(wJSON) > 0 {
+			if err := json.Unmarshal(wJSON, &e.Writes); err != nil {
+				rows.Close()
+				return 0, err
+			}
+		}
+		if len(dJSON) > 0 {
+			if err := json.Unmarshal(dJSON, &e.Deletes); err != nil {
+				rows.Close()
+				return 0, err
+			}
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	ackedIDs := make([]int64, 0, len(entries))
+	var applyErr error
+	for _, e := range entries {
+		if err := apply(e); err != nil {
+			applyErr = err
+			break
+		}
+		ackedIDs = append(ackedIDs, e.ID)
+	}
+	if len(ackedIDs) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM knote_fga_outbox WHERE id = ANY($1)`, ackedIDs); err != nil {
+			if applyErr != nil {
+				return 0, applyErr
+			}
+			return 0, fmt.Errorf("controlstore: delete drained outbox batch: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			if applyErr != nil {
+				return 0, applyErr
+			}
+			return 0, fmt.Errorf("controlstore: commit drained outbox batch: %w", err)
+		}
+	}
+	return len(ackedIDs), applyErr
 }
 
 func (s *PostgresStore) AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error) {

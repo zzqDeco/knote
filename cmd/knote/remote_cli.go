@@ -18,9 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zzqDeco/knote/internal/authz"
-	"github.com/zzqDeco/knote/internal/controlstore"
-	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -375,7 +372,7 @@ func runDocList(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.ListDocumentsResult
+	var res cliListDocumentsResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -445,7 +442,7 @@ func runDocGet(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.ReadDocumentResult
+	var res cliReadDocumentResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -501,7 +498,7 @@ func runDocHistory(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.ListRevisionsResult
+	var res cliListRevisionsResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -562,7 +559,7 @@ func runDocRestore(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.PutDocumentResult
+	var res cliPutDocumentResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -672,7 +669,7 @@ func runDocPut(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.PutDocumentResult
+	var res cliPutDocumentResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -788,7 +785,7 @@ func runDocPatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "edits mode requires non-empty --old and --new")
 			return 2
 		}
-		payload["edits"] = []authorized.DocumentTextEdit{{
+		payload["edits"] = []cliDocumentTextEdit{{
 			OldText:    *oldText,
 			NewText:    *newText,
 			ReplaceAll: *replaceAll,
@@ -816,7 +813,7 @@ func runDocPatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.PutDocumentResult
+	var res cliPutDocumentResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -864,7 +861,7 @@ func runDocDelete(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.DeleteDocumentResult
+	var res cliDeleteDocumentResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -921,7 +918,7 @@ func runDocMove(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.PutDocumentResult
+	var res cliPutDocumentResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -1006,7 +1003,7 @@ func runPermGet(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.PermissionsResult
+	var res cliPermissionsResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -1056,8 +1053,8 @@ func runPermMutate(args []string, isGrant bool, isRestrictShortcut bool, stdout,
 	}
 	var rel, subj string
 	if isRestrictShortcut {
-		rel = authz.RelationRestricted
-		subj = authz.TypeUser + ":*"
+		rel = permRelationRestricted
+		subj = permWildcardUser
 	} else {
 		rel = strings.TrimSpace(*relation)
 		subj = strings.TrimSpace(*subject)
@@ -1073,15 +1070,15 @@ func runPermMutate(args []string, isGrant bool, isRestrictShortcut bool, stdout,
 		return 2
 	}
 	client.kb = resolveKBFlag(*kb)
-	reqBody := authorized.UpdatePermissionsRequest{
+	reqBody := cliUpdatePermissionsRequest{
 		TargetType: strings.TrimSpace(*targetType),
 		Target:     strings.TrimSpace(*target),
 	}
-	entry := authorized.PermissionGrantInput{Relation: rel, Subject: subj}
+	entry := cliPermissionGrantInput{Relation: rel, Subject: subj}
 	if isGrant {
-		reqBody.Grants = []authorized.PermissionGrantInput{entry}
+		reqBody.Grants = []cliPermissionGrantInput{entry}
 	} else {
-		reqBody.Revokes = []authorized.PermissionGrantInput{entry}
+		reqBody.Revokes = []cliPermissionGrantInput{entry}
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
@@ -1095,7 +1092,7 @@ func runPermMutate(args []string, isGrant bool, isRestrictShortcut bool, stdout,
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var res authorized.PermissionsResult
+	var res cliPermissionsResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		fmt.Fprintf(stderr, "decode response: %v\n", err)
 		return 1
@@ -1166,7 +1163,7 @@ func runSyncCommand(args []string, stdout, stderr io.Writer) int {
 
 	cleanPrefix := ""
 	if strings.TrimSpace(*prefix) != "" {
-		relFolder, _, err := controlstore.NormalizeFolderPath(*prefix)
+		relFolder, _, err := protocol.NormalizeFolderPath(*prefix)
 		if err != nil {
 			fmt.Fprintf(stderr, "invalid --prefix: %v\n", err)
 			return 2
@@ -1201,12 +1198,12 @@ func runSyncCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	var remoteList authorized.ListDocumentsResult
+	var remoteList cliListDocumentsResult
 	if err := json.Unmarshal(rawList, &remoteList); err != nil {
 		fmt.Fprintf(stderr, "decode remote document list: %v\n", err)
 		return 1
 	}
-	remoteByPath := make(map[string]authorized.DocumentSummary, len(remoteList.Documents))
+	remoteByPath := make(map[string]cliDocumentSummary, len(remoteList.Documents))
 	for _, doc := range remoteList.Documents {
 		remoteByPath[doc.Path] = doc
 	}
@@ -1352,7 +1349,7 @@ func collectLocalSyncFiles(rootDir, remotePrefix string) ([]localSyncFile, error
 			if remotePrefix != "" {
 				joined = remotePrefix + "/" + joined
 			}
-			_, displayPath, _, err := controlstore.NormalizeDocumentPath(joined)
+			_, displayPath, _, err := protocol.NormalizeDocumentPath(joined)
 			if err != nil {
 				return fmt.Errorf("sync path %q: %w", childRel, err)
 			}

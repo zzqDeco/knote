@@ -22,7 +22,6 @@ import (
 	"github.com/zzqDeco/knote/internal/gateway"
 	"github.com/zzqDeco/knote/internal/knowledge/authorized"
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
-	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/objectstore"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
@@ -448,10 +447,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		}
 	}
 
-	cache, err := authorized.NewQueryCache(permissionedQueryCacheSize)
-	if err != nil {
-		return nil, err
-	}
 	authorizer, err := authz.NewOpenFGA(openFGA)
 	if err != nil {
 		return nil, fmt.Errorf("initialize OpenFGA authorizer: %w", err)
@@ -476,14 +471,12 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	}
 
 	var (
-		primitiveBackend primitive.Backend
-		evidenceLoader   authorized.EvidenceLoader
-		ctrlStore        controlstore.Store
-		kbMgr            *kbRuntimeManager
-		outboxCancel     context.CancelFunc
-		outboxDone       chan struct{}
-		gcCancel         context.CancelFunc
-		gcDone           chan struct{}
+		ctrlStore    controlstore.Store
+		kbMgr        *kbRuntimeManager
+		outboxCancel context.CancelFunc
+		outboxDone   chan struct{}
+		gcCancel     context.CancelFunc
+		gcDone       chan struct{}
 	)
 	closeOnlineOnErr := true
 	defer func() {
@@ -522,33 +515,6 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	objStore, err := objectstore.Open(objDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open objectstore: %w", err)
-	}
-	if _, err := ctrlStore.EnsureKnowledgeBase(ctx, scope); err != nil {
-		return nil, fmt.Errorf("ensure knowledge base: %w", err)
-	}
-	if opts.BootstrapAdmin != "" {
-		if err := applyBootstrapAdminGrant(ctx, ctrlStore, scope, opts.BootstrapAdmin); err != nil {
-			return nil, fmt.Errorf("apply bootstrap admin grant: %w", err)
-		}
-	}
-	if err := drainControlstoreOutbox(ctx, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer); err != nil {
-		return nil, fmt.Errorf("drain initial OpenFGA outbox: %w", err)
-	}
-	if !opts.ReadOnly {
-		needReconcile := bootstrapRes.StoreCreated
-		if !needReconcile {
-			needReconcile, err = controlstore.NeedsOpenFGAReconcile(ctx, scope, openFGA.StoreID, authorizer)
-			if err != nil {
-				return nil, fmt.Errorf("probe OpenFGA tuple state: %w", err)
-			}
-		}
-		if needReconcile {
-			if _, err := controlstore.ReconcileOpenFGA(
-				ctx, ctrlStore, scope, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, authorizer, false,
-			); err != nil {
-				return nil, fmt.Errorf("reconcile authoritative OpenFGA tuples: %w", err)
-			}
-		}
 	}
 
 	coordinator, distributedLimiter, clusterMode, err := loadOptionalClusterCoordinator(openFGA, opts.RateLimitRPM)
@@ -599,22 +565,39 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 			return nil, err
 		}
 	}
-	if existingKBs, err := ctrlStore.ListKnowledgeBases(ctx, scope.TenantID); err == nil {
-		for _, sc := range existingKBs {
-			if _, err := kbMgr.mountKB(ctx, sc, sc.KnowledgeBaseID == scope.KnowledgeBaseID); err != nil {
-				return nil, err
+	if !opts.ReadOnly {
+		if existingKBs, err := ctrlStore.ListKnowledgeBases(ctx, scope.TenantID); err == nil {
+			for _, sc := range existingKBs {
+				kbMgr.mu.RLock()
+				_, alreadyMounted := kbMgr.mounted[sc.KnowledgeBaseID]
+				kbMgr.mu.RUnlock()
+				if alreadyMounted {
+					continue
+				}
+				needReconcile := bootstrapRes.StoreCreated
+				if !needReconcile {
+					needReconcile, err = controlstore.NeedsOpenFGAReconcile(ctx, sc, openFGA.StoreID, authorizer)
+					if err != nil {
+						return nil, fmt.Errorf("probe OpenFGA tuple state for %s: %w", sc.KnowledgeBaseID, err)
+					}
+				}
+				if needReconcile {
+					if _, err := controlstore.ReconcileOpenFGA(
+						ctx, ctrlStore, sc, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, authorizer, false,
+					); err != nil {
+						return nil, fmt.Errorf("reconcile authoritative OpenFGA tuples for %s: %w", sc.KnowledgeBaseID, err)
+					}
+				}
 			}
 		}
 	}
 
-	_ = primitiveBackend
-	_ = evidenceLoader
-	_ = cache
-
-	outboxCtx, cancel := context.WithCancel(context.Background())
-	outboxCancel = cancel
-	outboxDone = make(chan struct{})
-	go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, gatewayMetrics)
+	if !opts.ReadOnly {
+		outboxCtx, cancel := context.WithCancel(context.Background())
+		outboxCancel = cancel
+		outboxDone = make(chan struct{})
+		go runOutboxRetryLoop(outboxCtx, outboxDone, ctrlStore, openFGA.StoreID, openFGA.AuthorizationModelID, authorizer, gatewayMetrics)
+	}
 
 	mcpHandler, err := gateway.NewMCPHandler(defaultRT.Service, defaultRT.Scope, version)
 	if err != nil {

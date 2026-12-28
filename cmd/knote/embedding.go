@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 import (
@@ -57,16 +59,4 @@ func loadOptionalEmbedder() (*hybrid.OpenAICompatibleEmbedder, error) {
 		Timeout:   timeout,
 		BatchSize: batchSize,
 	})
-}
-
-func loadOptionalVectorScorer() (hybrid.VectorScorer, string, error) {
-	embedder, err := loadOptionalEmbedder()
-	if err != nil || embedder == nil {
-		return nil, "", err
-	}
-	scorer, err := hybrid.NewEmbeddingVectorScorer(embedder)
-	if err != nil {
-		return nil, "", err
-	}
-	return scorer, embedder.Model(), nil
 }

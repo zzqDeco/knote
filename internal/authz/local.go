@@ -302,10 +302,16 @@ func invalidClaimBindingCardinality(object, relation string) error {
 	return fmt.Errorf("%w: claim %q must have exactly one %s binding", ErrInvalidRequest, object, relation)
 }
 
+type objectRelationKey struct {
+	object   string
+	relation string
+}
+
 type LocalAuthorizer struct {
 	modelID       string
 	mu            sync.RWMutex
 	tuples        map[Tuple]struct{}
+	byObjRel      map[objectRelationKey]map[string]struct{}
 	claimBindings map[string]*claimBindingState
 }
 
@@ -324,6 +330,7 @@ func NewLocalAuthorizer(modelID string, tuples []Tuple) (*LocalAuthorizer, error
 	authorizer := &LocalAuthorizer{
 		modelID:       modelID,
 		tuples:        make(map[Tuple]struct{}, len(tuples)),
+		byObjRel:      make(map[objectRelationKey]map[string]struct{}, len(tuples)),
 		claimBindings: make(map[string]*claimBindingState),
 	}
 	for _, tuple := range tuples {
@@ -357,6 +364,13 @@ func (a *LocalAuthorizer) removeTupleLocked(tuple Tuple) error {
 		return nil
 	}
 	delete(a.tuples, tuple)
+	k := objectRelationKey{object: tuple.Object, relation: tuple.Relation}
+	if users, ok := a.byObjRel[k]; ok {
+		delete(users, tuple.User)
+		if len(users) == 0 {
+			delete(a.byObjRel, k)
+		}
+	}
 	object, err := parseReference("tuple object", tuple.Object, false)
 	if err != nil {
 		return err
@@ -412,6 +426,7 @@ func (a *LocalAuthorizer) ApplyTupleChanges(ctx context.Context, request TupleWr
 	rollback := func(err error) error {
 		a.tuples = savedTuples
 		a.claimBindings = savedClaims
+		a.rebuildIndexLocked()
 		return err
 	}
 
@@ -461,7 +476,28 @@ func (a *LocalAuthorizer) addTupleLocked(tuple Tuple) error {
 		a.claimBindings[tuple.Object] = state
 	}
 	a.tuples[tuple] = struct{}{}
+	k := objectRelationKey{object: tuple.Object, relation: tuple.Relation}
+	users := a.byObjRel[k]
+	if users == nil {
+		users = make(map[string]struct{}, 1)
+		a.byObjRel[k] = users
+	}
+	users[tuple.User] = struct{}{}
 	return nil
+}
+
+func (a *LocalAuthorizer) rebuildIndexLocked() {
+	idx := make(map[objectRelationKey]map[string]struct{}, len(a.tuples))
+	for t := range a.tuples {
+		k := objectRelationKey{object: t.Object, relation: t.Relation}
+		users := idx[k]
+		if users == nil {
+			users = make(map[string]struct{}, 1)
+			idx[k] = users
+		}
+		users[t.User] = struct{}{}
+	}
+	a.byObjRel = idx
 }
 
 func (a *LocalAuthorizer) Tuples() []Tuple {
@@ -1028,14 +1064,16 @@ func (a *LocalAuthorizer) directLocked(user, relation, object string, state *eva
 }
 
 func (a *LocalAuthorizer) matchingTuplesLocked(relation, object string, state *evaluationState) ([]Tuple, error) {
-	var matches []Tuple
-	for tuple := range a.tuples {
-		if err := state.checkContext(); err != nil {
-			return nil, err
-		}
-		if tuple.Relation == relation && tuple.Object == object {
-			matches = append(matches, tuple)
-		}
+	if err := state.checkContext(); err != nil {
+		return nil, err
+	}
+	users := a.byObjRel[objectRelationKey{object: object, relation: relation}]
+	if len(users) == 0 {
+		return nil, nil
+	}
+	matches := make([]Tuple, 0, len(users))
+	for u := range users {
+		matches = append(matches, Tuple{User: u, Relation: relation, Object: object})
 	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].User < matches[j].User })
 	if err := state.checkContext(); err != nil {

@@ -224,7 +224,12 @@ func (s *EmbeddingVectorScorer) ScoreWithPrecomputed(
 		if text == "" {
 			continue
 		}
-		digest := protocol.NewContentDigest(text)
+		var digest protocol.ContentDigest
+		if handle.ContentDigest != "" && handle.Type != protocol.ResourceDocument {
+			digest = handle.ContentDigest
+		} else {
+			digest = protocol.NewContentDigest(text)
+		}
 		docDigests[handle.ResourceID] = digest
 		if vec, ok := precomputed[digest]; ok {
 			docVecs[digest] = vec

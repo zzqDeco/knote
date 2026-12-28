@@ -21,7 +21,7 @@ const (
 	MaxBatchChecks = 50
 	// DefaultMaxListObjects bounds how many authorized objects a single
 	// ListObjects pushdown call may accept before signaling truncation.
-	DefaultMaxListObjects = 10_000
+	DefaultMaxListObjects = 100_000
 )
 
 const (
@@ -43,7 +43,7 @@ const (
 
 	// MaxFolderDepth is the maximum supported directory nesting depth under
 	// sources/ in the acyclic stratified OpenFGA 1.1 folder DAG.
-	MaxFolderDepth = 8
+	MaxFolderDepth = protocol.MaxFolderDepth
 )
 
 var folderTypesByDepth = [MaxFolderDepth]string{

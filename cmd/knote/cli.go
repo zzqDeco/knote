@@ -13,9 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zzqDeco/knote/internal/knowledge/authorized"
-	"github.com/zzqDeco/knote/internal/knowledge/authorized/fixture"
-	"github.com/zzqDeco/knote/internal/knowledge/primitive"
 	"github.com/zzqDeco/knote/internal/protocol"
 )
 
@@ -72,13 +69,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 		if strings.TrimSpace(*pathPrefix) != "" {
 			toolArgs["path_prefix"] = strings.TrimSpace(*pathPrefix)
 		}
-		var payload struct {
-			Mode                  string                   `json:"mode"`
-			ProjectionVersion     string                   `json:"projection_version"`
-			VisibilityFingerprint string                   `json:"visibility_fingerprint"`
-			EvidencePackage       protocol.EvidencePackage `json:"evidence_package"`
-			Paths                 []primitive.GeneratePath `json:"paths,omitempty"`
-		}
+		var payload cliRetrievePayload
 		ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteTimeout)
 		defer cancel()
 		if err := client.callMCPTool(ctx, "knote_retrieve_evidence", toolArgs, &payload); err != nil {
@@ -98,60 +89,7 @@ func runRetrieveCommand(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	principal, err := permissionedFixturePrincipal()
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	cache, err := authorized.NewQueryCache(permissionedQueryCacheSize)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	app, err := fixture.NewApplication(fixture.NewFakeBackend(), fixture.ApplicationOptions{
-		Cache:            cache,
-		RetrieverVersion: permissionedRetrieverVersion,
-	})
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	res, err := app.Service.RetrieveEvidence(context.Background(), protocol.QueryRequest{
-		Question:      *query,
-		Authorization: fixture.Authorization(principal, "cli_retrieve"),
-		TopK:          *topK,
-		PathPrefix:    *pathPrefix,
-	})
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	payload := struct {
-		Mode                  string                   `json:"mode"`
-		ProjectionVersion     string                   `json:"projection_version"`
-		VisibilityFingerprint string                   `json:"visibility_fingerprint"`
-		EvidencePackage       protocol.EvidencePackage `json:"evidence_package"`
-		Paths                 []primitive.GeneratePath `json:"paths,omitempty"`
-	}{
-		Mode:                  "evidence_only",
-		ProjectionVersion:     res.Evidence.ProjectionVersion,
-		VisibilityFingerprint: string(res.Evidence.VisibilityFingerprint),
-		EvidencePackage:       res.Evidence,
-	}
-	if *includePaths {
-		payload.Paths = res.Paths
-	}
-	if *jsonOut {
-		return writeCLIJSON(stdout, stderr, payload)
-	}
-	fmt.Fprintf(stdout, "projection=%s items=%d\n", payload.ProjectionVersion, len(res.Evidence.Items))
-	for _, item := range res.Evidence.Items {
-		fmt.Fprintf(stdout, "[%s]%s (%s) %s\n", item.Citation.Handle, formatEvidenceSourceTag(item.Metadata), item.Resource.ResourceID, item.Content)
-	}
-	for _, item := range res.Evidence.SupportingEvidence {
-		fmt.Fprintf(stdout, "supporting [%s]%s (%s) %s\n", item.Citation.Handle, formatEvidenceSourceTag(item.Metadata), item.Resource.ResourceID, item.Content)
-	}
-	return 0
+	return runFakeRetrieve(*query, *topK, *pathPrefix, *includePaths, *jsonOut, stdout, stderr)
 }
 
 func formatEvidenceSourceTag(meta protocol.EvidenceMetadata) string {
@@ -306,7 +244,7 @@ func runGCCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	endpoint := fs.String("endpoint", strings.TrimSpace(os.Getenv(remoteEndpointEnv)), "knote serve base URL (default KNOTE_ENDPOINT or http://127.0.0.1:8090)")
 	dryRun := fs.Bool("dry-run", false, "report orphan blobs without deleting them")
-	minAge := fs.Duration("min-age", authorized.DefaultGCMinAge, "minimum blob age before orphan deletion (e.g. 1h, 15m, 0s)")
+	minAge := fs.Duration("min-age", defaultCLIGCMinAge, "minimum blob age before orphan deletion (e.g. 1h, 15m, 0s)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -369,7 +307,7 @@ func runGCCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, strings.TrimSpace(string(respBody)))
 		return 0
 	}
-	var res authorized.BlobGCResult
+	var res cliBlobGCResult
 	if err := json.Unmarshal(respBody, &res); err != nil {
 		fmt.Fprintln(stdout, strings.TrimSpace(string(respBody)))
 		return 0

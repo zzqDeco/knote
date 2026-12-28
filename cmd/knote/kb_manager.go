@@ -75,18 +75,31 @@ func (m *kbRuntimeManager) mountKB(ctx context.Context, scope controlstore.Scope
 		return nil, fmt.Errorf("%w: mounted knowledge base limit (%d) reached", gateway.ErrKBInvalidInput, maxMountedKBs)
 	}
 
-	if _, err := m.ctrlStore.EnsureKnowledgeBase(ctx, scope); err != nil {
-		return nil, fmt.Errorf("ensure knowledge base %s: %w", scope.KnowledgeBaseID, err)
-	}
-	if m.bootstrapAdmin != "" {
-		if err := applyBootstrapAdminGrant(ctx, m.ctrlStore, scope, m.bootstrapAdmin); err != nil {
-			return nil, fmt.Errorf("apply bootstrap admin grant for %s: %w", scope.KnowledgeBaseID, err)
+	if m.readOnly {
+		wm, err := m.ctrlStore.CurrentWatermark(ctx, scope.TenantID, scope.KnowledgeBaseID)
+		if err != nil {
+			if errors.Is(err, controlstore.ErrNotFound) {
+				return nil, fmt.Errorf("%w: knowledge base %s", gateway.ErrKBNotFound, scope.KnowledgeBaseID)
+			}
+			return nil, fmt.Errorf("read knowledge base watermark %s: %w", scope.KnowledgeBaseID, err)
 		}
-	}
-	if err := drainControlstoreOutbox(ctx, m.ctrlStore, m.openFGA.StoreID, m.openFGA.AuthorizationModelID, m.authorizer); err != nil {
-		return nil, fmt.Errorf("drain initial OpenFGA outbox for %s: %w", scope.KnowledgeBaseID, err)
-	}
-	if !m.readOnly {
+		if scope.OrganizationID != "" && wm.Scope.OrganizationID != scope.OrganizationID {
+			return nil, fmt.Errorf("%w: knowledge base %q belongs to organization %q, not %q",
+				gateway.ErrKBInvalidInput, scope.KnowledgeBaseID, wm.Scope.OrganizationID, scope.OrganizationID)
+		}
+		scope = wm.Scope
+	} else {
+		if _, err := m.ctrlStore.EnsureKnowledgeBase(ctx, scope); err != nil {
+			return nil, fmt.Errorf("ensure knowledge base %s: %w", scope.KnowledgeBaseID, err)
+		}
+		if m.bootstrapAdmin != "" {
+			if err := applyBootstrapAdminGrant(ctx, m.ctrlStore, scope, m.bootstrapAdmin); err != nil {
+				return nil, fmt.Errorf("apply bootstrap admin grant for %s: %w", scope.KnowledgeBaseID, err)
+			}
+		}
+		if err := drainControlstoreOutbox(ctx, m.ctrlStore, m.openFGA.StoreID, m.openFGA.AuthorizationModelID, m.authorizer); err != nil {
+			return nil, fmt.Errorf("drain initial OpenFGA outbox for %s: %w", scope.KnowledgeBaseID, err)
+		}
 		needReconcile := m.storeCreated
 		if !needReconcile {
 			var err error
@@ -162,7 +175,7 @@ func (m *kbRuntimeManager) mountKB(ctx context.Context, scope controlstore.Scope
 		RetrieverVersion:              permissionedRetrieverVersion,
 		RetrieveLimit:                 12,
 		EvidenceLimit:                 8,
-		TraversalListObjectsThreshold: 1,
+		TraversalListObjectsThreshold: authz.MaxBatchChecks,
 		Traversal:                     productionTraversalConfig(),
 		Telemetry:                     m.telemetrySink,
 	})
@@ -198,6 +211,9 @@ func (m *kbRuntimeManager) mountKB(ctx context.Context, scope controlstore.Scope
 	}
 
 	reconciler := gateway.TupleReconcilerFunc(func(callCtx context.Context, prune bool) (gateway.ReconcileResult, error) {
+		if m.readOnly {
+			return gateway.ReconcileResult{}, authorized.ErrReadOnlyInstance
+		}
 		res, err := controlstore.ReconcileOpenFGA(
 			callCtx, m.ctrlStore, scope, m.openFGA.StoreID, m.openFGA.AuthorizationModelID, m.authorizer, m.authorizer, prune,
 		)
