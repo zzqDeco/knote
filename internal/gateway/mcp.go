@@ -418,11 +418,8 @@ func (h *MCPHandler) handleToolCall(
 	claims PrincipalClaims,
 	defaultKB string,
 ) (any, *jsonRPCError) {
-	var params struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments,omitempty"`
-	}
-	if err := decodeStrictJSON(rawParams, &params); err != nil {
+	params, err := decodeToolCallParams(rawParams)
+	if err != nil {
 		return nil, &jsonRPCError{Code: jsonRPCInvalidParams, Message: "invalid tools/call params"}
 	}
 	if strings.TrimSpace(params.Name) == "" {
@@ -1320,6 +1317,42 @@ func normalizeRPCID(raw json.RawMessage) json.RawMessage {
 		return json.RawMessage("null")
 	}
 	return trimmed
+}
+
+type mcpToolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Meta      json.RawMessage `json:"_meta,omitempty"`
+}
+
+func decodeToolCallParams(raw json.RawMessage) (mcpToolCallParams, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return mcpToolCallParams{}, fmt.Errorf("tools/call params must be a JSON object")
+	}
+	var rawFields map[string]json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := decoder.Decode(&rawFields); err != nil {
+		return mcpToolCallParams{}, err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return mcpToolCallParams{}, fmt.Errorf("unexpected trailing JSON data")
+	}
+	if _, hasName := rawFields["name"]; !hasName {
+		return mcpToolCallParams{}, fmt.Errorf("missing tool name")
+	}
+	var params mcpToolCallParams
+	if err := json.Unmarshal(trimmed, &params); err != nil {
+		return mcpToolCallParams{}, err
+	}
+	if metaTrimmed := bytes.TrimSpace(params.Meta); len(metaTrimmed) > 0 && string(metaTrimmed) != "null" && metaTrimmed[0] != '{' {
+		return mcpToolCallParams{}, fmt.Errorf("_meta must be a JSON object")
+	}
+	if argsTrimmed := bytes.TrimSpace(params.Arguments); len(argsTrimmed) > 0 && string(argsTrimmed) != "null" && argsTrimmed[0] != '{' {
+		return mcpToolCallParams{}, fmt.Errorf("arguments must be a JSON object")
+	}
+	return params, nil
 }
 
 func decodeStrictJSON(raw json.RawMessage, dst any) error {
