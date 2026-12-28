@@ -36,10 +36,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Go tests
+      - name: Go tests (with race detector)
         env:
+          CGO_ENABLED: "1"
           KNOTE_TEST_POSTGRES_URL: postgres://knote:knote_ci_password@127.0.0.1:5432/knote_test?sslmode=disable
-        run: go test ./...
+        run: go test -race ./...
 
       - name: OpenFGA authorization model tests
         run: |
@@ -48,7 +49,9 @@ jobs:
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == json.load(open(sys.argv[2])), "authorization.json drifted from authorization.fga"' /tmp/expected-authorization.json internal/authz/model/authorization.json
 
       - name: Build CLI
-        run: CGO_ENABLED=0 go build -o bin/knote ./cmd/knote
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o bin/knote ./cmd/knote
 
       - name: Verify Windows CLI cross-compilation
         run: |

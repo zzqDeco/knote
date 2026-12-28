@@ -684,3 +684,213 @@ func TestCatalogRetrieveBodyOnlyLiftingAndExplicitTopKAboveDefault(t *testing.T)
 		t.Fatalf("TopK=3 returned %d items, want 3", len(resTop3.Evidence.Items))
 	}
 }
+
+type spyAuthzCounters struct {
+	inner           *authz.LocalAuthorizer
+	batchCheckCalls int
+	listObjectCalls int
+}
+
+func (s *spyAuthzCounters) Check(ctx context.Context, req authz.CheckRequest) (authz.Decision, error) {
+	return s.inner.Check(ctx, req)
+}
+
+func (s *spyAuthzCounters) BatchCheck(ctx context.Context, req authz.BatchCheckRequest) ([]authz.Decision, error) {
+	s.batchCheckCalls++
+	return s.inner.BatchCheck(ctx, req)
+}
+
+func (s *spyAuthzCounters) ListObjects(ctx context.Context, req authz.ListObjectsRequest) (authz.ListObjectsResult, error) {
+	s.listObjectCalls++
+	return s.inner.ListObjects(ctx, req)
+}
+
+func TestCatalogRetrieveDeduplicatesGetBlobAndAvoidsCacheHitListObjects(t *testing.T) {
+	ctx := context.Background()
+	const (
+		storeID = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	)
+	scope := controlstore.Scope{TenantID: "tenant-dedup", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+
+	rawObj, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	countingObj := &countingObjectStore{inner: rawObj}
+	control := controlstore.NewMemoryStore()
+	defer control.Close()
+	localFGA, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spyFGA := &spyAuthzCounters{inner: localFGA}
+
+	drain := func() {
+		t.Helper()
+		for {
+			n, err := controlstore.DrainFGAOutbox(ctx, control, storeID, modelID, localFGA, 128)
+			if err != nil {
+				t.Fatalf("DrainFGAOutbox: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	orgObj := authz.TypeOrganization + ":" + scope.OrganizationID
+	kbObj := authz.TypeKnowledgeBase + ":" + scope.KnowledgeBaseID
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scope,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: orgObj, Relation: authz.RelationAdmin, SubjectRef: "user:alice"},
+			{ObjectRef: orgObj, Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: kbObj, Relation: authz.RelationViewer, SubjectRef: "user:alice"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drain()
+
+	// Seed 60 docs (120+ entities, > authz.MaxBatchChecks=50) so ListObjects triggers on discovery.
+	for i := 1; i <= 60; i++ {
+		body := fmt.Sprintf("# Runbook %02d\n\nOperational runbook %02d for deployment.\n", i, i)
+		if i <= 3 {
+			body = fmt.Sprintf("# Dedup Target %02d\n\nUNIQUE_DEDUP_CANARY section details for doc %02d.\n", i, i)
+		}
+		info, err := objectstore.PutBytes(ctx, rawObj, objectstore.NamespaceBlobs, []byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+			Scope:         scope,
+			Path:          fmt.Sprintf("eng/doc-%02d.md", i),
+			RawMarkdown:   body,
+			ContentDigest: info.Digest,
+			UpdatedBy:     "alice",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drain()
+
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store:           control,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control:         control,
+		Objects:         countingObj,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := authorized.NewQueryCache(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := authorized.New(authorized.Options{
+		Backend:                       engine,
+		Authorizer:                    spyFGA,
+		Loader:                        loader,
+		Cache:                         cache,
+		RetrieverVersion:              "catalog-dedup-v1",
+		RetrieveLimit:                 12,
+		EvidenceLimit:                 8,
+		TraversalListObjectsThreshold: authz.MaxBatchChecks,
+		Traversal: authorized.TraversalConfig{
+			Enabled:               true,
+			BatchCheckConcurrency: 4,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{
+				protocol.ClaimPredicatePartOf,
+				protocol.ClaimPredicateRelatedTo,
+			},
+			ResourceKinds: []protocol.GraphResourceKind{
+				protocol.GraphResourceClaim,
+				protocol.GraphResourceEntity,
+			},
+			Direction: protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 3, MaxFrontierWidth: 100, MaxCandidatesPerHop: 100,
+				MaxTotalResources: 10_000, MaxBatchChecks: 512, MaxWallClockMillis: 15_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sc, err := loader.CurrentAuthorizationScope(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authCtx := protocol.AuthorizationContext{
+		Version:              protocol.SecurityContractVersion,
+		TenantID:             sc.TenantID,
+		KnowledgeBaseID:      sc.KnowledgeBaseID,
+		PrincipalID:          "alice",
+		SessionID:            "sess-dedup",
+		RequestID:            "req-1",
+		AuthorizationModelID: modelID,
+		IdentityWatermark:    "wm-alice",
+		ACLWatermark:         sc.ACLWatermark,
+		Consistency:          protocol.ConsistencyHigherConsistency,
+	}
+
+	// 1. Fresh miss: 3 unique docs returned across Items + SupportingEvidence -> exactly 3 GetBlob calls (1x, not 2x),
+	//    and only 1 ListObjects call (tr-discover entity; tr-start/tr-object reuse preLoadListSet; tr-final uses BatchCheck).
+	res1, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authCtx,
+		Question:      "UNIQUE_DEDUP_CANARY",
+	})
+	if err != nil {
+		t.Fatalf("fresh RetrieveEvidence: %v", err)
+	}
+	if len(res1.Evidence.Items) < 3 || len(res1.Evidence.SupportingEvidence) != 3 {
+		t.Fatalf("expected >=3 items + 3 supporting chunks, got %d + %d", len(res1.Evidence.Items), len(res1.Evidence.SupportingEvidence))
+	}
+	if countingObj.getBlobHits != 3 {
+		t.Fatalf("fresh miss GetBlob count = %d, want 3 (1 per unique doc across items + supporting)", countingObj.getBlobHits)
+	}
+	if spyFGA.listObjectCalls != 1 {
+		t.Fatalf("fresh miss ListObjects calls = %d, want 1 (entity discovery reused in tr-start/tr-object, BatchCheck for tr-final)", spyFGA.listObjectCalls)
+	}
+
+	// 2. Cache hit: reset counters -> exactly 3 GetBlob calls (1x combined load, not 2x)
+	//    and 0 ListObjects calls (live BatchCheck for cache + cache-final).
+	countingObj.getBlobHits = 0
+	spyFGA.listObjectCalls = 0
+	spyFGA.batchCheckCalls = 0
+	authCtx.RequestID = "req-2"
+	res2, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authCtx,
+		Question:      "UNIQUE_DEDUP_CANARY",
+	})
+	if err != nil {
+		t.Fatalf("cached RetrieveEvidence: %v", err)
+	}
+	if len(res2.Evidence.Items) != len(res1.Evidence.Items) || len(res2.Evidence.SupportingEvidence) != 3 {
+		t.Fatalf("cached expected %d items + 3 supporting chunks, got %d + %d", len(res1.Evidence.Items), len(res2.Evidence.Items), len(res2.Evidence.SupportingEvidence))
+	}
+	if countingObj.getBlobHits != 3 {
+		t.Fatalf("cache hit GetBlob count = %d, want 3 (1 combined batch load per unique doc)", countingObj.getBlobHits)
+	}
+	if spyFGA.listObjectCalls != 0 {
+		t.Fatalf("cache hit ListObjects calls = %d, want 0", spyFGA.listObjectCalls)
+	}
+	if spyFGA.batchCheckCalls == 0 {
+		t.Fatalf("expected live BatchCheck calls on cache hit, got 0")
+	}
+}

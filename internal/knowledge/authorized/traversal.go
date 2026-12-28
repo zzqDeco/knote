@@ -1271,10 +1271,6 @@ func (s *Service) checkTraversalObjectsWithListPushdown(
 	isPreLoad := isPreLoadTraversalStage(stage)
 	var typesToFetch []string
 	for objType, entries := range byType {
-		if len(entries) < s.traversalListObjectsThreshold {
-			fallbackEntries = append(fallbackEntries, entries...)
-			continue
-		}
 		if isPreLoad {
 			if allowedSet, ok := budget.preLoadListSet(objType); ok {
 				for _, e := range entries {
@@ -1289,6 +1285,10 @@ func (s *Service) checkTraversalObjectsWithListPushdown(
 				}
 				continue
 			}
+		}
+		if len(entries) < s.traversalListObjectsThreshold {
+			fallbackEntries = append(fallbackEntries, entries...)
+			continue
 		}
 		typesToFetch = append(typesToFetch, objType)
 	}

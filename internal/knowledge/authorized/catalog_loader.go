@@ -197,7 +197,7 @@ func (l *CatalogEvidenceLoader) Load(ctx context.Context, handles []protocol.Res
 		return nil, err
 	}
 
-	memoStore := newBatchMemoObjectStore(l.objects)
+	memoStore := blobStoreForLoad(ctx, l.objects)
 	items := make([]protocol.EvidenceItem, len(handles))
 	for i, requested := range handles {
 		if requested.Versions.ACL != snap.watermark.ACLWatermark() {
@@ -220,17 +220,51 @@ func (l *CatalogEvidenceLoader) Load(ctx context.Context, handles []protocol.Res
 	return items, nil
 }
 
+type requestBlobMemoKey struct{}
+
+type requestBlobMemo struct {
+	mu    sync.Mutex
+	blobs map[protocol.ContentDigest][]byte
+}
+
+func withRequestBlobMemo(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if _, ok := ctx.Value(requestBlobMemoKey{}).(*requestBlobMemo); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, requestBlobMemoKey{}, &requestBlobMemo{
+		blobs: make(map[protocol.ContentDigest][]byte),
+	})
+}
+
+func blobStoreForLoad(ctx context.Context, inner objectstore.Store) objectstore.Store {
+	if ctx != nil {
+		if memo, ok := ctx.Value(requestBlobMemoKey{}).(*requestBlobMemo); ok && memo != nil {
+			return &batchMemoObjectStore{
+				inner: inner,
+				memo:  memo,
+			}
+		}
+	}
+	return newBatchMemoObjectStore(inner)
+}
+
 // batchMemoObjectStore deduplicates SHA-256 verified GetBlob calls by
-// ContentDigest strictly within the lifetime of a single Load invocation.
+// ContentDigest strictly within the lifetime of a single Load or
+// RetrieveEvidence invocation.
 type batchMemoObjectStore struct {
 	inner objectstore.Store
-	blobs map[protocol.ContentDigest][]byte
+	memo  *requestBlobMemo
 }
 
 func newBatchMemoObjectStore(inner objectstore.Store) *batchMemoObjectStore {
 	return &batchMemoObjectStore{
 		inner: inner,
-		blobs: make(map[protocol.ContentDigest][]byte),
+		memo: &requestBlobMemo{
+			blobs: make(map[protocol.ContentDigest][]byte),
+		},
 	}
 }
 
@@ -239,8 +273,11 @@ func (s *batchMemoObjectStore) PutBlob(ctx context.Context, ns objectstore.Names
 }
 
 func (s *batchMemoObjectStore) GetBlob(ctx context.Context, ns objectstore.Namespace, digest protocol.ContentDigest) ([]byte, error) {
-	if ns == objectstore.NamespaceBlobs {
-		if cached, ok := s.blobs[digest]; ok {
+	if ns == objectstore.NamespaceBlobs && s.memo != nil {
+		s.memo.mu.Lock()
+		cached, ok := s.memo.blobs[digest]
+		s.memo.mu.Unlock()
+		if ok {
 			return cached, nil
 		}
 	}
@@ -248,8 +285,10 @@ func (s *batchMemoObjectStore) GetBlob(ctx context.Context, ns objectstore.Names
 	if err != nil {
 		return nil, err
 	}
-	if ns == objectstore.NamespaceBlobs {
-		s.blobs[digest] = data
+	if ns == objectstore.NamespaceBlobs && s.memo != nil {
+		s.memo.mu.Lock()
+		s.memo.blobs[digest] = data
+		s.memo.mu.Unlock()
 	}
 	return data, nil
 }

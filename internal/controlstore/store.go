@@ -375,8 +375,28 @@ func ReconcileOpenFGA(
 	}
 	var deletes []authz.Tuple
 	if prune {
+		pruneKeepSet := make(map[authz.Tuple]struct{}, len(wantSet))
+		for t := range wantSet {
+			pruneKeepSet[t] = struct{}{}
+		}
+		allScopes, err := store.ListKnowledgeBases(ctx, "")
+		if err != nil {
+			return ReconcileResult{}, fmt.Errorf("list knowledge bases for prune: %w", err)
+		}
+		for _, sc := range allScopes {
+			if sc.TenantID == scope.TenantID && sc.KnowledgeBaseID == scope.KnowledgeBaseID {
+				continue
+			}
+			otherTuples, err := store.AuthoritativeTuples(ctx, sc.TenantID, sc.KnowledgeBaseID)
+			if err != nil {
+				return ReconcileResult{}, fmt.Errorf("load authoritative tuples for sibling kb %s/%s: %w", sc.TenantID, sc.KnowledgeBaseID, err)
+			}
+			for _, t := range otherTuples {
+				pruneKeepSet[t] = struct{}{}
+			}
+		}
 		for _, t := range have {
-			if _, keep := wantSet[t]; !keep {
+			if _, keep := pruneKeepSet[t]; !keep {
 				deletes = append(deletes, t)
 			}
 		}

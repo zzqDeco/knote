@@ -634,4 +634,80 @@ func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scop
 	if len(listedKBs) != 2 || listedKBs[0].KnowledgeBaseID != scope2.KnowledgeBaseID || listedKBs[1].KnowledgeBaseID != scope.KnowledgeBaseID {
 		t.Fatalf("ListKnowledgeBases(%s) = %+v, want [%s, %s]", scope.TenantID, listedKBs, scope2.KnowledgeBaseID, scope.KnowledgeBaseID)
 	}
+
+	// 13. Multi-KB ReconcileOpenFGA(..., prune=true) in a shared OpenFGA store
+	//     must prune ONLY rogue tuples and preserve every sibling KB's tuples.
+	hrScope := Scope{TenantID: scope.TenantID, KnowledgeBaseID: "hr-sibling", OrganizationID: scope.OrganizationID}
+	if _, err := store.EnsureKnowledgeBase(ctx, hrScope); err != nil {
+		t.Fatalf("EnsureKnowledgeBase(hrScope): %v", err)
+	}
+	hrDocRes, err := store.UpsertDocument(ctx, UpsertDocumentRequest{
+		Scope:       hrScope,
+		Path:        "policies/comp.md",
+		RawMarkdown: "# HR Comp\n\nSibling KB policy.\n",
+		UpdatedBy:   "alice",
+	})
+	if err != nil {
+		t.Fatalf("UpsertDocument(hrScope): %v", err)
+	}
+	if _, _, err := store.ApplyACLMutation(ctx, ACLMutationRequest{
+		Scope: hrScope,
+		Actor: "root",
+		Writes: []ACLGrant{
+			{ObjectRef: authz.TypeKnowledgeBase + ":" + hrScope.KnowledgeBaseID, Relation: authz.RelationViewer, SubjectRef: "user:carol"},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyACLMutation(hrScope): %v", err)
+	}
+	drain(t)
+
+	sharedFGA, err := authz.NewLocalAuthorizer(contractModelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range []Scope{scope, scope2, otherTenant, hrScope} {
+		if _, err := ReconcileOpenFGA(ctx, store, sc, contractStoreID, contractModelID, sharedFGA, sharedFGA, false); err != nil {
+			t.Fatalf("seed sharedFGA for %s/%s: %v", sc.TenantID, sc.KnowledgeBaseID, err)
+		}
+	}
+	rogueTuple := authz.Tuple{User: "user:mallory", Relation: authz.RelationViewer, Object: "document:rogue_orphan_doc"}
+	if err := sharedFGA.ApplyTupleChanges(ctx, authz.TupleWriteRequest{
+		StoreID: contractStoreID, AuthorizationModelID: contractModelID, Writes: []authz.Tuple{rogueTuple},
+	}); err != nil {
+		t.Fatalf("inject rogue tuple: %v", err)
+	}
+
+	multiPruneRes, err := ReconcileOpenFGA(ctx, store, scope, contractStoreID, contractModelID, sharedFGA, sharedFGA, true)
+	if err != nil {
+		t.Fatalf("multi-KB ReconcileOpenFGA prune: %v", err)
+	}
+	if multiPruneRes.WrittenCount != 0 || multiPruneRes.DeletedCount != 1 {
+		t.Fatalf("multi-KB ReconcileOpenFGA prune = %+v, want written=0 deleted=1", multiPruneRes)
+	}
+	allRemaining, err := sharedFGA.ReadTuples(ctx, contractStoreID, authz.Tuple{})
+	if err != nil {
+		t.Fatalf("ReadTuples after multi-KB prune: %v", err)
+	}
+	remainingSet := make(map[authz.Tuple]struct{}, len(allRemaining))
+	for _, tup := range allRemaining {
+		remainingSet[tup] = struct{}{}
+	}
+	if _, rogueStillPresent := remainingSet[rogueTuple]; rogueStillPresent {
+		t.Fatalf("rogue tuple %+v was not pruned", rogueTuple)
+	}
+	hrWantTuples, err := store.AuthoritativeTuples(ctx, hrScope.TenantID, hrScope.KnowledgeBaseID)
+	if err != nil {
+		t.Fatalf("AuthoritativeTuples(hrScope): %v", err)
+	}
+	for _, tup := range hrWantTuples {
+		if _, ok := remainingSet[tup]; !ok {
+			t.Fatalf("multi-KB prune deleted sibling KB tuple: %+v", tup)
+		}
+	}
+	decCarolHR, err := sharedFGA.Check(ctx, authz.CheckRequest{
+		User: "user:carol", Relation: authz.RelationCanView, Object: hrDocRes.Document.AuthzObject, AuthorizationModelID: contractModelID,
+	})
+	if err != nil || !decCarolHR.Allowed {
+		t.Fatalf("expected carol to retain can_view on sibling hr doc after eng prune: allowed=%v err=%v", decCarolHR.Allowed, err)
+	}
 }

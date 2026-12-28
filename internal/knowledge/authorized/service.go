@@ -182,11 +182,11 @@ func (s *Service) RetrieveEvidence(ctx context.Context, request protocol.QueryRe
 	if err := request.Validate(); err != nil {
 		return EvidenceResult{}, fmt.Errorf("authorized query: %w", err)
 	}
-	queryContext := ctx
+	queryContext := withRequestBlobMemo(ctx)
 	var budget *traversalBudget
 	if s.traversal.enabled {
 		var cancel context.CancelFunc
-		budget, queryContext, cancel = newTraversalBudget(ctx, s.traversal.limits, s.now)
+		budget, queryContext, cancel = newTraversalBudget(queryContext, s.traversal.limits, s.now)
 		defer cancel()
 		defer func() {
 			report := budget.report()
@@ -1125,11 +1125,16 @@ func (s *Service) revalidateCachedPackage(
 		}
 		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
-	handles := make([]protocol.ResourceHandle, len(cachedEvidence.Items))
+	nItems := len(cachedEvidence.Items)
+	nSupporting := len(cachedEvidence.SupportingEvidence)
+	combinedHandles := make([]protocol.ResourceHandle, nItems+nSupporting)
 	for index, item := range cachedEvidence.Items {
-		handles[index] = item.Resource
+		combinedHandles[index] = item.Resource
 	}
-	loaded, err := s.loadExact(ctx, request.Authorization, handles)
+	for index, item := range cachedEvidence.SupportingEvidence {
+		combinedHandles[nItems+index] = item.Resource
+	}
+	rawCombined, err := s.loadExact(ctx, request.Authorization, combinedHandles)
 	if err != nil {
 		if budget != nil {
 			if budgetErr := budget.check(); budgetErr != nil {
@@ -1141,29 +1146,13 @@ func (s *Service) revalidateCachedPackage(
 		}
 		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
-	loaded, ok := reloadSelectedEvidenceItems(loaded, cachedEvidence.Items)
+	loaded, ok := reloadSelectedEvidenceItems(rawCombined[:nItems], cachedEvidence.Items)
 	if !ok {
 		return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 	}
 	var loadedSupporting []protocol.EvidenceItem
-	if len(cachedEvidence.SupportingEvidence) > 0 {
-		supportingHandles := make([]protocol.ResourceHandle, len(cachedEvidence.SupportingEvidence))
-		for index, item := range cachedEvidence.SupportingEvidence {
-			supportingHandles[index] = item.Resource
-		}
-		rawSupporting, err := s.loadExact(ctx, request.Authorization, supportingHandles)
-		if err != nil {
-			if budget != nil {
-				if budgetErr := budget.check(); budgetErr != nil {
-					return revalidatedPackage{}, bindings, budgetErr
-				}
-			}
-			if isAbortOrBudgetError(err) {
-				return revalidatedPackage{}, bindings, err
-			}
-			return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
-		}
-		reloadedSupporting, ok := reloadSelectedEvidenceItems(rawSupporting, cachedEvidence.SupportingEvidence)
+	if nSupporting > 0 {
+		reloadedSupporting, ok := reloadSelectedEvidenceItems(rawCombined[nItems:], cachedEvidence.SupportingEvidence)
 		if !ok {
 			return revalidatedPackage{}, bindings, ErrProtectedContentUnavailable
 		}
