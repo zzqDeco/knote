@@ -315,47 +315,56 @@ func (s *Service) resolveAuthorizedEvidence(
 	if err != nil {
 		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query path_prefix: %w", err)
 	}
-	allowedResources, err := s.discoverAuthorizedResources(queryContext, authorization, budget)
+	retrieveLimit := s.effectiveRetrieveLimit(request.TopK)
+	retrieved, usedPushdown, err := s.tryRetrievePreAuthorized(
+		queryContext, authorization, request.Question, pathPrefix, retrieveLimit, budget,
+	)
 	if err != nil {
 		return resolvedAuthorizedEvidence{}, err
 	}
-	if pathPrefix != "" {
-		if matcher, ok := s.loader.(ResourcePathMatcher); ok {
-			allowedResources, err = matcher.FilterHandlesByPathPrefix(queryContext, allowedResources, pathPrefix)
-			if err != nil {
-				if budget != nil {
-					return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
-				}
-				return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query path filter: %w", err)
-			}
-			if len(allowedResources) == 0 {
-				return resolvedAuthorizedEvidence{}, errNoEvidence
-			}
-		}
-	}
-	retrieveRequest := primitive.RetrieveRequest{
-		Authorization:    authorization,
-		Query:            request.Question,
-		AllowedResources: allowedResources,
-		Limit:            s.effectiveRetrieveLimit(request.TopK),
-	}
-	retrieved, err := s.backend.Retrieve(queryContext, retrieveRequest)
-	if err != nil {
-		if budget != nil {
-			return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
-		}
-		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query retrieve: %w", err)
-	}
-	if budget != nil {
-		if err := budget.check(); err != nil {
+	if !usedPushdown {
+		allowedResources, err := s.discoverAuthorizedResources(queryContext, authorization, budget)
+		if err != nil {
 			return resolvedAuthorizedEvidence{}, err
 		}
-	}
-	if err := retrieved.ValidateFor(retrieveRequest); err != nil {
-		if budget != nil {
-			return resolvedAuthorizedEvidence{}, errInvalidTraversalResponse
+		if pathPrefix != "" {
+			if matcher, ok := s.loader.(ResourcePathMatcher); ok {
+				allowedResources, err = matcher.FilterHandlesByPathPrefix(queryContext, allowedResources, pathPrefix)
+				if err != nil {
+					if budget != nil {
+						return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
+					}
+					return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query path filter: %w", err)
+				}
+				if len(allowedResources) == 0 {
+					return resolvedAuthorizedEvidence{}, errNoEvidence
+				}
+			}
 		}
-		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query retrieve result: %w", err)
+		retrieveRequest := primitive.RetrieveRequest{
+			Authorization:    authorization,
+			Query:            request.Question,
+			AllowedResources: allowedResources,
+			Limit:            retrieveLimit,
+		}
+		retrieved, err = s.backend.Retrieve(queryContext, retrieveRequest)
+		if err != nil {
+			if budget != nil {
+				return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
+			}
+			return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query retrieve: %w", err)
+		}
+		if budget != nil {
+			if err := budget.check(); err != nil {
+				return resolvedAuthorizedEvidence{}, err
+			}
+		}
+		if err := retrieved.ValidateFor(retrieveRequest); err != nil {
+			if budget != nil {
+				return resolvedAuthorizedEvidence{}, errInvalidTraversalResponse
+			}
+			return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query retrieve result: %w", err)
+		}
 	}
 	if len(retrieved.Candidates) == 0 {
 		return resolvedAuthorizedEvidence{}, errNoEvidence
@@ -636,6 +645,186 @@ func validateLoadedSupportingItems(
 		}
 	}
 	return nil
+}
+
+func (s *Service) tryRetrievePreAuthorized(
+	ctx context.Context,
+	authorization protocol.AuthorizationContext,
+	question string,
+	pathPrefix string,
+	retrieveLimit int,
+	budget *traversalBudget,
+) (primitive.RetrieveResult, bool, error) {
+	if s.disableListObjectsPushdown {
+		return primitive.RetrieveResult{}, false, nil
+	}
+	preRetriever, ok := s.backend.(primitive.PreAuthorizedRetriever)
+	if !ok {
+		return primitive.RetrieveResult{}, false, nil
+	}
+	lister, ok := s.authorizer.(authz.ObjectLister)
+	if !ok {
+		return primitive.RetrieveResult{}, false, nil
+	}
+	if pathPrefix != "" {
+		if _, hasMatcher := s.loader.(ResourcePathMatcher); !hasMatcher {
+			return primitive.RetrieveResult{}, false, nil
+		}
+	}
+
+	resourceTypes := []protocol.ResourceType{
+		protocol.ResourceChunk,
+		protocol.ResourceClaim,
+		protocol.ResourceDocument,
+		protocol.ResourceEntity,
+	}
+	objTypes := []string{
+		authz.TypeClaim,
+		authz.TypeDocument,
+		authz.TypeEntity,
+	}
+	if s.traversal.enabled {
+		resourceTypes = []protocol.ResourceType{protocol.ResourceEntity}
+		objTypes = []string{authz.TypeEntity}
+	}
+
+	if budget != nil {
+		if err := budget.check(); err != nil {
+			return primitive.RetrieveResult{}, false, err
+		}
+	}
+	activeCount, err := preRetriever.ActiveResourceCountForTypes(ctx, authorization, resourceTypes)
+	if err != nil {
+		// Fall back to Discover so existing error mapping/validation remains exact.
+		return primitive.RetrieveResult{}, false, nil
+	}
+	if activeCount == 0 {
+		return primitive.RetrieveResult{}, true, errNoEvidence
+	}
+	if activeCount <= s.listObjectsThreshold {
+		// Small KBs stay on BatchCheck below the ListObjects threshold.
+		return primitive.RetrieveResult{}, false, nil
+	}
+
+	consistency, err := canonicalConsistency(authorization.Consistency)
+	if err != nil {
+		if budget != nil {
+			return primitive.RetrieveResult{}, false, errInvalidTraversalResponse
+		}
+		return primitive.RetrieveResult{}, false, fmt.Errorf("authorized query discovery consistency: %w", err)
+	}
+
+	allowedAuthzIDs := make(map[string]struct{})
+	perTypeAllowed := make(map[string]map[string]struct{}, len(objTypes))
+	for _, objType := range objTypes {
+		var startedAt time.Time
+		if budget != nil {
+			if err := budget.reserveBatchCheck(); err != nil {
+				return primitive.RetrieveResult{}, false, err
+			}
+			startedAt = budget.now().UTC()
+		}
+		listed, callErr := lister.ListObjects(ctx, authz.ListObjectsRequest{
+			User:                 "user:" + authorization.PrincipalID,
+			Relation:             authz.RelationCanView,
+			Type:                 objType,
+			AuthorizationModelID: authorization.AuthorizationModelID,
+			Consistency:          consistency,
+			MaxObjects:           authz.DefaultMaxListObjects,
+		})
+		if budget != nil {
+			budget.recordBatchCheckLatency(startedAt)
+			if err := budget.check(); err != nil {
+				return primitive.RetrieveResult{}, false, err
+			}
+		}
+		if errors.Is(callErr, authz.ErrUnsupported) || (callErr == nil && listed.Truncated) {
+			return primitive.RetrieveResult{}, false, nil
+		}
+		if callErr != nil {
+			if budget != nil {
+				if errors.Is(callErr, authz.ErrInvalidRequest) || errors.Is(callErr, authz.ErrModelMismatch) {
+					return primitive.RetrieveResult{}, false, errInvalidTraversalResponse
+				}
+				budget.recordBatchCheckFailure()
+				return primitive.RetrieveResult{}, false, nil
+			}
+			return primitive.RetrieveResult{}, false, fmt.Errorf("authorized query discovery list objects: %w", callErr)
+		}
+		if listed.AuthorizationModelID != authorization.AuthorizationModelID {
+			if budget != nil {
+				budget.recordBatchCheckFailure()
+				return primitive.RetrieveResult{}, false, nil
+			}
+			return primitive.RetrieveResult{}, false, fmt.Errorf("authorized query discovery list objects: %w", authz.ErrModelMismatch)
+		}
+		typeSet := make(map[string]struct{}, len(listed.Objects))
+		prefix := objType + ":"
+		for _, obj := range listed.Objects {
+			if !strings.HasPrefix(obj, prefix) {
+				if budget != nil {
+					budget.recordBatchCheckFailure()
+					return primitive.RetrieveResult{}, false, nil
+				}
+				return primitive.RetrieveResult{}, false, fmt.Errorf("authorized query discovery list objects: %w", authz.ErrMalformedResponse)
+			}
+			typeSet[obj] = struct{}{}
+			allowedAuthzIDs[obj] = struct{}{}
+		}
+		perTypeAllowed[objType] = typeSet
+	}
+
+	if budget != nil && s.traversalListObjectsThreshold > 0 {
+		for objType, typeSet := range perTypeAllowed {
+			budget.setPreLoadListSet(objType, typeSet)
+		}
+	}
+
+	preReq := primitive.PreAuthorizedRetrieveRequest{
+		Authorization:   authorization,
+		ResourceTypes:   resourceTypes,
+		AllowedAuthzIDs: allowedAuthzIDs,
+		PathPrefix:      pathPrefix,
+		Query:           question,
+		Limit:           retrieveLimit,
+	}
+	preRes, err := preRetriever.RetrievePreAuthorized(ctx, preReq)
+	if err != nil {
+		if budget != nil {
+			return primitive.RetrieveResult{}, true, traversalExternalCallError(budget, err)
+		}
+		return primitive.RetrieveResult{}, true, fmt.Errorf("authorized query retrieve: %w", err)
+	}
+	if budget != nil {
+		if err := budget.check(); err != nil {
+			return primitive.RetrieveResult{}, true, err
+		}
+	}
+	if err := preRes.ValidateFor(preReq); err != nil {
+		if budget != nil {
+			return primitive.RetrieveResult{}, true, errInvalidTraversalResponse
+		}
+		return primitive.RetrieveResult{}, true, fmt.Errorf("authorized query retrieve result: %w", err)
+	}
+	if budget != nil {
+		budget.recordHopCounts(0, TraversalPhaseDiscovery, preRes.EvaluatedCount, preRes.AuthorizedCount, preRes.DeniedCount)
+		if len(preRes.Candidates) > 0 {
+			handles := make([]protocol.ResourceHandle, len(preRes.Candidates))
+			for i, c := range preRes.Candidates {
+				handles[i] = c.Resource
+			}
+			if err := budget.addResources(handles); err != nil {
+				return primitive.RetrieveResult{}, true, err
+			}
+		}
+	}
+	if len(preRes.Candidates) == 0 {
+		return primitive.RetrieveResult{}, true, errNoEvidence
+	}
+	return primitive.RetrieveResult{
+		Mode:       preRes.Mode,
+		Candidates: preRes.Candidates,
+	}, true, nil
 }
 
 func (s *Service) discoverAuthorizedResources(

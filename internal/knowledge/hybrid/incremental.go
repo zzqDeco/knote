@@ -33,7 +33,10 @@ type CatalogEngine struct {
 	current *catalogIndexSnapshot
 }
 
-var _ primitive.Backend = (*CatalogEngine)(nil)
+var (
+	_ primitive.Backend                = (*CatalogEngine)(nil)
+	_ primitive.PreAuthorizedRetriever = (*CatalogEngine)(nil)
+)
 
 type baseResourceEntry struct {
 	ResourceID              protocol.ResourceID
@@ -45,6 +48,7 @@ type baseResourceEntry struct {
 	ContentDigest           protocol.ContentDigest
 	SourceVersion           string
 	ContentVersion          string
+	SourceKey               string
 }
 
 func (b baseResourceEntry) stamp(projectionVersion, aclWatermark string) protocol.ResourceHandle {
@@ -93,6 +97,7 @@ type catalogIndexSnapshot struct {
 	watermark          controlstore.Watermark
 	docsByID           map[protocol.ResourceID]*indexedDocEntry
 	baseResources      map[protocol.ResourceID]baseResourceEntry
+	typeCounts         map[protocol.ResourceType]int
 	sortedResourceIDs  []protocol.ResourceID
 	claims             []claimRow
 	textByID           map[protocol.ResourceID]string
@@ -269,6 +274,181 @@ func (e *CatalogEngine) Retrieve(ctx context.Context, req primitive.RetrieveRequ
 		return primitive.RetrieveResult{}, err
 	}
 	return result, nil
+}
+
+// ActiveResourceCountForTypes returns the exact O(1) active resource count in
+// the current MVCC snapshot matching resourceTypes after validating tenant,
+// knowledge base, and ACL watermark binding.
+func (e *CatalogEngine) ActiveResourceCountForTypes(
+	ctx context.Context,
+	authorization protocol.AuthorizationContext,
+	resourceTypes []protocol.ResourceType,
+) (int, error) {
+	if err := authorization.Validate(); err != nil {
+		return 0, fmt.Errorf("%w: %v", primitive.ErrInvalidGraphBinding, err)
+	}
+	snap, err := e.syncSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if authorization.TenantID != e.tenantID || authorization.KnowledgeBaseID != e.kbID {
+		return 0, fmt.Errorf("%w: authorization scope does not match catalog engine", primitive.ErrInvalidGraphBinding)
+	}
+	if authorization.ACLWatermark != snap.watermark.ACLWatermark() {
+		return 0, fmt.Errorf("%w: authorization ACL watermark %q does not match catalog %q",
+			primitive.ErrInvalidGraphBinding, authorization.ACLWatermark, snap.watermark.ACLWatermark())
+	}
+	total := 0
+	for _, rt := range resourceTypes {
+		total += snap.typeCounts[rt]
+	}
+	return total, nil
+}
+
+// RetrievePreAuthorized filters the MVCC snapshot in-place by req.ResourceTypes,
+// pre-authorized req.AllowedAuthzIDs, and optional req.PathPrefix before running
+// strictly scoped BM25 + optional pre-filtered Vector RRF ranking. Because
+// unauthorized resources never enter allowedIDs and handles are stamped lazily
+// only for winning candidates (or vector scoring), this scales smoothly beyond
+// 10,000 entities while preserving bit-for-bit score parity with Discover+Retrieve.
+func (e *CatalogEngine) RetrievePreAuthorized(
+	ctx context.Context,
+	req primitive.PreAuthorizedRetrieveRequest,
+) (primitive.PreAuthorizedRetrieveResult, error) {
+	if err := req.Validate(); err != nil {
+		return primitive.PreAuthorizedRetrieveResult{}, err
+	}
+	snap, err := e.syncSnapshot(ctx)
+	if err != nil {
+		return primitive.PreAuthorizedRetrieveResult{}, err
+	}
+	if req.Authorization.TenantID != e.tenantID || req.Authorization.KnowledgeBaseID != e.kbID {
+		return primitive.PreAuthorizedRetrieveResult{}, fmt.Errorf("%w: authorization scope does not match catalog engine", primitive.ErrInvalidGraphBinding)
+	}
+	if req.Authorization.ACLWatermark != snap.watermark.ACLWatermark() {
+		return primitive.PreAuthorizedRetrieveResult{}, fmt.Errorf("%w: authorization ACL watermark %q does not match catalog %q",
+			primitive.ErrInvalidGraphBinding, req.Authorization.ACLWatermark, snap.watermark.ACLWatermark())
+	}
+
+	typeAllowed := make(map[protocol.ResourceType]struct{}, len(req.ResourceTypes))
+	for _, rt := range req.ResourceTypes {
+		typeAllowed[rt] = struct{}{}
+	}
+
+	projVer := snap.watermark.ProjectionVersion()
+	aclVer := snap.watermark.ACLWatermark()
+	hasVector := e.vectorScorer != nil
+
+	var (
+		evaluatedCount  int
+		authorizedCount int
+		deniedCount     int
+		allowedIDs      []protocol.ResourceID
+		allowedHandles  []protocol.ResourceHandle
+		scopedTexts     map[protocol.ResourceID]string
+	)
+	if hasVector {
+		scopedTexts = make(map[protocol.ResourceID]string)
+	}
+
+	for _, resID := range snap.sortedResourceIDs {
+		base := snap.baseResources[resID]
+		if _, ok := typeAllowed[base.Type]; !ok {
+			continue
+		}
+		evaluatedCount++
+		if _, allowed := req.AllowedAuthzIDs[base.AuthorizationID]; !allowed {
+			deniedCount++
+			continue
+		}
+		authorizedCount++
+		if req.PathPrefix != "" && !protocol.MatchesQueryPathPrefix(base.SourceKey, req.PathPrefix) {
+			continue
+		}
+		allowedIDs = append(allowedIDs, resID)
+		if hasVector {
+			allowedHandles = append(allowedHandles, base.stamp(projVer, aclVer))
+			if text, exists := snap.textByID[resID]; exists {
+				scopedTexts[resID] = text
+			}
+		}
+	}
+
+	if len(allowedIDs) == 0 {
+		return primitive.PreAuthorizedRetrieveResult{
+			Mode:            Mode,
+			EvaluatedCount:  evaluatedCount,
+			AuthorizedCount: authorizedCount,
+			DeniedCount:     deniedCount,
+		}, nil
+	}
+
+	bm25Scores := scoreScopedBM25(req.Query, allowedIDs, snap.tokenized, snap.postings)
+	finalScores := bm25Scores
+	if hasVector {
+		var (
+			vectorScores map[protocol.ResourceID]float64
+			err          error
+		)
+		if bundleScorer, ok := e.vectorScorer.(BundleVectorScorer); ok && len(snap.embeddingsByDigest) > 0 {
+			vectorScores, err = bundleScorer.ScoreWithPrecomputed(
+				ctx, req.Query, allowedHandles, scopedTexts, snap.embeddingsModel, snap.embeddingsByDigest,
+			)
+		} else {
+			vectorScores, err = e.vectorScorer.Score(ctx, req.Query, allowedHandles, scopedTexts)
+		}
+		if err != nil {
+			return primitive.PreAuthorizedRetrieveResult{}, fmt.Errorf("%w: vector scoring failed", primitive.ErrPrimitiveUnavailable)
+		}
+		if len(vectorScores) > 0 {
+			finalScores = FuseRRF(bm25Scores, vectorScores, allowedIDs)
+		}
+	}
+
+	type scoredID struct {
+		id    protocol.ResourceID
+		score float64
+	}
+	scored := make([]scoredID, 0, len(finalScores))
+	for _, resID := range allowedIDs {
+		score := finalScores[resID]
+		if score <= 0 {
+			continue
+		}
+		if score > 1 {
+			score = 1
+		}
+		scored = append(scored, scoredID{id: resID, score: score})
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].id < scored[j].id
+	})
+	if len(scored) > req.Limit {
+		scored = scored[:req.Limit]
+	}
+
+	candidates := make([]primitive.CandidateHandle, len(scored))
+	for i, s := range scored {
+		candidates[i] = primitive.CandidateHandle{
+			Resource: snap.baseResources[s.id].stamp(projVer, aclVer),
+			Score:    s.score,
+		}
+	}
+
+	res := primitive.PreAuthorizedRetrieveResult{
+		Mode:            Mode,
+		Candidates:      candidates,
+		EvaluatedCount:  evaluatedCount,
+		AuthorizedCount: authorizedCount,
+		DeniedCount:     deniedCount,
+	}
+	if err := res.ValidateFor(req); err != nil {
+		return primitive.PreAuthorizedRetrieveResult{}, err
+	}
+	return res, nil
 }
 
 const (
@@ -698,6 +878,7 @@ func indexDocumentIntoSnapshotWithCoW(
 	}
 
 	addRes := func(base baseResourceEntry, text string) {
+		base.SourceKey = doc.SourceKey
 		snap.baseResources[base.ResourceID] = base
 		entry.resourceIDs = append(entry.resourceIDs, base.ResourceID)
 		if text != "" {
@@ -835,11 +1016,14 @@ func indexDocumentIntoSnapshotWithCoW(
 
 func finalizeCatalogSnapshotIndexes(snap *catalogIndexSnapshot) {
 	sortedIDs := make([]protocol.ResourceID, 0, len(snap.baseResources))
-	for id := range snap.baseResources {
+	typeCounts := make(map[protocol.ResourceType]int, 4)
+	for id, base := range snap.baseResources {
 		sortedIDs = append(sortedIDs, id)
+		typeCounts[base.Type]++
 	}
 	sort.Slice(sortedIDs, func(i, j int) bool { return sortedIDs[i] < sortedIDs[j] })
 	snap.sortedResourceIDs = sortedIDs
+	snap.typeCounts = typeCounts
 
 	totalClaims := 0
 	docIDs := make([]protocol.ResourceID, 0, len(snap.docsByID))

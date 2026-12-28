@@ -354,6 +354,22 @@ func (b *traversalBudget) recordHop(
 	})
 }
 
+func (b *traversalBudget) recordHopCounts(
+	hop int,
+	phase TraversalPhase,
+	candidateCount int,
+	allowedCount int,
+	deniedCount int,
+) {
+	if deniedCount > 0 {
+		b.recordPolicyDenial()
+	}
+	b.hopDrops = append(b.hopDrops, TraversalHopDrop{
+		Hop: hop, Phase: phase, CandidateCount: candidateCount,
+		AllowedCount: allowedCount, DroppedCount: deniedCount,
+	})
+}
+
 func (b *traversalBudget) setSelectedPaths(count int) {
 	b.selectedPaths = count
 }

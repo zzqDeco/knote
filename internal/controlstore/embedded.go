@@ -212,30 +212,57 @@ func (s *EmbeddedStore) cloneStateLocked(key string) (*kbState, bool) {
 	if !ok {
 		return nil, false
 	}
-	raw, err := json.Marshal(orig)
-	if err != nil {
-		return nil, false
+	cp := &kbState{
+		Watermark: orig.Watermark,
+		Folders:   make(map[string]FolderRecord, len(orig.Folders)),
+		Documents: make(map[protocol.ResourceID]DocumentRecord, len(orig.Documents)),
+		RawLinks:  make(map[protocol.ResourceID][]markdown.RawLink, len(orig.RawLinks)),
+		ACLGrants: make(map[string]ACLGrant, len(orig.ACLGrants)),
+		Revisions: make(map[protocol.ResourceID][]DocumentRevisionRecord, len(orig.Revisions)),
 	}
-	var cp kbState
-	if err := json.Unmarshal(raw, &cp); err != nil {
-		return nil, false
+	for k, v := range orig.Folders {
+		cp.Folders[k] = v
 	}
-	if cp.Folders == nil {
-		cp.Folders = make(map[string]FolderRecord)
+	for k, v := range orig.Documents {
+		cp.Documents[k] = cloneDocumentRecord(v)
 	}
-	if cp.Documents == nil {
-		cp.Documents = make(map[protocol.ResourceID]DocumentRecord)
+	for k, v := range orig.RawLinks {
+		if len(v) > 0 {
+			cp.RawLinks[k] = append([]markdown.RawLink(nil), v...)
+		}
 	}
-	if cp.RawLinks == nil {
-		cp.RawLinks = make(map[protocol.ResourceID][]markdown.RawLink)
+	for k, v := range orig.ACLGrants {
+		cp.ACLGrants[k] = v
 	}
-	if cp.ACLGrants == nil {
-		cp.ACLGrants = make(map[string]ACLGrant)
+	for k, v := range orig.Revisions {
+		if len(v) > 0 {
+			cp.Revisions[k] = append([]DocumentRevisionRecord(nil), v...)
+		}
 	}
-	if cp.Revisions == nil {
-		cp.Revisions = make(map[protocol.ResourceID][]DocumentRevisionRecord)
+	if len(orig.Changelog) > 0 {
+		cp.Changelog = make([]changelogEntry, len(orig.Changelog))
+		for i, e := range orig.Changelog {
+			ce := e
+			if len(e.AffectedDocIDs) > 0 {
+				ce.AffectedDocIDs = append([]protocol.ResourceID(nil), e.AffectedDocIDs...)
+			}
+			if len(e.RemovedDocIDs) > 0 {
+				ce.RemovedDocIDs = append([]protocol.ResourceID(nil), e.RemovedDocIDs...)
+			}
+			cp.Changelog[i] = ce
+		}
 	}
-	return &cp, true
+	if len(orig.Revocations) > 0 {
+		cp.Revocations = make([]RevocationEvent, len(orig.Revocations))
+		for i, r := range orig.Revocations {
+			re := r
+			if len(r.ResourceIDs) > 0 {
+				re.ResourceIDs = append([]protocol.ResourceID(nil), r.ResourceIDs...)
+			}
+			cp.Revocations[i] = re
+		}
+	}
+	return cp, true
 }
 
 func (s *EmbeddedStore) enqueueOutboxLocked(scope Scope, writes, deletes []authz.Tuple, now time.Time) int64 {

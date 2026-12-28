@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 import (
@@ -16,8 +18,6 @@ import (
 )
 
 const (
-	permissionedFakeEnv              = "KNOTE_FAKE"
-	permissionedPrincipalEnv         = "KNOTE_PERMISSIONED_PRINCIPAL"
 	permissionedIdentityWatermarkEnv = "KNOTE_PERMISSIONED_IDENTITY_WATERMARK"
 	openFGAEndpointEnv               = "KNOTE_OPENFGA_ENDPOINT"
 	openFGAStoreIDEnv                = "KNOTE_OPENFGA_STORE_ID"
@@ -26,9 +26,6 @@ const (
 	openFGATimeoutEnv                = "KNOTE_OPENFGA_TIMEOUT"
 	openFGAConsistencyEnv            = "KNOTE_OPENFGA_CONSISTENCY"
 	permissionedTelemetryPathEnv     = "KNOTE_PERMISSIONED_TELEMETRY_PATH"
-	adminTokenEnv                    = "KNOTE_ADMIN_TOKEN"
-	remoteEndpointEnv                = "KNOTE_ENDPOINT"
-	remoteTokenEnv                   = "KNOTE_TOKEN"
 
 	permissionedBackendHybrid    = "hybrid"
 	permissionedQueryCacheSize   = 64
@@ -44,14 +41,6 @@ func optionalPermissionedTelemetryPath() (string, error) {
 		return "", fmt.Errorf("%s must be an absolute path", permissionedTelemetryPathEnv)
 	}
 	return path, nil
-}
-
-func requiredPermissionedEnv(name string) (string, error) {
-	value, ok := os.LookupEnv(name)
-	if !ok || value == "" || value != strings.TrimSpace(value) {
-		return "", fmt.Errorf("%s must contain a non-empty value", name)
-	}
-	return value, nil
 }
 
 func productionTraversalConfig() authorized.TraversalConfig {

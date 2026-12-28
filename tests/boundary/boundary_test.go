@@ -164,6 +164,33 @@ func TestControlStorePackageImportBoundary(t *testing.T) {
 	})
 }
 
+func TestWindowsThinCLIDependencyBoundary(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{join .Deps \"\\n\"}}", "./cmd/knote")
+	cmd.Dir = repoRoot()
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=windows", "GOARCH=amd64")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list windows deps for ./cmd/knote: %v", err)
+	}
+	deps := string(out)
+	for _, forbidden := range []string{
+		"/internal/controlstore",
+		"/internal/objectstore",
+		"/internal/authz",
+		"/internal/gateway",
+		"/internal/knowledge",
+		"/internal/markdown",
+		"/internal/telemetry",
+		"github.com/jackc/pgx",
+		"github.com/openfga/go-sdk",
+		"gopkg.in/yaml",
+	} {
+		if strings.Contains(deps, forbidden) {
+			t.Fatalf("Windows thin CLI (./cmd/knote) must not transitively depend on server package %q:\n%s", forbidden, deps)
+		}
+	}
+}
+
 func assertPackageImportsForbid(t *testing.T, pkg string, forbidden []string) {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", pkg)
