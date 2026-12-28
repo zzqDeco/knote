@@ -48,6 +48,10 @@ type Options struct {
 	MaxDiscoveryResources      int
 	EvidenceCacheTTL           time.Duration
 	DisableListObjectsPushdown    bool
+	// DisableClaimListObjects excludes authz.TypeClaim from StreamedListObjects
+	// pushdown so multi-branch claim intersections stay on bounded BatchCheck
+	// while document and entity continue using O(authorized) StreamedListObjects.
+	DisableClaimListObjects       bool
 	ListObjectsThreshold          int
 	// TraversalListObjectsThreshold enables OpenFGA StreamedListObjects pushdown
 	// during Claim traversal, final evidence gating, and cache revalidation when
@@ -59,22 +63,23 @@ type Options struct {
 }
 
 type Service struct {
-	backend                    primitive.Backend
-	authorizer                 authz.BatchChecker
-	loader                     EvidenceLoader
-	cache                      *QueryCache
-	retrieverVersion           string
-	retrieveLimit              int
-	evidenceLimit              int
-	maxDiscoveryResources      int
-	evidenceCacheTTL           time.Duration
+	backend                       primitive.Backend
+	authorizer                    authz.BatchChecker
+	loader                        EvidenceLoader
+	cache                         *QueryCache
+	retrieverVersion              string
+	retrieveLimit                 int
+	evidenceLimit                 int
+	maxDiscoveryResources         int
+	evidenceCacheTTL              time.Duration
 	disableListObjectsPushdown    bool
+	disableClaimListObjects       bool
 	listObjectsThreshold          int
 	traversalListObjectsThreshold int
 	traversal                     traversalConfig
-	traversalDigest            traversalPlanDigest
-	now                        func() time.Time
-	telemetry                  telemetry.Sink
+	traversalDigest               traversalPlanDigest
+	now                           func() time.Time
+	telemetry                     telemetry.Sink
 }
 
 // EvidenceResult is the Evidence-First output returned to external Agents
@@ -162,8 +167,9 @@ func New(options Options) (*Service, error) {
 		retrieverVersion: options.RetrieverVersion,
 		retrieveLimit: options.RetrieveLimit, evidenceLimit: options.EvidenceLimit,
 		maxDiscoveryResources:      maxDiscovery,
-		evidenceCacheTTL:           evidenceCacheTTL,
+		evidenceCacheTTL:              evidenceCacheTTL,
 		disableListObjectsPushdown:    options.DisableListObjectsPushdown,
+		disableClaimListObjects:       options.DisableClaimListObjects,
 		listObjectsThreshold:          listObjectsThreshold,
 		traversalListObjectsThreshold: options.TraversalListObjectsThreshold,
 		traversal:                     traversal, traversalDigest: traversalDigest,
@@ -280,6 +286,13 @@ type ResourcePathMatcher interface {
 	FilterHandlesByPathPrefix(ctx context.Context, handles []protocol.ResourceHandle, normalizedPrefix string) ([]protocol.ResourceHandle, error)
 }
 
+// SupportingChunkRanker is an optional EvidenceLoader extension used to rank
+// already-authorized candidate supporting chunk handles by lexical relevance
+// to the query before capping supporting evidence per item.
+type SupportingChunkRanker interface {
+	RankSupportingChunks(ctx context.Context, query string, handles []protocol.ResourceHandle) []protocol.ResourceHandle
+}
+
 func (s *Service) effectiveEvidenceLimit(topK int) int {
 	if topK <= 0 {
 		return s.evidenceLimit
@@ -381,6 +394,35 @@ func (s *Service) resolveAuthorizedEvidence(
 		}
 		traversalPlan = execution.planDigest
 		traversalGroups = execution.terminalGroups()
+		if pathPrefix != "" && len(traversalGroups) > 0 {
+			if matcher, ok := s.loader.(ResourcePathMatcher); ok {
+				groupHandles := make([]protocol.ResourceHandle, len(traversalGroups))
+				for i, g := range traversalGroups {
+					groupHandles[i] = g.candidate.Resource
+				}
+				matched, err := matcher.FilterHandlesByPathPrefix(queryContext, groupHandles, pathPrefix)
+				if err != nil {
+					if budget != nil {
+						return resolvedAuthorizedEvidence{}, traversalExternalCallError(budget, err)
+					}
+					return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query path filter: %w", err)
+				}
+				if len(matched) == 0 {
+					return resolvedAuthorizedEvidence{}, errNoEvidence
+				}
+				matchedSet := make(map[protocol.ResourceID]struct{}, len(matched))
+				for _, h := range matched {
+					matchedSet[h.ResourceID] = struct{}{}
+				}
+				filteredGroups := make([]traversalTerminalGroup, 0, len(matched))
+				for _, g := range traversalGroups {
+					if _, ok := matchedSet[g.candidate.Resource.ResourceID]; ok {
+						filteredGroups = append(filteredGroups, g)
+					}
+				}
+				traversalGroups = filteredGroups
+			}
+		}
 		selected = traversalGroupCandidates(traversalGroups)
 	} else {
 		// Discovery authorized every exact resource before the provider ranked
@@ -436,11 +478,12 @@ func (s *Service) resolveAuthorizedEvidence(
 		return resolvedAuthorizedEvidence{}, fmt.Errorf("authorized query final evidence check: %w", err)
 	}
 	supporting, err := s.resolveSupportingEvidence(
-		queryContext, authorization, items, traversalPaths, checked, budget,
+		queryContext, authorization, request.Question, items, traversalPaths, checked, budget,
 	)
 	if err != nil {
 		return resolvedAuthorizedEvidence{}, err
 	}
+	items, checked = compactAuthorizedEvidence(items, supporting, traversalPaths, checked)
 	return resolvedAuthorizedEvidence{
 		items:          items,
 		supporting:     supporting,
@@ -453,6 +496,7 @@ func (s *Service) resolveAuthorizedEvidence(
 func (s *Service) resolveSupportingEvidence(
 	ctx context.Context,
 	authorization protocol.AuthorizationContext,
+	question string,
 	items []protocol.EvidenceItem,
 	traversalPaths []traversalPath,
 	checked checkedEvidence,
@@ -501,6 +545,11 @@ func (s *Service) resolveSupportingEvidence(
 				return nil, err
 			}
 		}
+		if len(itemChunks) > 1 {
+			if ranker, ok := s.loader.(SupportingChunkRanker); ok {
+				itemChunks = ranker.RankSupportingChunks(ctx, question, itemChunks)
+			}
+		}
 		perItemAdded := 0
 		for _, handle := range itemChunks {
 			if perItemAdded >= maxSupportingChunksPerItem || len(chunkHandles) >= maxTotal {
@@ -536,6 +585,95 @@ func (s *Service) resolveSupportingEvidence(
 		return nil, err
 	}
 	return supporting, nil
+}
+
+func compactAuthorizedEvidence(
+	items []protocol.EvidenceItem,
+	supporting []protocol.EvidenceItem,
+	traversalPaths []traversalPath,
+	checked checkedEvidence,
+) ([]protocol.EvidenceItem, checkedEvidence) {
+	if len(items) == 0 {
+		return items, checked
+	}
+	selectedChunks := make(map[protocol.ResourceID]struct{}, len(supporting))
+	for _, sup := range supporting {
+		selectedChunks[sup.Resource.ResourceID] = struct{}{}
+	}
+
+	compactedItems := make([]protocol.EvidenceItem, len(items))
+	for i, item := range items {
+		compacted := item
+		if item.Derivation == protocol.DerivationAnySupport && len(item.Supports) > 1 && allSingleChunkSupports(item.Supports) {
+			kept := make([]protocol.ProvenanceSupport, 0, len(selectedChunks))
+			for _, sup := range item.Supports {
+				if _, ok := selectedChunks[sup.Evidence[0].ResourceID]; ok {
+					kept = append(kept, sup)
+				}
+			}
+			if len(kept) == 0 {
+				kept = []protocol.ProvenanceSupport{item.Supports[0]}
+			}
+			compacted.Supports = kept
+		}
+		compactedItems[i] = compacted
+	}
+
+	needed := make(map[protocol.ResourceID]struct{}, len(compactedItems)*4+len(supporting)*2)
+	addHandle := func(h protocol.ResourceHandle) {
+		needed[h.ResourceID] = struct{}{}
+		needed[h.AuthorizationResourceID] = struct{}{}
+		if b, ok := checked.boundaries[h.ResourceID]; ok {
+			needed[b.ResourceID] = struct{}{}
+		}
+	}
+	addItem := func(item protocol.EvidenceItem) {
+		addHandle(item.Resource)
+		for _, sup := range item.Supports {
+			addHandle(sup.Resource)
+			for _, ev := range sup.Evidence {
+				addHandle(ev)
+			}
+		}
+	}
+	for _, item := range compactedItems {
+		addItem(item)
+	}
+	for _, supItem := range supporting {
+		addItem(supItem)
+	}
+	for _, path := range traversalPaths {
+		for _, res := range path.resources {
+			addHandle(res)
+		}
+	}
+
+	compactedHandles := make([]protocol.ResourceHandle, 0, len(needed))
+	compactedBoundaries := make(map[protocol.ResourceID]protocol.ResourceHandle, len(needed))
+	for _, h := range checked.handles {
+		if _, ok := needed[h.ResourceID]; !ok {
+			continue
+		}
+		compactedHandles = append(compactedHandles, h)
+		if b, ok := checked.boundaries[h.ResourceID]; ok {
+			compactedBoundaries[h.ResourceID] = b
+		}
+	}
+	checked.handles = compactedHandles
+	checked.boundaries = compactedBoundaries
+	return compactedItems, checked
+}
+
+func allSingleChunkSupports(supports []protocol.ProvenanceSupport) bool {
+	if len(supports) == 0 {
+		return false
+	}
+	for _, sup := range supports {
+		if len(sup.Evidence) != 1 || sup.Evidence[0].Type != protocol.ResourceChunk {
+			return false
+		}
+	}
+	return true
 }
 
 func extractAuthorizedItemChunkHandles(
@@ -686,6 +824,10 @@ func (s *Service) tryRetrievePreAuthorized(
 	if s.traversal.enabled {
 		resourceTypes = []protocol.ResourceType{protocol.ResourceEntity}
 		objTypes = []string{authz.TypeEntity}
+	} else if s.disableClaimListObjects {
+		// Non-traversal mode includes ResourceClaim; fall back to Discover +
+		// partitionDiscoveryByObjectType so claims stay on bounded BatchCheck.
+		return primitive.RetrieveResult{}, false, nil
 	}
 
 	if budget != nil {
@@ -939,6 +1081,17 @@ func (s *Service) discoverAuthorizedResources(
 	return s.authorizeDiscoveredDirect(ctx, authorization, allDiscovered)
 }
 
+func (s *Service) isListObjectsEligible(authorizationID string) (string, bool) {
+	objType, eligible := listObjectsEligibleType(authorizationID)
+	if !eligible {
+		return "", false
+	}
+	if objType == authz.TypeClaim && s.disableClaimListObjects {
+		return "", false
+	}
+	return objType, true
+}
+
 func listObjectsEligibleType(authorizationID string) (string, bool) {
 	typeName, id, ok := strings.Cut(authorizationID, ":")
 	if !ok || id == "" || id == "*" {
@@ -962,14 +1115,18 @@ type discoveryTypePartition struct {
 func partitionDiscoveryByObjectType(
 	resources []protocol.ResourceHandle,
 	threshold int,
+	eligibleFn func(string) (string, bool),
 ) discoveryTypePartition {
+	if eligibleFn == nil {
+		eligibleFn = listObjectsEligibleType
+	}
 	byType := make(map[string][]protocol.ResourceHandle)
 	seenByType := make(map[string]map[string]struct{})
 	uniqueByType := make(map[string][]string)
 	var nonPushdown []protocol.ResourceHandle
 
 	for _, resource := range resources {
-		objType, eligible := listObjectsEligibleType(resource.AuthorizationID)
+		objType, eligible := eligibleFn(resource.AuthorizationID)
 		if !eligible {
 			nonPushdown = append(nonPushdown, resource)
 			continue
@@ -1019,7 +1176,7 @@ func (s *Service) authorizeDiscoveredTraversal(
 			return nil, errInvalidTraversalResponse
 		}
 	}
-	partition := partitionDiscoveryByObjectType(resources, s.listObjectsThreshold)
+	partition := partitionDiscoveryByObjectType(resources, s.listObjectsThreshold, s.isListObjectsEligible)
 	if len(partition.pushdownTypes) == 0 {
 		return s.checkTraversalResources(ctx, authorization, "tr-discover", resources, budget)
 	}
@@ -1115,7 +1272,7 @@ func (s *Service) authorizeDiscoveredDirect(
 			return nil, fmt.Errorf("authorized query discovery resource: %w", err)
 		}
 	}
-	partition := partitionDiscoveryByObjectType(allDiscovered, s.listObjectsThreshold)
+	partition := partitionDiscoveryByObjectType(allDiscovered, s.listObjectsThreshold, s.isListObjectsEligible)
 	if len(partition.pushdownTypes) == 0 {
 		return s.authorizeDiscoveredDirectBatchCheck(ctx, authorization, allDiscovered)
 	}

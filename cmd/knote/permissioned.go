@@ -30,7 +30,7 @@ const (
 	permissionedBackendHybrid    = "hybrid"
 	permissionedQueryCacheSize   = 64
 	permissionedRetrieverVersion = "permissioned-retriever-v1"
-	defaultOpenFGATimeout        = 3 * time.Second
+	defaultOpenFGATimeout        = 10 * time.Second
 )
 
 var permissionedRequestSequence atomic.Uint64
@@ -46,7 +46,7 @@ func optionalPermissionedTelemetryPath() (string, error) {
 func productionTraversalConfig() authorized.TraversalConfig {
 	return authorized.TraversalConfig{
 		Enabled:               true,
-		BatchCheckConcurrency: 4,
+		BatchCheckConcurrency: 2,
 		PredicateSources: []protocol.ClaimPredicateSourceKey{
 			protocol.ClaimPredicateDependsOn,
 			protocol.ClaimPredicateDerivedFrom,
@@ -60,7 +60,7 @@ func productionTraversalConfig() authorized.TraversalConfig {
 		},
 		Direction: protocol.TraversalOutbound,
 		Limits: protocol.TraversalLimits{
-			MaxDepth:            3,
+			MaxDepth:            2,
 			MaxFrontierWidth:    primitive.MaxPrimitiveItems,
 			MaxCandidatesPerHop: primitive.MaxPrimitiveItems,
 			MaxTotalResources:   10_000,

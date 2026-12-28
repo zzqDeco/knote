@@ -36,6 +36,8 @@ type MCPHandler struct {
 	scope         *ScopeManager
 	serverVersion string
 	metrics       *Metrics
+	errorLogMu    sync.Mutex
+	errorLog      io.Writer
 	documents     *authorized.DocumentManager
 	permissions   *authorized.PermissionManager
 	kbResolver    KBResolver
@@ -78,6 +80,49 @@ func (h *MCPHandler) SetMetrics(m *Metrics) {
 		return
 	}
 	h.metrics = m
+}
+
+// SetErrorLog attaches an optional io.Writer for strictly content-free JSON
+// operational warnings on genuine server-side backend/timeout failures.
+func (h *MCPHandler) SetErrorLog(w io.Writer) {
+	if h == nil {
+		return
+	}
+	h.errorLogMu.Lock()
+	h.errorLog = w
+	h.errorLogMu.Unlock()
+}
+
+func (h *MCPHandler) recordBackendFailure(tool, kb, reason string, d time.Duration) {
+	if h == nil || reason == "" {
+		return
+	}
+	h.metrics.RecordBackendError(tool, reason)
+	h.errorLogMu.Lock()
+	w := h.errorLog
+	if w != nil {
+		line, err := json.Marshal(struct {
+			TS         string `json:"ts"`
+			Level      string `json:"level"`
+			Event      string `json:"event"`
+			Tool       string `json:"tool"`
+			KB         string `json:"kb,omitempty"`
+			Reason     string `json:"reason"`
+			DurationMS int64  `json:"duration_ms"`
+		}{
+			TS:         time.Now().UTC().Format(time.RFC3339Nano),
+			Level:      "warn",
+			Event:      "mcp_backend_error",
+			Tool:       normalizeMetricTool(tool),
+			KB:         strings.TrimSpace(kb),
+			Reason:     normalizeMetricBackendErrorReason(reason),
+			DurationMS: d.Milliseconds(),
+		})
+		if err == nil {
+			_, _ = w.Write(append(line, '\n'))
+		}
+	}
+	h.errorLogMu.Unlock()
 }
 
 // SetDocumentManager attaches an optional online DocumentManager enabling
@@ -655,12 +700,25 @@ func (h *MCPHandler) callRetrieveEvidence(
 	args retrieveEvidenceArgs,
 	defaultKB string,
 ) mcpCallToolResult {
+	start := time.Now()
+	kbLabel := strings.TrimSpace(args.KB)
+	if kbLabel == "" {
+		kbLabel = strings.TrimSpace(defaultKB)
+	}
 	rt, err := h.resolveToolRuntime(ctx, args.KB, defaultKB)
 	if err != nil {
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
+	if kbLabel == "" && rt != nil {
+		kbLabel = rt.KBID
+	}
 	authCtx, rev, err := rt.Scope.BeginRequest(ctx, claims)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			h.recordBackendFailure("knote_retrieve_evidence", kbLabel, "timeout", time.Since(start))
+		} else if errors.Is(err, context.Canceled) {
+			h.recordBackendFailure("knote_retrieve_evidence", kbLabel, "canceled", time.Since(start))
+		}
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
 	res, err := rt.Service.RetrieveEvidence(ctx, protocol.QueryRequest{
@@ -670,9 +728,17 @@ func (h *MCPHandler) callRetrieveEvidence(
 		PathPrefix:    args.PathPrefix,
 	})
 	if err != nil {
+		if reason, isBackend := authorized.ClassifyQueryFailure(res, err); isBackend {
+			h.recordBackendFailure("knote_retrieve_evidence", kbLabel, reason, time.Since(start))
+		}
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
 	if err := rt.Scope.FinishRequest(ctx, rev, evidencePackageResourceIDs(res.Evidence, res.Paths)); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			h.recordBackendFailure("knote_retrieve_evidence", kbLabel, "timeout", time.Since(start))
+		} else if errors.Is(err, context.Canceled) {
+			h.recordBackendFailure("knote_retrieve_evidence", kbLabel, "canceled", time.Since(start))
+		}
 		return mcpToolError(authorized.ErrProtectedContentUnavailable.Error())
 	}
 	out := RetrieveEvidenceOutput{

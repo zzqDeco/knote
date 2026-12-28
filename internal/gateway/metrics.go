@@ -36,6 +36,11 @@ type mcpToolKey struct {
 	outcome string
 }
 
+type backendErrorKey struct {
+	tool   string
+	reason string
+}
+
 type adminActionKey struct {
 	action string
 	status string
@@ -97,6 +102,7 @@ type Metrics struct {
 	mcpRPCs          map[mcpRPCKey]uint64
 	mcpToolCalls     map[mcpToolKey]uint64
 	mcpToolDurations map[string]*latencyHistogram
+	backendErrors    map[backendErrorKey]uint64
 	adminActions     map[adminActionKey]uint64
 	blobGCRuns       map[blobGCKey]uint64
 	authorizedEvents map[authEventKey]uint64
@@ -124,6 +130,7 @@ func NewMetrics() *Metrics {
 		mcpRPCs:          make(map[mcpRPCKey]uint64),
 		mcpToolCalls:     make(map[mcpToolKey]uint64),
 		mcpToolDurations: make(map[string]*latencyHistogram),
+		backendErrors:    make(map[backendErrorKey]uint64),
 		adminActions:     make(map[adminActionKey]uint64),
 		blobGCRuns:       make(map[blobGCKey]uint64),
 		authorizedEvents: make(map[authEventKey]uint64),
@@ -213,6 +220,20 @@ func (m *Metrics) RecordMCPToolCall(tool, outcome string, d time.Duration) {
 		m.mcpToolDurations[normTool] = h
 	}
 	h.observe(d.Seconds())
+	m.mu.Unlock()
+}
+
+// RecordBackendError increments the closed-cardinality server-side backend
+// failure counter (timeouts, budget exhaustion, authz/store unavailability),
+// strictly excluding normal policy denials and empty-match outcomes.
+func (m *Metrics) RecordBackendError(tool, reason string) {
+	if m == nil {
+		return
+	}
+	normTool := normalizeMetricTool(tool)
+	normReason := normalizeMetricBackendErrorReason(reason)
+	m.mu.Lock()
+	m.backendErrors[backendErrorKey{tool: normTool, reason: normReason}]++
 	m.mu.Unlock()
 }
 
@@ -400,6 +421,21 @@ func (m *Metrics) WritePrometheus(w io.Writer, scope *ScopeStatus) error {
 	toolDurNames := sortedKeys(m.mcpToolDurations)
 	toolDurSnaps := snapshotHistograms(m.mcpToolDurations, toolDurNames)
 
+	backendErrKeys := make([]backendErrorKey, 0, len(m.backendErrors))
+	for k := range m.backendErrors {
+		backendErrKeys = append(backendErrKeys, k)
+	}
+	sort.Slice(backendErrKeys, func(i, j int) bool {
+		if backendErrKeys[i].tool != backendErrKeys[j].tool {
+			return backendErrKeys[i].tool < backendErrKeys[j].tool
+		}
+		return backendErrKeys[i].reason < backendErrKeys[j].reason
+	})
+	backendErrVals := make([]uint64, len(backendErrKeys))
+	for i, k := range backendErrKeys {
+		backendErrVals[i] = m.backendErrors[k]
+	}
+
 	adminKeys := make([]adminActionKey, 0, len(m.adminActions))
 	for k := range m.adminActions {
 		adminKeys = append(adminKeys, k)
@@ -495,6 +531,12 @@ func (m *Metrics) WritePrometheus(w io.Writer, scope *ScopeStatus) error {
 	buf.WriteString("# HELP knote_gateway_mcp_tool_duration_seconds MCP tool execution duration in seconds.\n")
 	buf.WriteString("# TYPE knote_gateway_mcp_tool_duration_seconds histogram\n")
 	writeHistogramFamily(&buf, "knote_gateway_mcp_tool_duration_seconds", "tool", toolDurNames, toolDurSnaps)
+
+	buf.WriteString("# HELP knote_gateway_backend_errors_total Total server-side backend/timeout failures during MCP tool execution (excludes normal policy denials and empty matches).\n")
+	buf.WriteString("# TYPE knote_gateway_backend_errors_total counter\n")
+	for i, k := range backendErrKeys {
+		fmt.Fprintf(&buf, "knote_gateway_backend_errors_total{tool=%q,reason=%q} %d\n", k.tool, k.reason, backendErrVals[i])
+	}
 
 	buf.WriteString("# HELP knote_gateway_admin_actions_total Total gateway admin API actions by action and status.\n")
 	buf.WriteString("# TYPE knote_gateway_admin_actions_total counter\n")
@@ -652,6 +694,15 @@ func normalizeMetricToolOutcome(outcome string) string {
 		return outcome
 	default:
 		return "tool_error"
+	}
+}
+
+func normalizeMetricBackendErrorReason(reason string) string {
+	switch reason {
+	case "timeout", "canceled", "budget_exceeded", "authz_unavailable", "unavailable":
+		return reason
+	default:
+		return "unavailable"
 	}
 }
 

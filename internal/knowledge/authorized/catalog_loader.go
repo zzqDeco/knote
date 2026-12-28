@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/zzqDeco/knote/internal/controlstore"
 	"github.com/zzqDeco/knote/internal/objectstore"
@@ -54,8 +55,9 @@ type CatalogEvidenceLoader struct {
 }
 
 var (
-	_ EvidenceLoader      = (*CatalogEvidenceLoader)(nil)
-	_ ResourcePathMatcher = (*CatalogEvidenceLoader)(nil)
+	_ EvidenceLoader        = (*CatalogEvidenceLoader)(nil)
+	_ ResourcePathMatcher   = (*CatalogEvidenceLoader)(nil)
+	_ SupportingChunkRanker = (*CatalogEvidenceLoader)(nil)
 )
 
 type catalogResourceBinding struct {
@@ -331,6 +333,168 @@ func (l *CatalogEvidenceLoader) FilterHandlesByPathPrefix(
 		}
 	}
 	return filtered, nil
+}
+
+// RankSupportingChunks orders candidate supporting chunk handles by lexical
+// relevance to query using only the in-memory catalog snapshot (zero blob I/O),
+// stably preserving the original handle order on ties or zero matches.
+func (l *CatalogEvidenceLoader) RankSupportingChunks(
+	ctx context.Context,
+	query string,
+	handles []protocol.ResourceHandle,
+) []protocol.ResourceHandle {
+	if l == nil || len(handles) <= 1 || strings.TrimSpace(query) == "" {
+		return handles
+	}
+	queryTerms := weightedSupportingQueryTerms(query)
+	if len(queryTerms) == 0 {
+		return handles
+	}
+	snap, err := l.syncSnapshot(ctx)
+	if err != nil {
+		return handles
+	}
+
+	type scoredChunk struct {
+		handle protocol.ResourceHandle
+		score  float64
+		orig   int
+	}
+	scored := make([]scoredChunk, len(handles))
+	anyPositive := false
+	for idx, h := range handles {
+		sc := scoredChunk{handle: h, orig: idx}
+		if binding, ok := snap.resources[h.ResourceID]; ok {
+			if doc, docOK := snap.docs[binding.docID]; docOK && binding.chunkOrdinal >= 0 && binding.chunkOrdinal < len(doc.Chunks) {
+				ch := doc.Chunks[binding.chunkOrdinal]
+				text := ch.Text
+				if ch.HeadingPath != "" {
+					text = ch.HeadingPath + "\n" + ch.Text
+				}
+				sc.score = scoreChunkTextForTerms(text, queryTerms)
+				if sc.score > 0 {
+					anyPositive = true
+				}
+			}
+		}
+		scored[idx] = sc
+	}
+	if !anyPositive {
+		return handles
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].orig < scored[j].orig
+	})
+	ranked := make([]protocol.ResourceHandle, len(scored))
+	for i, sc := range scored {
+		ranked[i] = sc.handle
+	}
+	return ranked
+}
+
+func weightedSupportingQueryTerms(query string) map[string]float64 {
+	raw := extractSupportingTokens(query)
+	if len(raw) == 0 {
+		return nil
+	}
+	hasMultiChar := false
+	for _, tok := range raw {
+		if !isSingleHanToken(tok) {
+			hasMultiChar = true
+			break
+		}
+	}
+	weights := make(map[string]float64, len(raw))
+	for _, tok := range raw {
+		w := 1.0
+		if hasMultiChar && isSingleHanToken(tok) {
+			w = 0.20
+		}
+		if w > weights[tok] {
+			weights[tok] = w
+		}
+	}
+	return weights
+}
+
+func scoreChunkTextForTerms(text string, queryTerms map[string]float64) float64 {
+	tokens := extractSupportingTokens(text)
+	if len(tokens) == 0 {
+		return 0
+	}
+	tf := make(map[string]int, len(queryTerms))
+	for _, tok := range tokens {
+		if _, wanted := queryTerms[tok]; wanted {
+			tf[tok]++
+		}
+	}
+	score := 0.0
+	for tok, count := range tf {
+		bonus := count - 1
+		if bonus > 5 {
+			bonus = 5
+		}
+		score += queryTerms[tok] * (1.0 + 0.1*float64(bonus))
+	}
+	return score
+}
+
+func extractSupportingTokens(text string) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	var (
+		tokens  []string
+		latin   []rune
+		prevHan rune
+		hasHan  bool
+	)
+	flushLatin := func() {
+		if len(latin) > 0 {
+			tokens = append(tokens, string(latin))
+			latin = latin[:0]
+		}
+	}
+	resetHan := func() {
+		prevHan = 0
+		hasHan = false
+	}
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			flushLatin()
+			tokens = append(tokens, string(r))
+			if hasHan {
+				tokens = append(tokens, string([]rune{prevHan, r}))
+			}
+			prevHan = r
+			hasHan = true
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			resetHan()
+			latin = append(latin, unicode.ToLower(r))
+		default:
+			flushLatin()
+			resetHan()
+		}
+	}
+	flushLatin()
+	return tokens
+}
+
+func isSingleHanToken(tok string) bool {
+	var count int
+	var only rune
+	for _, r := range tok {
+		count++
+		if count > 1 {
+			return false
+		}
+		only = r
+	}
+	return count == 1 && unicode.Is(unicode.Han, only)
 }
 
 // ResolveRevocationTargets expands source file paths or folder prefixes into

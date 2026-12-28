@@ -435,3 +435,183 @@ func TestCatalogEngineExpandTransitionScoresAndLimitBounding(t *testing.T) {
 		t.Fatalf("bounded Expand unexpectedly kept lowest-ranked cross-doc claim for extra-01")
 	}
 }
+
+func TestCatalogEngineCJKBigramGateOutOfDomainRejectionAndIndexDocDemotion(t *testing.T) {
+	ctx := context.Background()
+	cs := controlstore.NewMemoryStore()
+	scope := controlstore.Scope{TenantID: "tenant-cjk", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+	if _, err := cs.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewCatalogEngine(CatalogOptions{
+		Store:           cs,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upsert := func(path, body string) controlstore.MutationResult {
+		t.Helper()
+		res, err := cs.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+			Scope:         scope,
+			Path:          path,
+			RawMarkdown:   body,
+			ContentDigest: protocol.NewContentDigest(body),
+			UpdatedBy:     "alice",
+		})
+		if err != nil {
+			t.Fatalf("upsert %s: %v", path, err)
+		}
+		return res
+	}
+
+	// Substantive Chinese technical docs + a short README.md TOC indexing both titles!
+	coldStartRes := upsert("blog/cold-start-recsys.md",
+		"# 推荐系统冷启动方法综述\n\n"+
+			"在推荐系统中，当新用户或新物品缺少历史交互数据时，可以结合内容特征、元学习与图神经网络解决冷启动问题。"+
+			"本文系统对比了多任务召回、双塔模型与跨域迁移方法，并附有返回目录链接 [[README]]。\n")
+	agentRLRes := upsert("blog/agent-rl.md",
+		"# AgentRL 智能体强化学习训练架构\n\n"+
+			"在大语言模型工具调用场景中，通过多轮环境反馈和策略梯度优化提升自主规划能力。计算机系统层面使用异步采样提高吞吐。\n")
+	readmeRes := upsert("blog/README.md",
+		"# 博客文章目录与索引\n\n"+
+			"- [[cold-start-recsys|推荐系统冷启动方法综述]]\n"+
+			"- [[agent-rl|AgentRL 智能体强化学习训练架构]]\n")
+
+	auth := protocol.AuthorizationContext{
+		Version:              protocol.SecurityContractVersion,
+		TenantID:             scope.TenantID,
+		KnowledgeBaseID:      scope.KnowledgeBaseID,
+		PrincipalID:          "alice",
+		SessionID:            "sess-cjk",
+		RequestID:            "req-cjk-1",
+		AuthorizationModelID: "01GAHCE4YVKPQEKZQHT2R89MQV",
+		IdentityWatermark:    "id-cjk",
+		ACLWatermark:         readmeRes.Watermark.ACLWatermark(),
+		Consistency:          protocol.ConsistencyHigherConsistency,
+	}
+
+	disc, err := engine.Discover(ctx, primitive.DiscoverRequest{
+		Authorization: auth,
+		ResourceTypes: []protocol.ResourceType{protocol.ResourceEntity},
+		Limit:         primitive.MaxPrimitiveItems,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	allowedAuthzIDs := make(map[string]struct{}, len(disc.Resources))
+	for _, h := range disc.Resources {
+		allowedAuthzIDs[h.AuthorizationID] = struct{}{}
+	}
+
+	runBoth := func(query string) (primitive.RetrieveResult, primitive.PreAuthorizedRetrieveResult) {
+		t.Helper()
+		leg, err := engine.Retrieve(ctx, primitive.RetrieveRequest{
+			Authorization:    auth,
+			Query:            query,
+			AllowedResources: disc.Resources,
+			Limit:            10,
+		})
+		if err != nil {
+			t.Fatalf("Retrieve(%q): %v", query, err)
+		}
+		pre, err := engine.RetrievePreAuthorized(ctx, primitive.PreAuthorizedRetrieveRequest{
+			Authorization:   auth,
+			ResourceTypes:   []protocol.ResourceType{protocol.ResourceEntity},
+			AllowedAuthzIDs: allowedAuthzIDs,
+			Query:           query,
+			Limit:           10,
+		})
+		if err != nil {
+			t.Fatalf("RetrievePreAuthorized(%q): %v", query, err)
+		}
+		if len(leg.Candidates) != len(pre.Candidates) {
+			t.Fatalf("Retrieve vs RetrievePreAuthorized count mismatch for %q: %d vs %d", query, len(leg.Candidates), len(pre.Candidates))
+		}
+		for i := range leg.Candidates {
+			if leg.Candidates[i].Resource.ResourceID != pre.Candidates[i].Resource.ResourceID ||
+				math.Abs(leg.Candidates[i].Score-pre.Candidates[i].Score) > 1e-12 {
+				t.Fatalf("Retrieve vs RetrievePreAuthorized mismatch at %d for %q: %+v vs %+v",
+					i, query, leg.Candidates[i], pre.Candidates[i])
+			}
+		}
+		return leg, pre
+	}
+
+	// 1. Out-of-domain Chinese queries (single-char noise and incidental generic word) return 0 hits!
+	for _, ood := range []string{
+		"法式牛角可颂面包黄油起酥工艺",
+		"量子计算机超导量子比特表面码纠错",
+	} {
+		leg, _ := runBoth(ood)
+		if len(leg.Candidates) != 0 {
+			t.Fatalf("expected 0 candidates for out-of-domain query %q, got %+v", ood, leg.Candidates)
+		}
+	}
+
+	// 2. Substantive Chinese topic/paraphrase queries rank the substantive article ABOVE blog/README.md!
+	for _, q := range []string{
+		"推荐系统冷启动方法综述",
+		"没有历史交互数据时如何解决新用户或新物品冷启动问题",
+	} {
+		leg, _ := runBoth(q)
+		if len(leg.Candidates) == 0 {
+			t.Fatalf("expected hits for %q, got 0", q)
+		}
+		topID := leg.Candidates[0].Resource.ResourceID
+		if topID != coldStartRes.Document.DocEntityID && topID != coldStartRes.Document.Chunks[0].StatementEntityID {
+			t.Fatalf("query %q top candidate = %s (readmeDoc=%s readmeStmt=%s), want cold-start article first",
+				q, topID, readmeRes.Document.DocEntityID, readmeRes.Document.Chunks[0].StatementEntityID)
+		}
+	}
+
+	// 3. Explicit TOC / directory query ("目录 README") still ranks blog/README.md first!
+	tocRes, _ := runBoth("博客目录索引 README")
+	if len(tocRes.Candidates) == 0 {
+		t.Fatalf("expected hits for directory query")
+	}
+	tocTop := tocRes.Candidates[0].Resource.ResourceID
+	if tocTop != readmeRes.Document.DocEntityID && tocTop != readmeRes.Document.Chunks[0].StatementEntityID {
+		t.Fatalf("explicit directory query top = %s, want blog/README.md entity", tocTop)
+	}
+
+	// 4. Cross-doc link pointing into README.md uses damped transition score (0.40, not 0.85).
+	handleByID := make(map[protocol.ResourceID]protocol.ResourceHandle, len(disc.Resources))
+	for _, h := range disc.Resources {
+		handleByID[h.ResourceID] = h
+	}
+	stmtColdStart := handleByID[coldStartRes.Document.Chunks[0].StatementEntityID]
+	op, err := protocol.CompileGraphQuery(protocol.GraphQuery{
+		Version:           protocol.GraphQueryContractVersion,
+		Operation:         protocol.GraphOperationTraverseClaims,
+		ProjectionVersion: stmtColdStart.Versions.Projection,
+		IdentityVersion:   protocol.GraphBindingContractVersion,
+		StartResourceIDs:  []protocol.ResourceID{stmtColdStart.ResourceID},
+		PredicateSources:  []protocol.ClaimPredicateSourceKey{protocol.ClaimPredicateRelatedTo},
+		ResourceKinds:     []protocol.GraphResourceKind{protocol.GraphResourceClaim, protocol.GraphResourceEntity},
+		Direction:         protocol.TraversalOutbound,
+		Limits: protocol.TraversalLimits{
+			MaxDepth: 2, MaxFrontierWidth: 16, MaxCandidatesPerHop: 16,
+			MaxTotalResources: 64, MaxBatchChecks: 32, MaxWallClockMillis: 5_000,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := engine.Expand(ctx, primitive.ExpandRequest{
+		Authorization: auth,
+		Operation:     op,
+		Phase:         primitive.ExpandPhaseEntityToClaim,
+		Frontier:      []primitive.CandidateHandle{{Resource: stmtColdStart, Score: 0.90}},
+		Limit:         primitive.MaxPrimitiveItems,
+	})
+	if err != nil || len(exp.Candidates) != 1 {
+		t.Fatalf("Expand to README cross-claim: (%+v, %v)", exp, err)
+	}
+	if math.Abs(exp.Candidates[0].Score-crossDocIndexClaimTransitionScore) > 1e-9 {
+		t.Fatalf("README cross-claim transition score = %v, want %v", exp.Candidates[0].Score, crossDocIndexClaimTransitionScore)
+	}
+	_ = agentRLRes
+}

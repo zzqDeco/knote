@@ -2,6 +2,7 @@ package authorized_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1047,5 +1048,264 @@ func TestCatalogEvidenceLoaderIncrementalCoWParity(t *testing.T) {
 	}
 	if len(incItems) != 1 || len(freshItems) != 1 || incItems[0].Content != freshItems[0].Content {
 		t.Fatalf("loaded content mismatch: inc=%+v fresh=%+v", incItems, freshItems)
+	}
+}
+
+type claimListObjectsSpyAuthz struct {
+	delegate        *authz.LocalAuthorizer
+	claimListCalls  int
+	entityListCalls int
+	batchCheckCalls int
+}
+
+func (s *claimListObjectsSpyAuthz) BatchCheck(ctx context.Context, req authz.BatchCheckRequest) ([]authz.Decision, error) {
+	s.batchCheckCalls++
+	return s.delegate.BatchCheck(ctx, req)
+}
+
+func (s *claimListObjectsSpyAuthz) ListObjects(ctx context.Context, req authz.ListObjectsRequest) (authz.ListObjectsResult, error) {
+	switch req.Type {
+	case authz.TypeClaim:
+		s.claimListCalls++
+	case authz.TypeEntity:
+		s.entityListCalls++
+	}
+	return s.delegate.ListObjects(ctx, req)
+}
+
+func TestRetrieveEvidenceCompactsMultiChunkDocEntityAndRanksRelevantChunks(t *testing.T) {
+	ctx := context.Background()
+	const (
+		storeID = "01GAHCE4YVKPQEKZQHT2R89MQS"
+		modelID = "01GAHCE4YVKPQEKZQHT2R89MQV"
+	)
+	scope := controlstore.Scope{TenantID: "tenant-compact", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+	objects, err := objectstore.NewLocalStore(objectstore.LocalConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := controlstore.NewMemoryStore()
+	defer control.Close()
+	fga, err := authz.NewLocalAuthorizer(modelID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	orgObj := authz.TypeOrganization + ":" + scope.OrganizationID
+	kbObj := authz.TypeKnowledgeBase + ":" + scope.KnowledgeBaseID
+	if _, _, err := control.ApplyACLMutation(ctx, controlstore.ACLMutationRequest{
+		Scope: scope,
+		Actor: "bootstrap",
+		Writes: []controlstore.ACLGrant{
+			{ObjectRef: orgObj, Relation: authz.RelationAdmin, SubjectRef: "user:root"},
+			{ObjectRef: orgObj, Relation: authz.RelationMember, SubjectRef: "user:alice"},
+			{ObjectRef: kbObj, Relation: authz.RelationViewer, SubjectRef: "user:alice"},
+		},
+		PreventEmptyOrgAdmin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	buildLongDoc := func(title, targetToken, linkTarget string) string {
+		var sb strings.Builder
+		sb.WriteString("# " + title + "\n\n")
+		for i := 1; i <= 40; i++ {
+			sb.WriteString(fmt.Sprintf("## Section %02d\n\n", i))
+			if i == 35 {
+				sb.WriteString(fmt.Sprintf("Deep section thirty-five explains %s in full detail", targetToken))
+				if linkTarget != "" {
+					sb.WriteString(" and references [[" + linkTarget + "]]")
+				}
+				sb.WriteString(".\n\n")
+			} else {
+				sb.WriteString(fmt.Sprintf("General architectural paragraph %02d for %s.\n\n", i, title))
+			}
+		}
+		return sb.String()
+	}
+
+	putDoc := func(path, body string) {
+		t.Helper()
+		info, err := objectstore.PutBytes(ctx, objects, objectstore.NamespaceBlobs, []byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+			Scope:         scope,
+			Path:          path,
+			RawMarkdown:   body,
+			ContentDigest: info.Digest,
+			UpdatedBy:     "alice",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			n, err := controlstore.DrainFGAOutbox(ctx, control, storeID, modelID, fga, 256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+
+	putDoc("eng/doc-a.md", buildLongDoc("Doc Alpha", "COMPACT_NEEDLE_771", "doc-b"))
+	putDoc("eng/doc-b.md", buildLongDoc("Doc Beta", "COMPACT_NEEDLE_771", "doc-c"))
+	putDoc("eng/doc-c.md", buildLongDoc("Doc Gamma", "COMPACT_NEEDLE_771", ""))
+
+	engine, err := hybrid.NewCatalogEngine(hybrid.CatalogOptions{
+		Store: control, TenantID: scope.TenantID, KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader, err := authorized.NewCatalogEvidenceLoader(authorized.CatalogEvidenceLoaderOptions{
+		Control: control, Objects: objects, TenantID: scope.TenantID, KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := authorized.NewQueryCache(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &claimListObjectsSpyAuthz{delegate: fga}
+	svc, err := authorized.New(authorized.Options{
+		Backend:                       engine,
+		Authorizer:                    spy,
+		Loader:                        loader,
+		Cache:                         cache,
+		RetrieverVersion:              "compact-v1",
+		RetrieveLimit:                 12,
+		EvidenceLimit:                 5,
+		DisableClaimListObjects:       true,
+		TraversalListObjectsThreshold: 1, // Force pushdown attempt on all eligible types; claim must still stay off ListObjects!
+		Traversal: authorized.TraversalConfig{
+			Enabled:               true,
+			BatchCheckConcurrency: 2,
+			PredicateSources: []protocol.ClaimPredicateSourceKey{
+				protocol.ClaimPredicatePartOf,
+				protocol.ClaimPredicateRelatedTo,
+			},
+			ResourceKinds: []protocol.GraphResourceKind{
+				protocol.GraphResourceClaim,
+				protocol.GraphResourceEntity,
+			},
+			Direction: protocol.TraversalOutbound,
+			Limits: protocol.TraversalLimits{
+				MaxDepth: 2, MaxFrontierWidth: 32, MaxCandidatesPerHop: 32,
+				MaxTotalResources: 10_000, MaxBatchChecks: 512, MaxWallClockMillis: 15_000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sc, err := loader.CurrentAuthorizationScope(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authFor := func(reqID string) protocol.AuthorizationContext {
+		return protocol.AuthorizationContext{
+			Version:              protocol.SecurityContractVersion,
+			TenantID:             sc.TenantID,
+			KnowledgeBaseID:      sc.KnowledgeBaseID,
+			PrincipalID:          "alice",
+			SessionID:            "sess-compact",
+			RequestID:            reqID,
+			AuthorizationModelID: modelID,
+			IdentityWatermark:    "wm-alice",
+			ACLWatermark:         sc.ACLWatermark,
+			Consistency:          protocol.ConsistencyHigherConsistency,
+		}
+	}
+
+	// 1. Fresh retrieval compacts 40-chunk DocEntity supports and decisions dramatically.
+	res, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor("req-compact-1"),
+		Question:      "COMPACT_NEEDLE_771",
+		TopK:          3,
+	})
+	if err != nil {
+		t.Fatalf("RetrieveEvidence: %v", err)
+	}
+	if err := res.Evidence.ValidateFor(authFor("req-compact-1")); err != nil {
+		t.Fatalf("ValidateFor compacted package: %v", err)
+	}
+	if spy.claimListCalls != 0 {
+		t.Fatalf("DisableClaimListObjects=true made %d ListObjects(claim) calls, want 0", spy.claimListCalls)
+	}
+	if res.Traversal == nil || res.Traversal.BatchCheckCount == 0 {
+		t.Fatalf("expected non-zero BatchCheckCount in TraversalReport, got %+v", res.Traversal)
+	}
+	for _, item := range res.Evidence.Items {
+		if len(item.Supports) > 4 {
+			t.Fatalf("expected compacted item.Supports <= 4 (not 40 chunks), got %d on %s", len(item.Supports), item.Metadata.SourcePath)
+		}
+	}
+	if len(res.Evidence.Decisions) > 30 {
+		t.Fatalf("expected compacted Decisions <= 30 (not 120+ unreferenced chunks), got %d", len(res.Evidence.Decisions))
+	}
+	encodedPkg, err := json.Marshal(res.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encodedPkg) > 64*1024 {
+		t.Fatalf("compacted EvidencePackage size = %d bytes, expected <= 64 KB", len(encodedPkg))
+	}
+	sawNeedleChunk := false
+	for _, sup := range res.Evidence.SupportingEvidence {
+		if strings.Contains(sup.Content, "COMPACT_NEEDLE_771") && strings.Contains(sup.Metadata.HeadingPath, "Section 35") {
+			sawNeedleChunk = true
+			break
+		}
+	}
+	if !sawNeedleChunk {
+		t.Fatalf("expected Section 35 needle chunk in SupportingEvidence, got %+v", res.Evidence.SupportingEvidence)
+	}
+
+	// 2. Warm QueryCache hit and OpenCitation both pass on the compacted EvidencePackage.
+	resWarm, err := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor("req-compact-2"),
+		Question:      "COMPACT_NEEDLE_771",
+		TopK:          3,
+	})
+	if err != nil {
+		t.Fatalf("warm cached RetrieveEvidence: %v", err)
+	}
+	if len(resWarm.Evidence.Items) != len(res.Evidence.Items) || len(resWarm.Evidence.Decisions) != len(res.Evidence.Decisions) {
+		t.Fatalf("warm cache diverged: fresh=(%d,%d) warm=(%d,%d)",
+			len(res.Evidence.Items), len(res.Evidence.Decisions),
+			len(resWarm.Evidence.Items), len(resWarm.Evidence.Decisions))
+	}
+	if _, err := svc.OpenCitation(ctx, authFor("req-compact-cite-item"), res.Evidence, res.Evidence.Items[0].Citation.Handle); err != nil {
+		t.Fatalf("OpenCitation(item) on compacted package: %v", err)
+	}
+	if _, err := svc.OpenCitation(ctx, authFor("req-compact-cite-sup"), res.Evidence, res.Evidence.SupportingEvidence[0].Citation.Handle); err != nil {
+		t.Fatalf("OpenCitation(supporting) on compacted package: %v", err)
+	}
+
+	// 3. ClassifyQueryFailure distinguishes normal empty/denied vs backend timeout/unavailable.
+	_, noEvErr := svc.RetrieveEvidence(ctx, protocol.QueryRequest{
+		Authorization: authFor("req-compact-miss"),
+		Question:      "ZZZABSENTNEEDLE9999",
+	})
+	if noEvErr == nil {
+		t.Fatalf("expected error for absent token query, got nil")
+	}
+	if reason, isBackend := authorized.ClassifyQueryFailure(authorized.EvidenceResult{}, noEvErr); isBackend || reason != "" {
+		t.Fatalf("ClassifyQueryFailure(noEvidence) = (%q, %v), want (\"\", false)", reason, isBackend)
+	}
+	if reason, isBackend := authorized.ClassifyQueryFailure(authorized.EvidenceResult{}, context.DeadlineExceeded); !isBackend || reason != "timeout" {
+		t.Fatalf("ClassifyQueryFailure(DeadlineExceeded) = (%q, %v), want (\"timeout\", true)", reason, isBackend)
+	}
+	if reason, isBackend := authorized.ClassifyQueryFailure(authorized.EvidenceResult{
+		Traversal: &authorized.TraversalReport{BatchCheckFailureCount: 1},
+	}, noEvErr); !isBackend || reason != "authz_unavailable" {
+		t.Fatalf("ClassifyQueryFailure(BatchCheckFailureCount>0) = (%q, %v), want (\"authz_unavailable\", true)", reason, isBackend)
 	}
 }

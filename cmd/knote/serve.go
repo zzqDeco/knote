@@ -606,6 +606,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	if gatewayMetrics != nil {
 		mcpHandler.SetMetrics(gatewayMetrics)
 	}
+	mcpHandler.SetErrorLog(os.Stderr)
 	mcpHandler.SetDocumentManager(defaultRT.Documents, opts.ReadOnly)
 	mcpHandler.SetPermissionManager(defaultRT.Permissions, opts.ReadOnly)
 	mcpHandler.SetKBResolver(kbMgr)
@@ -655,6 +656,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		DistributedLimiter:    distributedLimiter,
 		MaxConcurrentRequests: opts.MaxConcurrent,
 		AdminAuditWriter:      adminAuditWriter,
+		ErrorLog:              os.Stderr,
 		Metrics:               gatewayMetrics,
 		DisableMetrics:        opts.DisableMetrics,
 		MetricsToken:          metricsToken,
