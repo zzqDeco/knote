@@ -244,9 +244,8 @@ func (e *CatalogEngine) scoreAllowedResources(
 		return nil, nil
 	}
 
-	// 1. Built-in pure-Go BM25F (+ document corroboration + optional vector RRF).
-	bm25Scores := scoreScopedBM25(query, allowedIDs, snap.tokenized, snap.postings)
-	bm25Scores = applyDocumentCorroboration(allowedIDs, snap.baseResources, bm25Scores)
+	// 1. Built-in pure-Go 4-stage BM25F+ (+ optional vector RRF).
+	bm25Scores := scoreScopedBM25(query, allowedIDs, snap.tokenized, snap.postings, snap.baseResources, snap.textByID)
 	builtinScores := bm25Scores
 
 	if e.vectorScorer != nil {
@@ -273,9 +272,9 @@ func (e *CatalogEngine) scoreAllowedResources(
 			if e.recallOpts == nil {
 				return nil, fmt.Errorf("%w: vector scoring failed", primitive.ErrPrimitiveUnavailable)
 			}
-			// When a recall plugin is active, degrade built-in baseline to pure BM25F.
+			// When a recall plugin is active, degrade built-in baseline to pure BM25F+.
 		} else if len(vectorScores) > 0 {
-			builtinScores = FuseRRF(bm25Scores, vectorScores, allowedIDs)
+			builtinScores = applyPerDocCrowding(allowedIDs, snap.baseResources, FuseRRF(bm25Scores, vectorScores, allowedIDs), postFusionDocCrowdingDecay)
 		}
 	}
 
@@ -415,6 +414,7 @@ func (e *CatalogEngine) scoreAllowedResources(
 	default:
 		finalScores = pluginScores
 	}
+	finalScores = applyPerDocCrowding(allowedIDs, snap.baseResources, finalScores, postFusionDocCrowdingDecay)
 	return applySourceStructureAdjustments(query, allowedIDs, snap.baseResources, finalScores), nil
 }
 

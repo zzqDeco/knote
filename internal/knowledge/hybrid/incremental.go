@@ -454,99 +454,6 @@ func queryTargetsIndexDocument(query string) bool {
 	return false
 }
 
-func applyDocumentCorroboration(
-	allowedIDs []protocol.ResourceID,
-	baseResources map[protocol.ResourceID]baseResourceEntry,
-	scores map[protocol.ResourceID]float64,
-) map[protocol.ResourceID]float64 {
-	if len(scores) < 2 {
-		return scores
-	}
-	type docUnitScore struct {
-		id    protocol.ResourceID
-		score float64
-	}
-	type docUnitKey struct {
-		docID protocol.ResourceID
-		rtype protocol.ResourceType
-	}
-	unitsByDoc := make(map[docUnitKey][]docUnitScore)
-	docContainerIDs := make(map[protocol.ResourceID][]protocol.ResourceID)
-	for _, id := range allowedIDs {
-		sc := scores[id]
-		if sc <= 0 {
-			continue
-		}
-		base, ok := baseResources[id]
-		if !ok || base.DocID == "" {
-			continue
-		}
-		if base.Type == protocol.ResourceDocument || base.IsDocEntity {
-			docContainerIDs[base.DocID] = append(docContainerIDs[base.DocID], id)
-			continue
-		}
-		if base.Type == protocol.ResourceChunk || base.Type == protocol.ResourceEntity {
-			k := docUnitKey{docID: base.DocID, rtype: base.Type}
-			unitsByDoc[k] = append(unitsByDoc[k], docUnitScore{id: id, score: sc})
-		}
-	}
-
-	var adjusted map[protocol.ResourceID]float64
-	ensureAdjusted := func() map[protocol.ResourceID]float64 {
-		if adjusted == nil {
-			adjusted = make(map[protocol.ResourceID]float64, len(scores))
-			for k, v := range scores {
-				adjusted[k] = v
-			}
-		}
-		return adjusted
-	}
-
-	docBonus := make(map[protocol.ResourceID]float64)
-	for k, units := range unitsByDoc {
-		if len(units) < 2 {
-			continue
-		}
-		sort.Slice(units, func(i, j int) bool {
-			if units[i].score != units[j].score {
-				return units[i].score > units[j].score
-			}
-			return units[i].id < units[j].id
-		})
-		bonus := 0.08 * units[1].score
-		if len(units) >= 3 {
-			bonus += 0.04 * units[2].score
-		}
-		if bonus <= 0 {
-			continue
-		}
-		out := ensureAdjusted()
-		boosted := units[0].score + bonus
-		if boosted > 1.0 {
-			boosted = 1.0
-		}
-		out[units[0].id] = boosted
-		if bonus > docBonus[k.docID] {
-			docBonus[k.docID] = bonus
-		}
-	}
-	if adjusted == nil {
-		return scores
-	}
-	for docID, bonus := range docBonus {
-		for _, containerID := range docContainerIDs[docID] {
-			if prev := adjusted[containerID]; prev > 0 {
-				boosted := prev + bonus
-				if boosted > 1.0 {
-					boosted = 1.0
-				}
-				adjusted[containerID] = boosted
-			}
-		}
-	}
-	return adjusted
-}
-
 func applySourceStructureAdjustments(
 	query string,
 	allowedIDs []protocol.ResourceID,
@@ -993,7 +900,7 @@ func indexDocumentIntoSnapshotWithCoW(
 	}
 	slugText := extractSourceSlugText(doc.SourceKey)
 
-	addRes := func(base baseResourceEntry, rawText string, fields ...fieldText) {
+	addRes := func(base baseResourceEntry, rawText string, fields ...fieldInput) {
 		base.DocID = doc.DocID
 		base.SourceKey = doc.SourceKey
 		base.Title = docTitle
@@ -1004,7 +911,7 @@ func indexDocumentIntoSnapshotWithCoW(
 		}
 		var tok tokenizedDoc
 		if len(fields) > 0 {
-			tok = tokenizeWeightedFields(fields...)
+			tok = tokenizeFields(fields...)
 		} else if rawText != "" {
 			tok = tokenizeText(rawText)
 		}
@@ -1028,7 +935,7 @@ func indexDocumentIntoSnapshotWithCoW(
 		ContentDigest:           doc.ContentDigest,
 		SourceVersion:           srcVer,
 		ContentVersion:          docContentVer,
-	}, docTitle, fieldText{text: docTitle, weight: 3}, fieldText{text: slugText, weight: 2})
+	}, docTitle, fieldInput{field: fieldTitle, text: docTitle}, fieldInput{field: fieldSlug, text: slugText})
 
 	// 2. Document entity handle.
 	docTitleDigest := protocol.NewContentDigest(docTitle)
@@ -1043,17 +950,17 @@ func indexDocumentIntoSnapshotWithCoW(
 		ContentDigest:           docTitleDigest,
 		SourceVersion:           srcVer,
 		ContentVersion:          contentVersionOf(docTitleDigest),
-	}, docTitle, fieldText{text: docTitle, weight: 3}, fieldText{text: slugText, weight: 2})
+	}, docTitle, fieldInput{field: fieldTitle, text: docTitle}, fieldInput{field: fieldSlug, text: slugText})
 
 	// 3. Chunks, Statement entities, and part_of claims.
 	for _, ch := range doc.Chunks {
 		chVer := contentVersionOf(ch.ChunkDigest)
-		chunkFields := []fieldText{
-			{text: ch.Text, weight: 1},
-			{text: ch.HeadingPath, weight: 2},
+		chunkFields := []fieldInput{
+			{field: fieldBody, text: ch.Text},
+			{field: fieldHeading, text: ch.HeadingPath},
 		}
 		if ch.Ordinal == 0 && slugText != "" {
-			chunkFields = append(chunkFields, fieldText{text: slugText, weight: 1})
+			chunkFields = append(chunkFields, fieldInput{field: fieldSlug, text: slugText})
 		}
 		addRes(baseResourceEntry{
 			ResourceID:              ch.ChunkID,

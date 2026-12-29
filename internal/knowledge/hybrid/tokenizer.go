@@ -1,14 +1,28 @@
 package hybrid
 
 import (
+	"math"
 	"path"
 	"strings"
 	"unicode"
 )
 
+type fieldID uint8
+
+const (
+	fieldTitle   fieldID = 0
+	fieldSlug    fieldID = 1
+	fieldHeading fieldID = 2
+	fieldBody    fieldID = 3
+	numBM25Fields        = 4
+)
+
+type fieldTF [numBM25Fields]uint16
+
 type tokenizedDoc struct {
-	tf     map[string]int
-	length int
+	tf       map[string]fieldTF
+	fieldLen [numBM25Fields]int
+	totalLen int
 }
 
 type queryTerm struct {
@@ -16,34 +30,46 @@ type queryTerm struct {
 	isSubToken bool
 }
 
-type fieldText struct {
-	text   string
-	weight int
+type fieldInput struct {
+	field fieldID
+	text  string
 }
 
 func tokenizeText(text string) tokenizedDoc {
-	return tokenizeWeightedFields(fieldText{text: text, weight: 1})
+	return tokenizeFields(fieldInput{field: fieldBody, text: text})
 }
 
-func tokenizeWeightedFields(fields ...fieldText) tokenizedDoc {
-	tf := make(map[string]int)
-	primaryLen := 0
-	for _, field := range fields {
-		if field.weight <= 0 || strings.TrimSpace(field.text) == "" {
+func tokenizeFields(inputs ...fieldInput) tokenizedDoc {
+	tf := make(map[string]fieldTF)
+	var (
+		fieldLen [numBM25Fields]int
+		totalLen int
+	)
+	for _, in := range inputs {
+		if in.field >= numBM25Fields || strings.TrimSpace(in.text) == "" {
 			continue
 		}
-		terms := extractStructuredTokens(field.text)
+		terms := extractStructuredTokens(in.text)
 		for _, qt := range terms {
-			tf[qt.term] += field.weight
+			entry := tf[qt.term]
+			if entry[in.field] < math.MaxUint16 {
+				entry[in.field]++
+			}
+			tf[qt.term] = entry
 			if !qt.isSubToken {
-				primaryLen++
+				fieldLen[in.field]++
+				totalLen++
 			}
 		}
 	}
-	if primaryLen == 0 && len(tf) > 0 {
-		primaryLen = len(tf)
+	if totalLen == 0 && len(tf) > 0 {
+		totalLen = len(tf)
 	}
-	return tokenizedDoc{tf: tf, length: primaryLen}
+	return tokenizedDoc{
+		tf:       tf,
+		fieldLen: fieldLen,
+		totalLen: totalLen,
+	}
 }
 
 func extractSourceSlugText(sourceKey string) string {

@@ -149,12 +149,15 @@ func TestBM25FConversationalCJKCamelCaseSlugAndCorroboration(t *testing.T) {
 		t.Fatalf("conversational query top = %s, want cold-start doc", topID)
 	}
 
-	// B. Out-of-domain queries & pure stop-phrase queries MUST return 0 candidates.
+	// B. Out-of-domain queries (Chinese & English) & pure stop-phrase queries MUST return 0 candidates.
 	for _, ood := range []string{
 		"法式牛角可颂面包黄油起酥工艺",
 		"法式牛角可颂面包黄油起酥烘焙温度与发酵时间",
 		"量子计算机超导量子比特表面码纠错阈值",
 		"是如何做的",
+		"how to bake french croissants with butter",
+		"how to bake french croissants with temperature threshold",
+		"how to do it with this and that",
 	} {
 		if hits := runBoth(ood); len(hits) != 0 {
 			t.Fatalf("expected 0 hits for out-of-domain/stop query %q, got %+v", ood, hits)
@@ -194,6 +197,154 @@ func TestBM25FConversationalCJKCamelCaseSlugAndCorroboration(t *testing.T) {
 	}
 	if !deepIDs[rlHits[0].Resource.ResourceID] {
 		t.Fatalf("expected 3-section deep-rl.md to rank Top-1 via corroboration, got %s", rlHits[0].Resource.ResourceID)
+	}
+}
+
+func TestSearchKernelDocIDFAnchorSoftANDNoClampTieAndCrowdingDiversity(t *testing.T) {
+	ctx := context.Background()
+	cs := controlstore.NewMemoryStore()
+	scope := controlstore.Scope{TenantID: "tenant-kernel", KnowledgeBaseID: "KnoteKB", OrganizationID: "acme"}
+	if _, err := cs.EnsureKnowledgeBase(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewCatalogEngine(CatalogOptions{
+		Store:           cs,
+		TenantID:        scope.TenantID,
+		KnowledgeBaseID: scope.KnowledgeBaseID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upsert := func(p, body string) controlstore.MutationResult {
+		t.Helper()
+		res, err := cs.UpsertDocument(ctx, controlstore.UpsertDocumentRequest{
+			Scope:         scope,
+			Path:          p,
+			RawMarkdown:   body,
+			ContentDigest: protocol.NewContentDigest(body),
+			UpdatedBy:     "alice",
+		})
+		if err != nil {
+			t.Fatalf("upsert %s: %v", p, err)
+		}
+		return res
+	}
+
+	// Build a 25-chunk CompoNeRF paper (repeating CompoNeRF across 20 chunks — previously
+	// self-diluted under chunk-DF!) vs a 10-chunk CasLayout paper repeating "多物体 3D 场景生成"
+	// across 6 chunks (plus 6 other background papers so allowedDocCount >= 8 for Doc-IDF).
+	var compoBuf strings.Builder
+	compoBuf.WriteString("# CompoNeRF 论文精读：文本引导多物体组合 NeRF 与 3D 布局\n\n")
+	for i := 1; i <= 20; i++ {
+		compoBuf.WriteString("## CompoNeRF 章节 " + string(rune('A'+(i-1)%20)) + "\n\n")
+		compoBuf.WriteString("CompoNeRF 采用局部神经辐射场实现可控的多物体 3D 场景生成与布局编辑，how to render with temperature threshold.\n\n")
+	}
+	compoRes := upsert("papers/componerf.md", compoBuf.String())
+
+	var casBuf strings.Builder
+	casBuf.WriteString("# CasLayout 论文精读：级联 3D 布局扩散与室内场景生成\n\n")
+	for i := 1; i <= 8; i++ {
+		casBuf.WriteString("## 场景生成模块 " + string(rune('A'+(i-1)%8)) + "\n\n")
+		casBuf.WriteString("多物体 3D 场景生成在室内 3D 场景生成中采用级联扩散模型优化多物体 3D 场景生成布局。\n\n")
+	}
+	upsert("papers/caslayout.md", casBuf.String())
+
+	// 3 multi-chunk RL articles to test Per-Document Crowding Diversity in Top-3.
+	var rlDocIDs = make(map[protocol.ResourceID]bool)
+	for _, spec := range []struct{ path, title, body string }{
+		{"blog/rl-agent-1.md", "AgentRL 全异步强化学习训练", "## 异步 Rollout\n\n强化学习 Agent 训练架构。\n\n## 策略更新\n\n强化学习 Agent 训练吞吐优化。\n\n## 奖励建模\n\n强化学习 Agent 训练稳定性。\n"},
+		{"blog/rl-agent-2.md", "长期收益强化学习与 Agentic RL", "## 时间信用分配\n\n强化学习 Agent 训练中的长周期奖励。\n\n## 工具调用\n\n强化学习 Agent 训练轨迹评估。\n"},
+		{"blog/rl-agent-3.md", "LLM Agent 强化学习微调实践", "## 环境交互\n\n强化学习 Agent 训练环境搭建。\n\n## 采样优化\n\n强化学习 Agent 训练策略梯度。\n"},
+	} {
+		r := upsert(spec.path, "# "+spec.title+"\n\n"+spec.body)
+		rlDocIDs[r.Document.DocID] = true
+	}
+
+	// 3 additional domain docs to establish realistic corpus Doc-IDF.
+	upsert("blog/vespa.md", "# Vespa 向量检索与混合排序\n\nVespa 支持 BM25 与 HNSW 混合排序。\n")
+	upsert("blog/hstu.md", "# Generative Recommenders HSTU\n\nHSTU 序列推荐模型架构。\n")
+	lastRes := upsert("blog/youtube-dnn.md", "# YouTube DNN 推荐系统\n\n双阶段召回排序与候选生成。\n")
+
+	auth := testRecallAuth(scope, lastRes.Watermark)
+	disc, err := engine.Discover(ctx, primitive.DiscoverRequest{
+		Authorization: auth,
+		ResourceTypes: []protocol.ResourceType{protocol.ResourceEntity},
+		Limit:         primitive.MaxPrimitiveItems,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	allowedAuthz := make(map[string]struct{}, len(disc.Resources))
+	for _, h := range disc.Resources {
+		allowedAuthz[h.AuthorizationID] = struct{}{}
+	}
+
+	// 1. Anchor Soft-AND + Doc-IDF + unbounded raw corroboration:
+	//    "CompoNeRF 多物体 3D 场景生成" MUST rank CompoNeRF Top-1 strictly above CasLayout (no 1.0 tie!).
+	compoHits, err := engine.RetrievePreAuthorized(ctx, primitive.PreAuthorizedRetrieveRequest{
+		Authorization:   auth,
+		ResourceTypes:   []protocol.ResourceType{protocol.ResourceEntity},
+		AllowedAuthzIDs: allowedAuthz,
+		Query:           "CompoNeRF 多物体 3D 场景生成",
+		Limit:           5,
+	})
+	if err != nil || len(compoHits.Candidates) < 2 {
+		t.Fatalf("CompoNeRF query: (%+v, %v)", compoHits, err)
+	}
+	compoEnts := map[protocol.ResourceID]bool{compoRes.Document.DocEntityID: true}
+	for _, ch := range compoRes.Document.Chunks {
+		compoEnts[ch.StatementEntityID] = true
+	}
+	if !compoEnts[compoHits.Candidates[0].Resource.ResourceID] {
+		t.Fatalf("expected CompoNeRF Top-1 on \"CompoNeRF 多物体 3D 场景生成\", got %+v", compoHits.Candidates)
+	}
+	if compoHits.Candidates[0].Score >= 1.0 {
+		t.Fatalf("expected strictly monotonic score < 1.0 (no ceiling tie), got %v", compoHits.Candidates[0].Score)
+	}
+
+	// 2. Per-Document Crowding Diversity: Top-3 on "强化学习 Agent 训练" must cover 3 distinct RL documents!
+	rlHits, err := engine.RetrievePreAuthorized(ctx, primitive.PreAuthorizedRetrieveRequest{
+		Authorization:   auth,
+		ResourceTypes:   []protocol.ResourceType{protocol.ResourceEntity},
+		AllowedAuthzIDs: allowedAuthz,
+		Query:           "强化学习 Agent 训练",
+		Limit:           5,
+	})
+	if err != nil || len(rlHits.Candidates) < 3 {
+		t.Fatalf("RL diversity query: (%+v, %v)", rlHits, err)
+	}
+	snap, err := engine.syncSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top3Docs := make(map[protocol.ResourceID]bool)
+	for _, c := range rlHits.Candidates[:3] {
+		top3Docs[snap.baseResources[c.Resource.ResourceID].DocID] = true
+	}
+	if len(top3Docs) < 3 {
+		t.Fatalf("expected Top-3 candidates to span 3 distinct documents via crowding decay, got %d unique docs: %+v", len(top3Docs), rlHits.Candidates[:3])
+	}
+
+	// 3. English out-of-domain queries with stopwords & tech words ("how", "with", "temperature", "threshold") MUST return 0 hits!
+	for _, enOOD := range []string{
+		"how to bake french croissants with butter",
+		"how to bake french croissants at high temperature threshold",
+		"how to do it with this and that",
+	} {
+		oodRes, err := engine.RetrievePreAuthorized(ctx, primitive.PreAuthorizedRetrieveRequest{
+			Authorization:   auth,
+			ResourceTypes:   []protocol.ResourceType{protocol.ResourceEntity},
+			AllowedAuthzIDs: allowedAuthz,
+			Query:           enOOD,
+			Limit:           5,
+		})
+		if err != nil {
+			t.Fatalf("OOD query %q error: %v", enOOD, err)
+		}
+		if len(oodRes.Candidates) != 0 {
+			t.Fatalf("expected 0 hits for English OOD %q, got %+v", enOOD, oodRes.Candidates)
+		}
 	}
 }
 
