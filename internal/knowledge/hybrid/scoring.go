@@ -11,9 +11,11 @@ const (
 	// Mode identifies the pure-Go hybrid primitive backend in primitive results.
 	Mode = "hybrid"
 
-	bm25K1           = 1.2
-	bm25B            = 0.75
-	cjkUnigramWeight = 0.20
+	bm25K1               = 1.2
+	bm25B                = 0.75
+	cjkUnigramWeight     = 0.20
+	cjkStopBigramWeight  = 0.25
+	latinSubTokenWeight  = 0.45
 )
 
 type claimRow struct {
@@ -25,13 +27,43 @@ type claimRow struct {
 	Derivation               protocol.DerivationMode
 }
 
+func isCJKFunctionRune(r rune) bool {
+	switch r {
+	case '的', '了', '着', '过', '在', '是', '有', '没', '不',
+		'和', '与', '或', '及', '对', '把', '被', '让', '给',
+		'从', '向', '到', '于', '为', '以', '将', '能', '可',
+		'会', '要', '就', '都', '也', '还', '又', '很', '更',
+		'最', '这', '那', '哪', '什', '么', '怎', '样', '如',
+		'何', '吗', '呢', '吧', '啊', '时', '做', '中', '上',
+		'下', '里':
+		return true
+	default:
+		return false
+	}
+}
+
+func isCJKStopBigram(term string) bool {
+	var runes [3]rune
+	n := 0
+	for _, r := range term {
+		if n < 3 {
+			runes[n] = r
+		}
+		n++
+	}
+	if n != 2 || !unicode.Is(unicode.Han, runes[0]) || !unicode.Is(unicode.Han, runes[1]) {
+		return false
+	}
+	return isCJKFunctionRune(runes[0]) || isCJKFunctionRune(runes[1])
+}
+
 func scoreScopedBM25(
 	query string,
 	allowedIDs []protocol.ResourceID,
 	docs map[protocol.ResourceID]tokenizedDoc,
 	postings map[string][]protocol.ResourceID,
 ) map[protocol.ResourceID]float64 {
-	qTerms := uniqueQueryTerms(query)
+	qTerms := uniqueStructuredQueryTerms(query)
 	if len(qTerms) == 0 || len(allowedIDs) == 0 {
 		return nil
 	}
@@ -48,13 +80,21 @@ func scoreScopedBM25(
 	}
 	avgdl := float64(totalLen) / float64(docCount)
 
+	queryUnigrams := 0
 	queryBigrams := 0
+	queryContentBigrams := 0
 	queryLatins := 0
-	for _, term := range qTerms {
-		_, isBigram, isLatin := classifyQueryTerm(term)
-		if isBigram {
+	for _, qt := range qTerms {
+		isUnigram, isBigram, isLatin := classifyQueryTerm(qt.term)
+		switch {
+		case isUnigram:
+			queryUnigrams++
+		case isBigram:
 			queryBigrams++
-		} else if isLatin {
+			if !isCJKStopBigram(qt.term) {
+				queryContentBigrams++
+			}
+		case isLatin && !qt.isSubToken:
 			queryLatins++
 		}
 	}
@@ -65,16 +105,37 @@ func scoreScopedBM25(
 	rawScores := make(map[protocol.ResourceID]float64)
 	matchedBigrams := make(map[protocol.ResourceID]int)
 	matchedLatins := make(map[protocol.ResourceID]int)
+	matchedContentUnigrams := make(map[protocol.ResourceID]int)
 	matchedMultiCharIDF := make(map[protocol.ResourceID]float64)
 	totalMultiCharIDF := 0.0
 	matched := make([]protocol.ResourceID, 0)
-	for _, term := range qTerms {
+
+	for _, qt := range qTerms {
+		term := qt.term
 		isUnigram, isBigram, isLatin := classifyQueryTerm(term)
+		isStopBigram := isBigram && isCJKStopBigram(term)
+		isContentBigram := isBigram && !isStopBigram
+		isPrimaryLatin := isLatin && !qt.isSubToken
+		isSubLatin := isLatin && qt.isSubToken
+
 		termWeight := 1.0
-		if hasMultiCharTerm && isUnigram {
+		switch {
+		case hasMultiCharTerm && isUnigram:
 			termWeight = cjkUnigramWeight
-		} else if isMixedCJKLatin && isLatin && len(term) >= 3 {
+		case isStopBigram:
+			termWeight = cjkStopBigramWeight
+		case isSubLatin:
+			termWeight = latinSubTokenWeight
+		case isMixedCJKLatin && isPrimaryLatin && len(term) >= 3:
 			termWeight = 2.0
+		}
+
+		isContentUnigram := false
+		if isUnigram {
+			for _, r := range term {
+				isContentUnigram = !isCJKFunctionRune(r)
+				break
+			}
 		}
 
 		posting := postings[term]
@@ -86,13 +147,13 @@ func scoreScopedBM25(
 		}
 		freq := len(matched)
 		if freq == 0 {
-			if isBigram || isLatin {
+			if isContentBigram || isPrimaryLatin {
 				totalMultiCharIDF += termWeight * maxTermIDF
 			}
 			continue
 		}
 		termIDF := math.Log(1.0 + (float64(docCount)-float64(freq)+0.5)/(float64(freq)+0.5))
-		if isBigram || isLatin {
+		if isContentBigram || isPrimaryLatin {
 			totalMultiCharIDF += termWeight * termIDF
 		}
 		for _, id := range matched {
@@ -104,12 +165,17 @@ func scoreScopedBM25(
 			if tf == 0 {
 				continue
 			}
-			if isBigram {
+			switch {
+			case isContentBigram:
 				matchedBigrams[id]++
 				matchedMultiCharIDF[id] += termWeight * termIDF
-			} else if isLatin {
+			case isPrimaryLatin:
 				matchedLatins[id]++
 				matchedMultiCharIDF[id] += termWeight * termIDF
+			case isSubLatin:
+				matchedLatins[id]++
+			case isContentUnigram:
+				matchedContentUnigrams[id]++
 			}
 			lengthNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(doc.length)/avgdl))
 			tfFloat := float64(tf)
@@ -120,16 +186,21 @@ func scoreScopedBM25(
 		return nil
 	}
 
+	pureStopCJKQuery := queryContentBigrams == 0 && queryLatins == 0 && queryUnigrams >= 2
+
 	scores := make(map[protocol.ResourceID]float64, len(rawScores))
 	for id, raw := range rawScores {
 		if raw <= 0 {
 			continue
 		}
 		if matchedLatins[id] == 0 {
-			if queryBigrams >= 2 && matchedBigrams[id] == 0 {
+			if pureStopCJKQuery && (matchedContentUnigrams[id] == 0 || raw < 1.0) {
 				continue
 			}
-			if queryBigrams >= 5 && (matchedBigrams[id] < 2 || (totalMultiCharIDF > 0 && matchedMultiCharIDF[id]/totalMultiCharIDF < 0.22)) {
+			if queryContentBigrams >= 2 && matchedBigrams[id] == 0 {
+				continue
+			}
+			if queryContentBigrams >= 5 && (matchedBigrams[id] < 2 || (totalMultiCharIDF > 0 && matchedMultiCharIDF[id]/totalMultiCharIDF < 0.22)) {
 				continue
 			}
 		}

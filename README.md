@@ -207,7 +207,8 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `--gc-min-age` / `KNOTE_GC_MIN_AGE` | `1h` | Minimum orphan blob age before scheduled GC deletes it |
 | `KNOTE_OPENFGA_ENDPOINT` / `API_TOKEN` | Required | OpenFGA 1.1 endpoint & token (`STORE_ID`/`MODEL_ID` optional — auto-bootstrapped via `--openfga-store-name` when omitted) |
 | `KNOTE_MCP_JWT_SECRET` or `KNOTE_MCP_JWKS_URL` | Required (HTTP) | HS256 secret or OIDC/JWKS URL (`RS256`/`ES256`) |
-| `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | Optional OpenAI-compatible embeddings for write-time chunk vectors & query-time Vector RRF |
+| `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | Optional OpenAI-compatible embeddings for write-time chunk vectors & query-time Vector RRF (optional `KNOTE_EMBEDDING_MIN_SCORE` cosine floor) |
+| `KNOTE_RECALL_PLUGIN` / `KNOTE_RECALL_PLUGIN_URL` | — | Optional pluggable recall driver (`pkg/recall` or HTTP Webhook `stateless`/`indexed`, `fallback`/`fuse` over built-in BM25F — see [`doc/recall-plugins.md`](doc/recall-plugins.md)) |
 | `KNOTE_CLUSTER_STATE_PATH` / `KNOTE_CLUSTER_REDIS_URL` | — | Optional multi-replica HA state coordinator & Redis distributed rate limiter |
 | `KNOTE_ENDPOINT` / `KNOTE_TOKEN` | — | Remote server URL and JWT used by CLI (`doc`, `perm`, `sync`, `retrieve`, `status`) |
 

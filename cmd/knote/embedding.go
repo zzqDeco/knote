@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ const (
 	embeddingAPIKeyEnv    = "KNOTE_EMBEDDING_API_KEY"
 	embeddingTimeoutEnv   = "KNOTE_EMBEDDING_TIMEOUT"
 	embeddingBatchSizeEnv = "KNOTE_EMBEDDING_BATCH_SIZE"
+	embeddingMinScoreEnv  = "KNOTE_EMBEDDING_MIN_SCORE"
 )
 
 func loadOptionalEmbedder() (*hybrid.OpenAICompatibleEmbedder, error) {
@@ -59,4 +61,16 @@ func loadOptionalEmbedder() (*hybrid.OpenAICompatibleEmbedder, error) {
 		Timeout:   timeout,
 		BatchSize: batchSize,
 	})
+}
+
+func loadOptionalEmbeddingMinScore() (float64, error) {
+	raw := strings.TrimSpace(os.Getenv(embeddingMinScoreEnv))
+	if raw == "" {
+		return 0, nil
+	}
+	parsed, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed >= 1 {
+		return 0, fmt.Errorf("%s must be a number in [0, 1)", embeddingMinScoreEnv)
+	}
+	return parsed, nil
 }
