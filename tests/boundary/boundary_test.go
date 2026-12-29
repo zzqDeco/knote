@@ -213,6 +213,39 @@ func TestRecallSDKPackageImportBoundary(t *testing.T) {
 	}
 }
 
+func TestDockerfileCopiesAllModuleSourceRoots(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{join .Deps \"\\n\"}}", "./cmd/knote")
+	cmd.Dir = repoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list ./cmd/knote deps: %v", err)
+	}
+	roots := map[string]struct{}{"cmd": {}}
+	const modPrefix = "github.com/zzqDeco/knote/"
+	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		dep = strings.TrimSpace(dep)
+		if !strings.HasPrefix(dep, modPrefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(dep, modPrefix)
+		root, _, _ := strings.Cut(rest, "/")
+		if root != "" {
+			roots[root] = struct{}{}
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot(), "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	dockerfile := string(raw)
+	for root := range roots {
+		want := "COPY " + root + " ./" + root
+		if !strings.Contains(dockerfile, want) {
+			t.Fatalf("Dockerfile missing %q required by ./cmd/knote", want)
+		}
+	}
+}
+
 func assertPackageImportsForbid(t *testing.T, pkg string, forbidden []string) {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", pkg)
