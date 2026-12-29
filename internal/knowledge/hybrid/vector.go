@@ -51,13 +51,14 @@ type BundleVectorScorer interface {
 // vectors by exact content digest with bounded FIFO eviction. It only embeds
 // and scores pre-authorized resources passed to Score.
 type EmbeddingVectorScorer struct {
-	embedder   Embedder
-	model      string
-	maxEntries int
-	mu         sync.RWMutex
-	vectors    map[protocol.ContentDigest][]float64
-	order      []protocol.ContentDigest
-	orderHead  int
+	embedder      Embedder
+	model         string
+	maxEntries    int
+	mu            sync.RWMutex
+	minSimilarity float64
+	vectors       map[protocol.ContentDigest][]float64
+	order         []protocol.ContentDigest
+	orderHead     int
 }
 
 type namedModelEmbedder interface {
@@ -98,6 +99,22 @@ func NewEmbeddingVectorScorerWithModel(embedder Embedder, model string, maxEntri
 		maxEntries: maxEntries,
 		vectors:    make(map[protocol.ContentDigest][]float64),
 	}, nil
+}
+
+// SetMinSimilarity configures an optional cosine similarity floor in [0, 1).
+// Scores strictly below minSim are dropped so unrelated dense vector noise does
+// not pollute Reciprocal Rank Fusion on out-of-domain queries.
+func (s *EmbeddingVectorScorer) SetMinSimilarity(minSim float64) error {
+	if s == nil {
+		return fmt.Errorf("embedding vector scorer is not initialized")
+	}
+	if math.IsNaN(minSim) || math.IsInf(minSim, 0) || minSim < 0 || minSim >= 1 {
+		return fmt.Errorf("embedding minimum cosine similarity must be in [0, 1)")
+	}
+	s.mu.Lock()
+	s.minSimilarity = minSim
+	s.mu.Unlock()
+	return nil
 }
 
 // Precompute populates cached unit vectors for unique non-empty texts not yet cached.
@@ -278,6 +295,10 @@ func (s *EmbeddingVectorScorer) ScoreWithPrecomputed(
 		s.mu.Unlock()
 	}
 
+	s.mu.RLock()
+	minSim := s.minSimilarity
+	s.mu.RUnlock()
+
 	scores := make(map[protocol.ResourceID]float64, len(docDigests))
 	for _, handle := range allowed {
 		digest, ok := docDigests[handle.ResourceID]
@@ -289,7 +310,7 @@ func (s *EmbeddingVectorScorer) ScoreWithPrecomputed(
 			continue
 		}
 		sim := dotProduct(queryVec, vec)
-		if sim > 0 {
+		if sim > 0 && sim >= minSim {
 			if sim > 1 {
 				sim = 1
 			}

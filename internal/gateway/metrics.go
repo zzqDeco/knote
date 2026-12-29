@@ -51,6 +51,11 @@ type blobGCKey struct {
 	outcome string
 }
 
+type recallPluginMetricKey struct {
+	mode    string
+	outcome string
+}
+
 // OutboxMetricsSnapshot captures point-in-time OpenFGA outbox backlog stats
 // exported on /metrics scrapes without importing internal/controlstore.
 type OutboxMetricsSnapshot struct {
@@ -104,8 +109,10 @@ type Metrics struct {
 	mcpToolDurations map[string]*latencyHistogram
 	backendErrors    map[backendErrorKey]uint64
 	adminActions     map[adminActionKey]uint64
-	blobGCRuns       map[blobGCKey]uint64
-	authorizedEvents map[authEventKey]uint64
+	blobGCRuns            map[blobGCKey]uint64
+	recallPluginCalls     map[recallPluginMetricKey]uint64
+	recallPluginDurations map[string]*latencyHistogram
+	authorizedEvents      map[authEventKey]uint64
 	stageDurations   map[string]*latencyHistogram
 
 	inflight             atomic.Int64
@@ -132,8 +139,10 @@ func NewMetrics() *Metrics {
 		mcpToolDurations: make(map[string]*latencyHistogram),
 		backendErrors:    make(map[backendErrorKey]uint64),
 		adminActions:     make(map[adminActionKey]uint64),
-		blobGCRuns:       make(map[blobGCKey]uint64),
-		authorizedEvents: make(map[authEventKey]uint64),
+		blobGCRuns:            make(map[blobGCKey]uint64),
+		recallPluginCalls:     make(map[recallPluginMetricKey]uint64),
+		recallPluginDurations: make(map[string]*latencyHistogram),
+		authorizedEvents:      make(map[authEventKey]uint64),
 		stageDurations:   make(map[string]*latencyHistogram),
 	}
 }
@@ -294,6 +303,27 @@ func (m *Metrics) RecordBlobGC(mode, outcome string, deletedBlobs int, reclaimed
 	if reclaimedBytes > 0 {
 		m.blobGCReclaimedBytes.Add(uint64(reclaimedBytes))
 	}
+}
+
+// RecordRecallPluginEvent records one recall plugin query or index-sync attempt
+// using strictly closed-cardinality labels (mode and outcome).
+func (m *Metrics) RecordRecallPluginEvent(mode, outcome string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	normMode := normalizeMetricRecallMode(mode)
+	normOutcome := normalizeMetricRecallOutcome(outcome)
+	m.mu.Lock()
+	m.recallPluginCalls[recallPluginMetricKey{mode: normMode, outcome: normOutcome}]++
+	if normOutcome == "ok" || normOutcome == "fallback" {
+		h := m.recallPluginDurations[normMode]
+		if h == nil {
+			h = newLatencyHistogram()
+			m.recallPluginDurations[normMode] = h
+		}
+		h.observe(d.Seconds())
+	}
+	m.mu.Unlock()
 }
 
 // TelemetrySink returns a closed-schema telemetry.Sink that folds validated
@@ -466,6 +496,23 @@ func (m *Metrics) WritePrometheus(w io.Writer, scope *ScopeStatus) error {
 		gcVals[i] = m.blobGCRuns[k]
 	}
 
+	recallKeys := make([]recallPluginMetricKey, 0, len(m.recallPluginCalls))
+	for k := range m.recallPluginCalls {
+		recallKeys = append(recallKeys, k)
+	}
+	sort.Slice(recallKeys, func(i, j int) bool {
+		if recallKeys[i].mode != recallKeys[j].mode {
+			return recallKeys[i].mode < recallKeys[j].mode
+		}
+		return recallKeys[i].outcome < recallKeys[j].outcome
+	})
+	recallVals := make([]uint64, len(recallKeys))
+	for i, k := range recallKeys {
+		recallVals[i] = m.recallPluginCalls[k]
+	}
+	recallDurModes := sortedKeys(m.recallPluginDurations)
+	recallDurSnaps := snapshotHistograms(m.recallPluginDurations, recallDurModes)
+
 	eventKeys := make([]authEventKey, 0, len(m.authorizedEvents))
 	for k := range m.authorizedEvents {
 		eventKeys = append(eventKeys, k)
@@ -610,6 +657,16 @@ func (m *Metrics) WritePrometheus(w io.Writer, scope *ScopeStatus) error {
 	buf.WriteString("# TYPE knote_blob_gc_reclaimed_bytes_total counter\n")
 	fmt.Fprintf(&buf, "knote_blob_gc_reclaimed_bytes_total %d\n", m.blobGCReclaimedBytes.Load())
 
+	buf.WriteString("# HELP knote_recall_plugin_calls_total Total recall plugin invocations and index syncs by mode and outcome.\n")
+	buf.WriteString("# TYPE knote_recall_plugin_calls_total counter\n")
+	for i, k := range recallKeys {
+		fmt.Fprintf(&buf, "knote_recall_plugin_calls_total{mode=%q,outcome=%q} %d\n", k.mode, k.outcome, recallVals[i])
+	}
+
+	buf.WriteString("# HELP knote_recall_plugin_duration_seconds Recall plugin query execution duration in seconds by mode.\n")
+	buf.WriteString("# TYPE knote_recall_plugin_duration_seconds histogram\n")
+	writeHistogramFamily(&buf, "knote_recall_plugin_duration_seconds", "mode", recallDurModes, recallDurSnaps)
+
 	_, err := w.Write(buf.Bytes())
 	return err
 }
@@ -720,4 +777,20 @@ func normalizeMetricOKError(status string) string {
 		return "ok"
 	}
 	return "error"
+}
+
+func normalizeMetricRecallMode(mode string) string {
+	if mode == "indexed" {
+		return "indexed"
+	}
+	return "stateless"
+}
+
+func normalizeMetricRecallOutcome(outcome string) string {
+	switch outcome {
+	case "ok", "fallback", "sync_ok", "sync_error":
+		return outcome
+	default:
+		return "fallback"
+	}
 }

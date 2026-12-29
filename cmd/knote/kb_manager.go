@@ -36,6 +36,7 @@ type kbRuntimeManager struct {
 	storeCreated   bool
 	vectorScorer   hybrid.VectorScorer
 	docEmbedder    authorized.DocumentEmbedder
+	recallOpts     *hybrid.RecallPluginOptions
 	telemetrySink  telemetry.Sink
 	backendName    string
 	tenantID       string
@@ -126,6 +127,7 @@ func (m *kbRuntimeManager) mountKB(ctx context.Context, scope controlstore.Scope
 		TenantID:        scope.TenantID,
 		KnowledgeBaseID: scope.KnowledgeBaseID,
 		VectorScorer:    m.vectorScorer,
+		RecallPlugin:    m.recallOpts,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize catalog hybrid engine for %s: %w", scope.KnowledgeBaseID, err)
@@ -172,7 +174,7 @@ func (m *kbRuntimeManager) mountKB(ctx context.Context, scope controlstore.Scope
 		Authorizer:                    m.authorizer,
 		Loader:                        catalogLoader,
 		Cache:                         cache,
-		RetrieverVersion:              permissionedRetrieverVersion,
+		RetrieverVersion:                      retrieverVersionForRecall(permissionedRetrieverVersion, m.recallOpts),
 		RetrieveLimit:                         12,
 		EvidenceLimit:                         8,
 		DisableClaimListObjects:               true,

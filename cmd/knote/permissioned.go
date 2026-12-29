@@ -29,7 +29,7 @@ const (
 
 	permissionedBackendHybrid    = "hybrid"
 	permissionedQueryCacheSize   = 64
-	permissionedRetrieverVersion = "permissioned-retriever-v1"
+	permissionedRetrieverVersion = "permissioned-retriever-v2"
 	defaultOpenFGATimeout        = 10 * time.Second
 )
 

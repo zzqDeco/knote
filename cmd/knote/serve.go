@@ -24,6 +24,7 @@ import (
 	"github.com/zzqDeco/knote/internal/knowledge/hybrid"
 	"github.com/zzqDeco/knote/internal/objectstore"
 	"github.com/zzqDeco/knote/internal/protocol"
+	"github.com/zzqDeco/knote/pkg/recall"
 )
 
 const (
@@ -80,20 +81,22 @@ type serveOptions struct {
 }
 
 type serveRuntime struct {
-	HTTPHandler    http.Handler
-	MCPHandler     *gateway.MCPHandler
-	StdioClaims    gateway.PrincipalClaims
-	Backend        string
-	EmbeddingModel string
-	ClusterMode    string
-	ReadOnly       bool
-	coordinator    gateway.StateCoordinator
-	kbManager      *kbRuntimeManager
-	controlStore   controlstore.Store
-	outboxCancel   context.CancelFunc
-	outboxDone     chan struct{}
-	gcCancel       context.CancelFunc
-	gcDone         chan struct{}
+	HTTPHandler      http.Handler
+	MCPHandler       *gateway.MCPHandler
+	StdioClaims      gateway.PrincipalClaims
+	Backend          string
+	EmbeddingModel   string
+	RecallPluginDesc string
+	ClusterMode      string
+	ReadOnly         bool
+	coordinator      gateway.StateCoordinator
+	kbManager        *kbRuntimeManager
+	controlStore     controlstore.Store
+	recallCloser     recall.Closer
+	outboxCancel     context.CancelFunc
+	outboxDone       chan struct{}
+	gcCancel         context.CancelFunc
+	gcDone           chan struct{}
 }
 
 func (r *serveRuntime) Close() error {
@@ -125,6 +128,11 @@ func (r *serveRuntime) Close() error {
 	}
 	if r.coordinator != nil {
 		if err := r.coordinator.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if r.recallCloser != nil {
+		if err := r.recallCloser.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -164,6 +172,9 @@ func runServeCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		var extras []string
 		if rt.EmbeddingModel != "" {
 			extras = append(extras, "vector_model="+rt.EmbeddingModel)
+		}
+		if rt.RecallPluginDesc != "" {
+			extras = append(extras, "recall_plugin="+rt.RecallPluginDesc)
 		}
 		if rt.ClusterMode != "" {
 			extras = append(extras, "cluster="+rt.ClusterMode)
@@ -463,12 +474,39 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	)
 	if embedder != nil {
 		docEmbedder = embedder
-		vectorScorer, err = hybrid.NewEmbeddingVectorScorer(embedder)
+		embScorer, err := hybrid.NewEmbeddingVectorScorer(embedder)
 		if err != nil {
 			return nil, fmt.Errorf("configure embedding vector scorer: %w", err)
 		}
+		minScore, err := loadOptionalEmbeddingMinScore()
+		if err != nil {
+			return nil, err
+		}
+		if minScore > 0 {
+			if err := embScorer.SetMinSimilarity(minScore); err != nil {
+				return nil, fmt.Errorf("configure embedding minimum score: %w", err)
+			}
+		}
+		vectorScorer = embScorer
 		embeddingModel = embedder.Model()
 	}
+
+	recallOpts, recallDesc, err := loadOptionalRecallPlugin(gatewayMetrics, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+	var recallCloser recall.Closer
+	if recallOpts != nil && recallOpts.Plugin != nil {
+		if c, ok := recallOpts.Plugin.(recall.Closer); ok {
+			recallCloser = c
+		}
+	}
+	closeRecallOnErr := true
+	defer func() {
+		if closeRecallOnErr && recallCloser != nil {
+			_ = recallCloser.Close()
+		}
+	}()
 
 	var (
 		ctrlStore    controlstore.Store
@@ -537,6 +575,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		storeCreated:   bootstrapRes.StoreCreated,
 		vectorScorer:   vectorScorer,
 		docEmbedder:    docEmbedder,
+		recallOpts:     recallOpts,
 		telemetrySink:  telemetrySink,
 		backendName:    backendName,
 		tenantID:       scope.TenantID,
@@ -665,23 +704,26 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		return nil, err
 	}
 
+	closeRecallOnErr = false
 	closeCoordinatorOnErr = false
 	closeOnlineOnErr = false
 	return &serveRuntime{
-		HTTPHandler:    httpHandler,
-		MCPHandler:     mcpHandler,
-		StdioClaims:    stdioClaims,
-		Backend:        backendName,
-		EmbeddingModel: embeddingModel,
-		ClusterMode:    clusterMode,
-		ReadOnly:       opts.ReadOnly,
-		coordinator:    coordinator,
-		kbManager:      kbMgr,
-		controlStore:   ctrlStore,
-		outboxCancel:   outboxCancel,
-		outboxDone:     outboxDone,
-		gcCancel:       gcCancel,
-		gcDone:         gcDone,
+		HTTPHandler:      httpHandler,
+		MCPHandler:       mcpHandler,
+		StdioClaims:      stdioClaims,
+		Backend:          backendName,
+		EmbeddingModel:   embeddingModel,
+		RecallPluginDesc: recallDesc,
+		ClusterMode:      clusterMode,
+		ReadOnly:         opts.ReadOnly,
+		coordinator:      coordinator,
+		kbManager:        kbMgr,
+		controlStore:     ctrlStore,
+		recallCloser:     recallCloser,
+		outboxCancel:     outboxCancel,
+		outboxDone:       outboxDone,
+		gcCancel:         gcCancel,
+		gcDone:           gcDone,
 	}, nil
 }
 

@@ -20,6 +20,7 @@ type CatalogOptions struct {
 	TenantID        string
 	KnowledgeBaseID string
 	VectorScorer    VectorScorer
+	RecallPlugin    *RecallPluginOptions
 }
 
 // CatalogEngine implements primitive.Backend over controlstore.Store using
@@ -29,6 +30,10 @@ type CatalogEngine struct {
 	tenantID     string
 	kbID         string
 	vectorScorer VectorScorer
+	recallOpts   *RecallPluginOptions
+
+	pluginSyncMu    sync.Mutex
+	pluginSyncedRev int64
 
 	mu      sync.RWMutex
 	current *catalogIndexSnapshot
@@ -41,6 +46,8 @@ var (
 
 type baseResourceEntry struct {
 	ResourceID              protocol.ResourceID
+	DocID                   protocol.ResourceID
+	IsDocEntity             bool
 	Type                    protocol.ResourceType
 	TenantID                string
 	KnowledgeBaseID         string
@@ -50,6 +57,8 @@ type baseResourceEntry struct {
 	SourceVersion           string
 	ContentVersion          string
 	SourceKey               string
+	Title                   string
+	HeadingPath             string
 }
 
 func (b baseResourceEntry) stamp(projectionVersion, aclWatermark string) protocol.ResourceHandle {
@@ -117,11 +126,16 @@ func NewCatalogEngine(opts CatalogOptions) (*CatalogEngine, error) {
 	if strings.TrimSpace(opts.TenantID) == "" || strings.TrimSpace(opts.KnowledgeBaseID) == "" {
 		return nil, fmt.Errorf("hybrid catalog engine requires tenant_id and knowledge_base_id")
 	}
+	recallOpts, err := normalizeRecallPluginOptions(opts.RecallPlugin)
+	if err != nil {
+		return nil, fmt.Errorf("hybrid catalog engine recall plugin: %w", err)
+	}
 	return &CatalogEngine{
 		store:        opts.Store,
 		tenantID:     opts.TenantID,
 		kbID:         opts.KnowledgeBaseID,
 		vectorScorer: opts.VectorScorer,
+		recallOpts:   recallOpts,
 	}, nil
 }
 
@@ -209,40 +223,20 @@ func (e *CatalogEngine) Retrieve(ctx context.Context, req primitive.RetrieveRequ
 	}
 
 	allowedIDs := make([]protocol.ResourceID, len(req.AllowedResources))
-	scopedTexts := make(map[protocol.ResourceID]string, len(req.AllowedResources))
 	for idx, handle := range req.AllowedResources {
 		base, ok := snap.baseResources[handle.ResourceID]
 		if !ok || !base.matchesHandle(handle) {
 			return primitive.RetrieveResult{}, fmt.Errorf("%w: allowed resource %s is stale or absent", primitive.ErrInvalidGraphBinding, handle.ResourceID)
 		}
 		allowedIDs[idx] = handle.ResourceID
-		if text, exists := snap.textByID[handle.ResourceID]; exists {
-			scopedTexts[handle.ResourceID] = text
-		}
 	}
 
-	bm25Scores := scoreScopedBM25(req.Query, allowedIDs, snap.tokenized, snap.postings)
-	finalScores := bm25Scores
-	if e.vectorScorer != nil {
-		var (
-			vectorScores map[protocol.ResourceID]float64
-			err          error
-		)
-		if bundleScorer, ok := e.vectorScorer.(BundleVectorScorer); ok && len(snap.embeddingsByDigest) > 0 {
-			vectorScores, err = bundleScorer.ScoreWithPrecomputed(
-				ctx, req.Query, req.AllowedResources, scopedTexts, snap.embeddingsModel, snap.embeddingsByDigest,
-			)
-		} else {
-			vectorScores, err = e.vectorScorer.Score(ctx, req.Query, req.AllowedResources, scopedTexts)
-		}
-		if err != nil {
-			return primitive.RetrieveResult{}, fmt.Errorf("%w: vector scoring failed", primitive.ErrPrimitiveUnavailable)
-		}
-		if len(vectorScores) > 0 {
-			finalScores = FuseRRF(bm25Scores, vectorScores, allowedIDs)
-		}
+	projVer := snap.watermark.ProjectionVersion()
+	aclVer := snap.watermark.ACLWatermark()
+	finalScores, err := e.scoreAllowedResources(ctx, snap, req.Query, "", req.Limit, allowedIDs, projVer, aclVer)
+	if err != nil {
+		return primitive.RetrieveResult{}, err
 	}
-	finalScores = applySourceStructureAdjustments(req.Query, allowedIDs, snap.baseResources, finalScores)
 
 	candidates := make([]primitive.CandidateHandle, 0, len(allowedIDs))
 	for _, handle := range req.AllowedResources {
@@ -339,19 +333,13 @@ func (e *CatalogEngine) RetrievePreAuthorized(
 
 	projVer := snap.watermark.ProjectionVersion()
 	aclVer := snap.watermark.ACLWatermark()
-	hasVector := e.vectorScorer != nil
 
 	var (
 		evaluatedCount  int
 		authorizedCount int
 		deniedCount     int
 		allowedIDs      []protocol.ResourceID
-		allowedHandles  []protocol.ResourceHandle
-		scopedTexts     map[protocol.ResourceID]string
 	)
-	if hasVector {
-		scopedTexts = make(map[protocol.ResourceID]string)
-	}
 
 	for _, resID := range snap.sortedResourceIDs {
 		base := snap.baseResources[resID]
@@ -368,12 +356,6 @@ func (e *CatalogEngine) RetrievePreAuthorized(
 			continue
 		}
 		allowedIDs = append(allowedIDs, resID)
-		if hasVector {
-			allowedHandles = append(allowedHandles, base.stamp(projVer, aclVer))
-			if text, exists := snap.textByID[resID]; exists {
-				scopedTexts[resID] = text
-			}
-		}
 	}
 
 	if len(allowedIDs) == 0 {
@@ -385,28 +367,10 @@ func (e *CatalogEngine) RetrievePreAuthorized(
 		}, nil
 	}
 
-	bm25Scores := scoreScopedBM25(req.Query, allowedIDs, snap.tokenized, snap.postings)
-	finalScores := bm25Scores
-	if hasVector {
-		var (
-			vectorScores map[protocol.ResourceID]float64
-			err          error
-		)
-		if bundleScorer, ok := e.vectorScorer.(BundleVectorScorer); ok && len(snap.embeddingsByDigest) > 0 {
-			vectorScores, err = bundleScorer.ScoreWithPrecomputed(
-				ctx, req.Query, allowedHandles, scopedTexts, snap.embeddingsModel, snap.embeddingsByDigest,
-			)
-		} else {
-			vectorScores, err = e.vectorScorer.Score(ctx, req.Query, allowedHandles, scopedTexts)
-		}
-		if err != nil {
-			return primitive.PreAuthorizedRetrieveResult{}, fmt.Errorf("%w: vector scoring failed", primitive.ErrPrimitiveUnavailable)
-		}
-		if len(vectorScores) > 0 {
-			finalScores = FuseRRF(bm25Scores, vectorScores, allowedIDs)
-		}
+	finalScores, err := e.scoreAllowedResources(ctx, snap, req.Query, req.PathPrefix, req.Limit, allowedIDs, projVer, aclVer)
+	if err != nil {
+		return primitive.PreAuthorizedRetrieveResult{}, err
 	}
-	finalScores = applySourceStructureAdjustments(req.Query, allowedIDs, snap.baseResources, finalScores)
 
 	type scoredID struct {
 		id    protocol.ResourceID
@@ -488,6 +452,99 @@ func queryTargetsIndexDocument(query string) bool {
 		}
 	}
 	return false
+}
+
+func applyDocumentCorroboration(
+	allowedIDs []protocol.ResourceID,
+	baseResources map[protocol.ResourceID]baseResourceEntry,
+	scores map[protocol.ResourceID]float64,
+) map[protocol.ResourceID]float64 {
+	if len(scores) < 2 {
+		return scores
+	}
+	type docUnitScore struct {
+		id    protocol.ResourceID
+		score float64
+	}
+	type docUnitKey struct {
+		docID protocol.ResourceID
+		rtype protocol.ResourceType
+	}
+	unitsByDoc := make(map[docUnitKey][]docUnitScore)
+	docContainerIDs := make(map[protocol.ResourceID][]protocol.ResourceID)
+	for _, id := range allowedIDs {
+		sc := scores[id]
+		if sc <= 0 {
+			continue
+		}
+		base, ok := baseResources[id]
+		if !ok || base.DocID == "" {
+			continue
+		}
+		if base.Type == protocol.ResourceDocument || base.IsDocEntity {
+			docContainerIDs[base.DocID] = append(docContainerIDs[base.DocID], id)
+			continue
+		}
+		if base.Type == protocol.ResourceChunk || base.Type == protocol.ResourceEntity {
+			k := docUnitKey{docID: base.DocID, rtype: base.Type}
+			unitsByDoc[k] = append(unitsByDoc[k], docUnitScore{id: id, score: sc})
+		}
+	}
+
+	var adjusted map[protocol.ResourceID]float64
+	ensureAdjusted := func() map[protocol.ResourceID]float64 {
+		if adjusted == nil {
+			adjusted = make(map[protocol.ResourceID]float64, len(scores))
+			for k, v := range scores {
+				adjusted[k] = v
+			}
+		}
+		return adjusted
+	}
+
+	docBonus := make(map[protocol.ResourceID]float64)
+	for k, units := range unitsByDoc {
+		if len(units) < 2 {
+			continue
+		}
+		sort.Slice(units, func(i, j int) bool {
+			if units[i].score != units[j].score {
+				return units[i].score > units[j].score
+			}
+			return units[i].id < units[j].id
+		})
+		bonus := 0.08 * units[1].score
+		if len(units) >= 3 {
+			bonus += 0.04 * units[2].score
+		}
+		if bonus <= 0 {
+			continue
+		}
+		out := ensureAdjusted()
+		boosted := units[0].score + bonus
+		if boosted > 1.0 {
+			boosted = 1.0
+		}
+		out[units[0].id] = boosted
+		if bonus > docBonus[k.docID] {
+			docBonus[k.docID] = bonus
+		}
+	}
+	if adjusted == nil {
+		return scores
+	}
+	for docID, bonus := range docBonus {
+		for _, containerID := range docContainerIDs[docID] {
+			if prev := adjusted[containerID]; prev > 0 {
+				boosted := prev + bonus
+				if boosted > 1.0 {
+					boosted = 1.0
+				}
+				adjusted[containerID] = boosted
+			}
+		}
+	}
+	return adjusted
 }
 
 func applySourceStructureAdjustments(
@@ -930,13 +987,28 @@ func indexDocumentIntoSnapshotWithCoW(
 		embeddingModel: doc.EmbeddingModel,
 	}
 
-	addRes := func(base baseResourceEntry, text string) {
+	docTitle := strings.TrimSpace(doc.Title)
+	if docTitle == "" {
+		docTitle = doc.SourceKey
+	}
+	slugText := extractSourceSlugText(doc.SourceKey)
+
+	addRes := func(base baseResourceEntry, rawText string, fields ...fieldText) {
+		base.DocID = doc.DocID
 		base.SourceKey = doc.SourceKey
+		base.Title = docTitle
 		snap.baseResources[base.ResourceID] = base
 		entry.resourceIDs = append(entry.resourceIDs, base.ResourceID)
-		if text != "" {
-			snap.textByID[base.ResourceID] = text
-			tok := tokenizeText(text)
+		if rawText != "" {
+			snap.textByID[base.ResourceID] = rawText
+		}
+		var tok tokenizedDoc
+		if len(fields) > 0 {
+			tok = tokenizeWeightedFields(fields...)
+		} else if rawText != "" {
+			tok = tokenizeText(rawText)
+		}
+		if len(tok.tf) > 0 {
 			snap.tokenized[base.ResourceID] = tok
 			for term := range tok.tf {
 				list := getMutablePosting(term)
@@ -945,10 +1017,6 @@ func indexDocumentIntoSnapshotWithCoW(
 		}
 	}
 
-	docTitle := strings.TrimSpace(doc.Title)
-	if docTitle == "" {
-		docTitle = doc.SourceKey
-	}
 	// 1. Document handle.
 	addRes(baseResourceEntry{
 		ResourceID:              doc.DocID,
@@ -960,12 +1028,13 @@ func indexDocumentIntoSnapshotWithCoW(
 		ContentDigest:           doc.ContentDigest,
 		SourceVersion:           srcVer,
 		ContentVersion:          docContentVer,
-	}, docTitle)
+	}, docTitle, fieldText{text: docTitle, weight: 3}, fieldText{text: slugText, weight: 2})
 
 	// 2. Document entity handle.
 	docTitleDigest := protocol.NewContentDigest(docTitle)
 	addRes(baseResourceEntry{
 		ResourceID:              doc.DocEntityID,
+		IsDocEntity:             true,
 		Type:                    protocol.ResourceEntity,
 		TenantID:                doc.Scope.TenantID,
 		KnowledgeBaseID:         doc.Scope.KnowledgeBaseID,
@@ -974,11 +1043,18 @@ func indexDocumentIntoSnapshotWithCoW(
 		ContentDigest:           docTitleDigest,
 		SourceVersion:           srcVer,
 		ContentVersion:          contentVersionOf(docTitleDigest),
-	}, docTitle)
+	}, docTitle, fieldText{text: docTitle, weight: 3}, fieldText{text: slugText, weight: 2})
 
 	// 3. Chunks, Statement entities, and part_of claims.
 	for _, ch := range doc.Chunks {
 		chVer := contentVersionOf(ch.ChunkDigest)
+		chunkFields := []fieldText{
+			{text: ch.Text, weight: 1},
+			{text: ch.HeadingPath, weight: 2},
+		}
+		if ch.Ordinal == 0 && slugText != "" {
+			chunkFields = append(chunkFields, fieldText{text: slugText, weight: 1})
+		}
 		addRes(baseResourceEntry{
 			ResourceID:              ch.ChunkID,
 			Type:                    protocol.ResourceChunk,
@@ -989,7 +1065,8 @@ func indexDocumentIntoSnapshotWithCoW(
 			ContentDigest:           ch.ChunkDigest,
 			SourceVersion:           srcVer,
 			ContentVersion:          chVer,
-		}, ch.Text)
+			HeadingPath:             ch.HeadingPath,
+		}, ch.Text, chunkFields...)
 
 		addRes(baseResourceEntry{
 			ResourceID:              ch.StatementEntityID,
@@ -1001,7 +1078,8 @@ func indexDocumentIntoSnapshotWithCoW(
 			ContentDigest:           ch.ChunkDigest,
 			SourceVersion:           srcVer,
 			ContentVersion:          chVer,
-		}, ch.Text)
+			HeadingPath:             ch.HeadingPath,
+		}, ch.Text, chunkFields...)
 
 		addRes(baseResourceEntry{
 			ResourceID:              ch.PartOfClaimID,

@@ -181,12 +181,34 @@ func TestWindowsThinCLIDependencyBoundary(t *testing.T) {
 		"/internal/knowledge",
 		"/internal/markdown",
 		"/internal/telemetry",
+		"/pkg/recall",
 		"github.com/jackc/pgx",
 		"github.com/openfga/go-sdk",
 		"gopkg.in/yaml",
 	} {
 		if strings.Contains(deps, forbidden) {
 			t.Fatalf("Windows thin CLI (./cmd/knote) must not transitively depend on server package %q:\n%s", forbidden, deps)
+		}
+	}
+}
+
+func TestRecallSDKPackageImportBoundary(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{join .Deps \"\\n\"}}", "./pkg/recall")
+	cmd.Dir = repoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list ./pkg/recall deps: %v", err)
+	}
+	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		dep = strings.TrimSpace(dep)
+		if dep == "" {
+			continue
+		}
+		firstSeg, _, _ := strings.Cut(dep, "/")
+		isExternalModule := strings.Contains(firstSeg, ".")
+		if strings.HasPrefix(dep, "github.com/zzqDeco/knote/internal/") ||
+			(isExternalModule && !strings.HasPrefix(dep, "github.com/zzqDeco/knote/pkg/recall")) {
+			t.Fatalf("public SDK ./pkg/recall must remain stdlib-only without knote internal or external module deps; found %q:\n%s", dep, out)
 		}
 	}
 }
