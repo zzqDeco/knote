@@ -158,6 +158,23 @@ CREATE TABLE IF NOT EXISTS knote_fga_outbox (
     created_at TIMESTAMPTZ NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS knote_access_tokens (
+    tenant_id TEXT NOT NULL,
+    token_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    read_only BOOLEAN NOT NULL DEFAULT FALSE,
+    allowed_kbs_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    agent_id TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NULL,
+    revoked_at TIMESTAMPTZ NULL,
+    revoked_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (tenant_id, token_id)
+);
+
 ALTER TABLE knote_documents ADD COLUMN IF NOT EXISTS source_stem TEXT NOT NULL DEFAULT '';
 ALTER TABLE knote_document_links ADD COLUMN IF NOT EXISTS target_key TEXT NOT NULL DEFAULT '';
 
@@ -168,6 +185,7 @@ CREATE INDEX IF NOT EXISTS idx_knote_links_kb_doc ON knote_document_links (tenan
 CREATE INDEX IF NOT EXISTS idx_knote_links_kb_target_key ON knote_document_links (tenant_id, kb_id, target_key);
 CREATE INDEX IF NOT EXISTS idx_knote_acl_kb_obj ON knote_acl_grants (tenant_id, kb_id, object_ref);
 CREATE INDEX IF NOT EXISTS idx_knote_doc_revisions_kb_doc_rev ON knote_document_revisions (tenant_id, kb_id, doc_id, revision DESC);
+CREATE INDEX IF NOT EXISTS idx_knote_tokens_tenant_principal ON knote_access_tokens (tenant_id, principal_id, created_at DESC);
 `
 
 // PostgresStore implements Store on PostgreSQL via pure-Go pgxpool (CGO_ENABLED=0),
@@ -1962,4 +1980,193 @@ SELECT DISTINCT content_digest FROM (
 	}
 	rows.Close()
 	return refs, nil
+}
+
+func (s *PostgresStore) CreateAccessToken(ctx context.Context, req CreateAccessTokenRequest) (AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	norm, err := normalizeCreateAccessTokenRequest(req)
+	if err != nil {
+		return AccessTokenRecord{}, err
+	}
+	kbsJSON, err := json.Marshal(norm.AllowedKBs)
+	if err != nil {
+		return AccessTokenRecord{}, fmt.Errorf("controlstore: marshal allowed_kbs: %w", err)
+	}
+	if len(norm.AllowedKBs) == 0 {
+		kbsJSON = []byte("[]")
+	}
+	now := s.now().UTC()
+	var insertedID string
+	err = s.pool.QueryRow(ctx, `
+INSERT INTO knote_access_tokens (
+    tenant_id, token_id, name, principal_id, secret_hash, read_only,
+    allowed_kbs_json, agent_id, created_by, created_at, expires_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
+ON CONFLICT (tenant_id, token_id) DO NOTHING
+RETURNING token_id
+`, norm.TenantID, norm.TokenID, norm.Name, norm.PrincipalID, norm.SecretHash, norm.ReadOnly,
+		string(kbsJSON), norm.AgentID, norm.CreatedBy, now, norm.ExpiresAt).Scan(&insertedID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AccessTokenRecord{}, fmt.Errorf("%w: access token %q already exists", ErrConflict, norm.TokenID)
+		}
+		return AccessTokenRecord{}, fmt.Errorf("controlstore: insert access token: %w", err)
+	}
+	return AccessTokenRecord{
+		TenantID:    norm.TenantID,
+		TokenID:     norm.TokenID,
+		Name:        norm.Name,
+		PrincipalID: norm.PrincipalID,
+		SecretHash:  norm.SecretHash,
+		ReadOnly:    norm.ReadOnly,
+		AllowedKBs:  append([]string(nil), norm.AllowedKBs...),
+		AgentID:     norm.AgentID,
+		CreatedBy:   norm.CreatedBy,
+		CreatedAt:   now,
+		ExpiresAt:   cloneOptionalTime(norm.ExpiresAt),
+	}, nil
+}
+
+func scanAccessTokenRow(row pgx.Row) (AccessTokenRecord, error) {
+	var rec AccessTokenRecord
+	var kbsRaw []byte
+	var expiresAt, revokedAt *time.Time
+	if err := row.Scan(
+		&rec.TenantID, &rec.TokenID, &rec.Name, &rec.PrincipalID, &rec.SecretHash,
+		&rec.ReadOnly, &kbsRaw, &rec.AgentID, &rec.CreatedBy, &rec.CreatedAt,
+		&expiresAt, &revokedAt, &rec.RevokedBy,
+	); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	if len(kbsRaw) > 0 {
+		var kbs []string
+		if err := json.Unmarshal(kbsRaw, &kbs); err != nil {
+			return AccessTokenRecord{}, fmt.Errorf("controlstore: unmarshal allowed_kbs: %w", err)
+		}
+		if len(kbs) > 0 {
+			rec.AllowedKBs = kbs
+		}
+	}
+	rec.CreatedAt = rec.CreatedAt.UTC()
+	rec.ExpiresAt = cloneOptionalTime(expiresAt)
+	rec.RevokedAt = cloneOptionalTime(revokedAt)
+	return rec, nil
+}
+
+func (s *PostgresStore) GetAccessToken(ctx context.Context, tenantID, tokenID string) (AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	tokenID = strings.TrimSpace(tokenID)
+	if err := validateIdentifierToken("tenant_id", tenantID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	if err := validateAccessTokenID(tokenID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	row := s.pool.QueryRow(ctx, `
+SELECT tenant_id, token_id, name, principal_id, secret_hash, read_only,
+       allowed_kbs_json, agent_id, created_by, created_at, expires_at, revoked_at, revoked_by
+FROM knote_access_tokens
+WHERE tenant_id = $1 AND token_id = $2
+`, tenantID, tokenID)
+	rec, err := scanAccessTokenRow(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AccessTokenRecord{}, fmt.Errorf("%w: access token %q", ErrNotFound, tokenID)
+		}
+		return AccessTokenRecord{}, fmt.Errorf("controlstore: get access token: %w", err)
+	}
+	return rec, nil
+}
+
+func (s *PostgresStore) ListAccessTokens(ctx context.Context, tenantID, principalID string) ([]AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	if err := validateIdentifierToken("tenant_id", tenantID); err != nil {
+		return nil, err
+	}
+	principalID = strings.TrimSpace(principalID)
+	if principalID != "" {
+		if err := authz.ValidateConcreteUserID(principalID); err != nil {
+			return nil, fmt.Errorf("%w: principal_id: %v", ErrInvalidInput, err)
+		}
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if principalID == "" {
+		rows, err = s.pool.Query(ctx, `
+SELECT tenant_id, token_id, name, principal_id, secret_hash, read_only,
+       allowed_kbs_json, agent_id, created_by, created_at, expires_at, revoked_at, revoked_by
+FROM knote_access_tokens
+WHERE tenant_id = $1
+ORDER BY created_at DESC, token_id ASC
+`, tenantID)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+SELECT tenant_id, token_id, name, principal_id, secret_hash, read_only,
+       allowed_kbs_json, agent_id, created_by, created_at, expires_at, revoked_at, revoked_by
+FROM knote_access_tokens
+WHERE tenant_id = $1 AND principal_id = $2
+ORDER BY created_at DESC, token_id ASC
+`, tenantID, principalID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("controlstore: list access tokens: %w", err)
+	}
+	defer rows.Close()
+	out := make([]AccessTokenRecord, 0)
+	for rows.Next() {
+		rec, err := scanAccessTokenRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("controlstore: scan access token: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) RevokeAccessToken(ctx context.Context, tenantID, tokenID, actor string) (AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	tokenID = strings.TrimSpace(tokenID)
+	if err := validateIdentifierToken("tenant_id", tenantID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	if err := validateAccessTokenID(tokenID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	actor = normalizeRevokeActor(actor)
+	if err := validatePrintableText("actor", actor, maxAccessTokenActor); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	now := s.now().UTC()
+	row := s.pool.QueryRow(ctx, `
+UPDATE knote_access_tokens
+SET revoked_at = COALESCE(revoked_at, $3),
+    revoked_by = CASE WHEN revoked_at IS NULL THEN $4 ELSE revoked_by END
+WHERE tenant_id = $1 AND token_id = $2
+RETURNING tenant_id, token_id, name, principal_id, secret_hash, read_only,
+          allowed_kbs_json, agent_id, created_by, created_at, expires_at, revoked_at, revoked_by
+`, tenantID, tokenID, now, actor)
+	rec, err := scanAccessTokenRow(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AccessTokenRecord{}, fmt.Errorf("%w: access token %q", ErrNotFound, tokenID)
+		}
+		return AccessTokenRecord{}, fmt.Errorf("controlstore: revoke access token: %w", err)
+	}
+	return rec, nil
 }

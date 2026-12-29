@@ -122,8 +122,14 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 ./bin/knote perm grant --type folder --target eng --relation editor --subject group:eng#member
 ./bin/knote perm restrict --type folder --target hr
 
-# 增量同步本地 Markdown 目录（自动跳过 SHA-256 未变更文件）
+# 签发可单点吊销的个人 / Agent 访问令牌（PAT）并一键生成 MCP 客户端配置
+./bin/knote token create --principal alice --name fx-agent --read-only --kb EngKB --ttl 30d
+./bin/knote token list --principal alice
+./bin/knote mcp-config --client fx --endpoint http://127.0.0.1:8090 --token "knote_pat_..." --kb EngKB
+
+# 增量推送本地 Markdown 目录，或按摘要增量反向拉取远端文档到本地
 ./bin/knote sync ./docs --prefix eng --json
+./bin/knote pull ./docs-mirror --prefix eng --json
 
 # 单文档增删改查与移动
 ./bin/knote doc list --prefix eng
@@ -179,7 +185,9 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `/v1/documents:revisions` | `GET` | Bearer JWT | 按最新优先列出文档保留的历史版本（`?path=&limit=`） |
 | `/v1/documents:restore` | `POST` | Bearer JWT | 回滚至指定历史版本并生成新版本（`path`, `revision`, `if_match`） |
 | `/v1/documents:move` | `POST` | Bearer JWT | 原子移动/重命名 |
-| `/v1/permissions` | `GET` / `POST` | Bearer JWT | 查询/变更直接 ReBAC 授权（`403` 防探测、`409` 最后一个组织管理员防自锁） |
+| `/v1/permissions` | `GET` / `POST` | Bearer PAT / JWT | 查询/变更直接 ReBAC 授权（`403` 防探测、`409` 最后一个组织管理员防自锁） |
+| `/v1/tokens` | `GET` / `POST` | Bearer PAT / JWT 或 `KNOTE_ADMIN_TOKEN` | 列出或签发托管 PAT 令牌（SHA-256 哈希落盘，支持 `read_only`、`allowed_kbs`、`ttl_seconds`） |
+| `/v1/tokens/<id>` | `DELETE` | Bearer PAT / JWT 或 `KNOTE_ADMIN_TOKEN` | 秒级单点吊销托管 PAT（普通账号仅可吊销自有令牌，管理员可吊销任意令牌） |
 | `/v1/admin/kbs` | `POST` | `KNOTE_ADMIN_TOKEN` | 动态创建并挂载新知识库（`kb_id`, 可选 `organization_id`） |
 | `/v1/admin/refresh` | `POST` | `KNOTE_ADMIN_TOKEN` | 强制刷新作用域与缓存 Epoch（带审计） |
 | `/v1/admin/revoke` | `POST` | `KNOTE_ADMIN_TOKEN` | 按 `resource_ids` 或 `source_paths` 吊销/退休（带审计） |
@@ -206,11 +214,11 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `--gc-interval` / `KNOTE_GC_INTERVAL` | `0`（关闭） | 可选周期性后台孤儿 Blob GC 间隔（如 `1h`） |
 | `--gc-min-age` / `KNOTE_GC_MIN_AGE` | `1h` | 定时 GC 回收前的孤儿 Blob 最小存活时间 |
 | `KNOTE_OPENFGA_ENDPOINT` / `API_TOKEN` | 必填 | OpenFGA 1.1 地址与密钥（`STORE_ID`/`MODEL_ID` 可选，留空时按 `--openfga-store-name` 自动初始化） |
-| `KNOTE_MCP_JWT_SECRET` 或 `KNOTE_MCP_JWKS_URL` | HTTP 必填 | HS256 密钥或 OIDC/JWKS 地址（`RS256`/`ES256`） |
+| `KNOTE_MCP_JWT_SECRET`、`KNOTE_MCP_JWKS_URL` 或 `KNOTE_ADMIN_TOKEN` | HTTP 至少其一 | HS256 密钥、OIDC/JWKS 地址（`RS256`/`ES256`）和/或用于托管 PAT（`knote_pat_...`）初始化的管理员密钥 |
 | `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | 可选 OpenAI 兼容向量接口（写入时预计算 chunk 向量、查询时仅 Embed 问题，可选 `KNOTE_EMBEDDING_MIN_SCORE` 余弦下限） |
 | `KNOTE_RECALL_PLUGIN` / `KNOTE_RECALL_PLUGIN_URL` | — | 可选可插拔召回插件（Go SDK `pkg/recall` 或 HTTP Webhook，支持 `stateless`/`indexed` 双模式及内置 BM25F `fallback`/`fuse` 兜底，详见 [`doc/recall-plugins.md`](doc/recall-plugins.md)） |
 | `KNOTE_CLUSTER_STATE_PATH` / `KNOTE_CLUSTER_REDIS_URL` | — | 可选多副本 HA 状态协调器与 Redis 分布式限流 |
-| `KNOTE_ENDPOINT` / `KNOTE_TOKEN` | — | CLI 远程服务地址与 JWT（`doc`、`perm`、`sync`、`retrieve`、`status`） |
+| `KNOTE_ENDPOINT` / `KNOTE_TOKEN` | — | CLI 远程服务地址与 PAT/JWT（`doc`、`perm`、`token`、`mcp-config`、`sync`、`pull`、`retrieve`、`status`） |
 
 ---
 

@@ -32,7 +32,7 @@ func registerDocumentRoutes(
 		}
 		defer release()
 
-		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		rt, err := resolveAuthorizedKBRuntime(r.Context(), resolver, claims, r)
 		if err != nil || rt.Documents == nil {
 			writeJSONError(w, http.StatusNotFound, "not_found")
 			return
@@ -58,7 +58,7 @@ func registerDocumentRoutes(
 		}
 		defer release()
 
-		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		rt, err := resolveAuthorizedKBRuntime(r.Context(), resolver, claims, r)
 		if err != nil || rt.Documents == nil {
 			writeJSONError(w, http.StatusNotFound, "not_found")
 			return
@@ -94,7 +94,7 @@ func registerDocumentRoutes(
 		}
 		defer release()
 
-		if cfg.ReadOnly {
+		if cfg.ReadOnly || claims.ReadOnly {
 			writeJSONError(w, http.StatusForbidden, "read_only")
 			return
 		}
@@ -102,7 +102,7 @@ func registerDocumentRoutes(
 			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 			return
 		}
-		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		rt, err := resolveAuthorizedKBRuntime(r.Context(), resolver, claims, r)
 		if err != nil || rt.Documents == nil {
 			writeJSONError(w, http.StatusForbidden, "forbidden")
 			return
@@ -151,7 +151,7 @@ func registerDocumentRoutes(
 		}
 		defer release()
 
-		if cfg.ReadOnly {
+		if cfg.ReadOnly || claims.ReadOnly {
 			writeJSONError(w, http.StatusForbidden, "read_only")
 			return
 		}
@@ -159,7 +159,7 @@ func registerDocumentRoutes(
 			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 			return
 		}
-		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		rt, err := resolveAuthorizedKBRuntime(r.Context(), resolver, claims, r)
 		if err != nil || rt.Documents == nil {
 			writeJSONError(w, http.StatusForbidden, "forbidden")
 			return
@@ -211,7 +211,7 @@ func registerDocumentRoutes(
 			writeJSONError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
-		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		rt, err := resolveAuthorizedKBRuntime(r.Context(), resolver, claims, r)
 		if err != nil || rt.Documents == nil {
 			if r.Method == http.MethodGet {
 				writeJSONError(w, http.StatusNotFound, "not_found")
@@ -221,15 +221,16 @@ func registerDocumentRoutes(
 			return
 		}
 
+		effectiveReadOnly := cfg.ReadOnly || claims.ReadOnly
 		switch r.Method {
 		case http.MethodGet:
 			handleHTTPGetDocument(w, r, rt, claims, docPath)
 		case http.MethodPut:
-			handleHTTPPutDocument(w, r, cfg.ReadOnly, rt, maxBody, claims, docPath)
+			handleHTTPPutDocument(w, r, effectiveReadOnly, rt, maxBody, claims, docPath)
 		case http.MethodPatch:
-			handleHTTPPatchDocument(w, r, cfg.ReadOnly, rt, maxBody, claims, docPath)
+			handleHTTPPatchDocument(w, r, effectiveReadOnly, rt, maxBody, claims, docPath)
 		case http.MethodDelete:
-			handleHTTPDeleteDocument(w, r, cfg.ReadOnly, rt, claims, docPath)
+			handleHTTPDeleteDocument(w, r, effectiveReadOnly, rt, claims, docPath)
 		}
 	}))
 }

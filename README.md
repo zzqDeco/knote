@@ -122,8 +122,14 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 ./bin/knote perm grant --type folder --target eng --relation editor --subject group:eng#member
 ./bin/knote perm restrict --type folder --target hr
 
-# Sync a local Markdown folder (digest-verified incremental upload)
+# Issue revocable managed Personal / Agent Access Tokens (PAT) & emit ready-to-paste MCP config
+./bin/knote token create --principal alice --name fx-agent --read-only --kb EngKB --ttl 30d
+./bin/knote token list --principal alice
+./bin/knote mcp-config --client fx --endpoint http://127.0.0.1:8090 --token "knote_pat_..." --kb EngKB
+
+# Sync a local Markdown folder (digest-verified incremental upload) and pull remote changes back locally
 ./bin/knote sync ./docs --prefix eng --json
+./bin/knote pull ./docs-mirror --prefix eng --json
 
 # CRUD individual documents
 ./bin/knote doc list --prefix eng
@@ -179,7 +185,9 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `/v1/documents:revisions` | `GET` | Bearer JWT | List retained document revisions newest-first (`?path=&limit=`) |
 | `/v1/documents:restore` | `POST` | Bearer JWT | Restore a retained historical revision as a new forward revision (`path`, `revision`, `if_match`) |
 | `/v1/documents:move` | `POST` | Bearer JWT | Atomic move/rename (`from_path`, `to_path`, `if_match`) |
-| `/v1/permissions` | `GET` / `POST` | Bearer JWT | Inspect/update direct ReBAC grants (`403` anti-oracle, `409` last org admin) |
+| `/v1/permissions` | `GET` / `POST` | Bearer PAT / JWT | Inspect/update direct ReBAC grants (`403` anti-oracle, `409` last org admin) |
+| `/v1/tokens` | `GET` / `POST` | Bearer PAT / JWT or `KNOTE_ADMIN_TOKEN` | List or mint revocable SHA-256 managed PATs (`read_only`, `allowed_kbs`, `ttl_seconds`) |
+| `/v1/tokens/<id>` | `DELETE` | Bearer PAT / JWT or `KNOTE_ADMIN_TOKEN` | Immediately revoke a managed PAT (self-service own tokens or admin any token) |
 | `/v1/admin/kbs` | `POST` | `KNOTE_ADMIN_TOKEN` | Dynamically create & mount a new knowledge base (`kb_id`, optional `organization_id`) |
 | `/v1/admin/refresh` | `POST` | `KNOTE_ADMIN_TOKEN` | Force scope refresh & cache epoch rotation (audited) |
 | `/v1/admin/revoke` | `POST` | `KNOTE_ADMIN_TOKEN` | Revoke/retire by `resource_ids` or `source_paths` (audited) |
@@ -206,11 +214,11 @@ export KNOTE_TOKEN="<signed-jwt-for-alice>"
 | `--gc-interval` / `KNOTE_GC_INTERVAL` | `0` (off) | Optional periodic background orphan blob GC interval (e.g. `1h`) |
 | `--gc-min-age` / `KNOTE_GC_MIN_AGE` | `1h` | Minimum orphan blob age before scheduled GC deletes it |
 | `KNOTE_OPENFGA_ENDPOINT` / `API_TOKEN` | Required | OpenFGA 1.1 endpoint & token (`STORE_ID`/`MODEL_ID` optional — auto-bootstrapped via `--openfga-store-name` when omitted) |
-| `KNOTE_MCP_JWT_SECRET` or `KNOTE_MCP_JWKS_URL` | Required (HTTP) | HS256 secret or OIDC/JWKS URL (`RS256`/`ES256`) |
+| `KNOTE_MCP_JWT_SECRET`, `KNOTE_MCP_JWKS_URL`, or `KNOTE_ADMIN_TOKEN` | At least one (HTTP) | HS256 JWT secret, OIDC/JWKS URL (`RS256`/`ES256`), and/or Admin token for Managed PAT bootstrap (`knote_pat_...`) |
 | `KNOTE_EMBEDDING_ENDPOINT` / `KNOTE_EMBEDDING_MODEL` | — | Optional OpenAI-compatible embeddings for write-time chunk vectors & query-time Vector RRF (optional `KNOTE_EMBEDDING_MIN_SCORE` cosine floor) |
 | `KNOTE_RECALL_PLUGIN` / `KNOTE_RECALL_PLUGIN_URL` | — | Optional pluggable recall driver (`pkg/recall` or HTTP Webhook `stateless`/`indexed`, `fallback`/`fuse` over built-in BM25F — see [`doc/recall-plugins.md`](doc/recall-plugins.md)) |
 | `KNOTE_CLUSTER_STATE_PATH` / `KNOTE_CLUSTER_REDIS_URL` | — | Optional multi-replica HA state coordinator & Redis distributed rate limiter |
-| `KNOTE_ENDPOINT` / `KNOTE_TOKEN` | — | Remote server URL and JWT used by CLI (`doc`, `perm`, `sync`, `retrieve`, `status`) |
+| `KNOTE_ENDPOINT` / `KNOTE_TOKEN` | — | Remote server URL and PAT/JWT used by CLI (`doc`, `perm`, `token`, `mcp-config`, `sync`, `pull`, `retrieve`, `status`) |
 
 ---
 

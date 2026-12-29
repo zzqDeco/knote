@@ -36,8 +36,14 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runKBCommand(args[1:], stdout, stderr)
 	case "perm":
 		return runPermCommand(args[1:], stdout, stderr)
+	case "token":
+		return runTokenCommand(args[1:], stdout, stderr)
+	case "mcp-config":
+		return runMCPConfigCommand(args[1:], stdout, stderr)
 	case "sync":
 		return runSyncCommand(args[1:], stdout, stderr)
+	case "pull":
+		return runPullCommand(args[1:], stdout, stderr)
 	case "retrieve":
 		return runRetrieveCommand(args[1:], stdout, stderr)
 	case "status":
@@ -91,7 +97,10 @@ func printCLIUsage(w io.Writer) {
   knote doc <cmd> [flags]          Manage remote documents (list, get, history, restore, put, patch, rm, mv)
   knote kb <cmd> [flags]           Manage remote knowledge bases (list, create)
   knote perm <cmd> [flags]         Manage remote ReBAC permissions (get, grant, revoke, restrict, unrestrict)
+  knote token <cmd> [flags]        Manage personal/agent access tokens (create, list, revoke)
+  knote mcp-config [flags]         Generate ready-to-paste MCP client config (generic, claude, cursor, fx, codex)
   knote sync [flags] <dir>         Synchronize a local Markdown directory to remote knote server
+  knote pull [flags] <dir>         Incrementally pull remote Markdown documents to a local directory
   knote retrieve [flags]           Retrieve pre-authorized evidence from remote server (or --fake)
   knote status [flags]             Show remote server health and scope status
   knote revoke [flags]             Revoke resources, refresh scope, or reconcile OpenFGA tuples

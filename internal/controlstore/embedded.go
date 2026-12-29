@@ -22,10 +22,11 @@ import (
 const embeddedSnapshotVersion = 1
 
 type embeddedSnapshot struct {
-	Version      int                 `json:"version"`
-	NextOutboxID int64               `json:"next_outbox_id"`
-	KBs          map[string]*kbState `json:"kbs"`
-	Outbox       []FGAOutboxEntry    `json:"outbox"`
+	Version      int                                     `json:"version"`
+	NextOutboxID int64                                   `json:"next_outbox_id"`
+	KBs          map[string]*kbState                     `json:"kbs"`
+	Outbox       []FGAOutboxEntry                        `json:"outbox"`
+	AccessTokens map[string]map[string]AccessTokenRecord `json:"access_tokens,omitempty"`
 }
 
 // EmbeddedStore is a zero-external-dependency, pure-Go transactional
@@ -37,6 +38,7 @@ type EmbeddedStore struct {
 	nextOutboxID int64
 	kbs          map[string]*kbState
 	outbox       []FGAOutboxEntry
+	accessTokens map[string]map[string]AccessTokenRecord
 }
 
 var _ Store = (*EmbeddedStore)(nil)
@@ -47,6 +49,7 @@ func NewMemoryStore() *EmbeddedStore {
 		now:          time.Now,
 		nextOutboxID: 1,
 		kbs:          make(map[string]*kbState),
+		accessTokens: make(map[string]map[string]AccessTokenRecord),
 	}
 }
 
@@ -88,6 +91,7 @@ func NewEmbeddedStore(filePath string) (*EmbeddedStore, error) {
 		now:          time.Now,
 		nextOutboxID: 1,
 		kbs:          make(map[string]*kbState),
+		accessTokens: make(map[string]map[string]AccessTokenRecord),
 	}
 	if err := s.loadFromDisk(); err != nil {
 		return nil, err
@@ -145,6 +149,14 @@ func (s *EmbeddedStore) loadFromDisk() error {
 	s.nextOutboxID = snap.NextOutboxID
 	s.kbs = snap.KBs
 	s.outbox = snap.Outbox
+	s.accessTokens = make(map[string]map[string]AccessTokenRecord, len(snap.AccessTokens))
+	for tenantID, byToken := range snap.AccessTokens {
+		copied := make(map[string]AccessTokenRecord, len(byToken))
+		for tokenID, rec := range byToken {
+			copied[tokenID] = cloneAccessTokenRecord(rec)
+		}
+		s.accessTokens[tenantID] = copied
+	}
 	return nil
 }
 
@@ -165,6 +177,7 @@ func (s *EmbeddedStore) persistLocked() error {
 		NextOutboxID: s.nextOutboxID,
 		KBs:          s.kbs,
 		Outbox:       s.outbox,
+		AccessTokens: s.accessTokens,
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -951,6 +964,143 @@ func (s *EmbeddedStore) ReferencedBlobs(ctx context.Context) (map[protocol.Conte
 		}
 	}
 	return refs, nil
+}
+
+func (s *EmbeddedStore) CreateAccessToken(ctx context.Context, req CreateAccessTokenRequest) (AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	norm, err := normalizeCreateAccessTokenRequest(req)
+	if err != nil {
+		return AccessTokenRecord{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accessTokens == nil {
+		s.accessTokens = make(map[string]map[string]AccessTokenRecord)
+	}
+	byTenant := s.accessTokens[norm.TenantID]
+	if byTenant != nil {
+		if _, exists := byTenant[norm.TokenID]; exists {
+			return AccessTokenRecord{}, fmt.Errorf("%w: access token %q already exists", ErrConflict, norm.TokenID)
+		}
+	} else {
+		byTenant = make(map[string]AccessTokenRecord)
+		s.accessTokens[norm.TenantID] = byTenant
+	}
+	rec := AccessTokenRecord{
+		TenantID:    norm.TenantID,
+		TokenID:     norm.TokenID,
+		Name:        norm.Name,
+		PrincipalID: norm.PrincipalID,
+		SecretHash:  norm.SecretHash,
+		ReadOnly:    norm.ReadOnly,
+		AllowedKBs:  append([]string(nil), norm.AllowedKBs...),
+		AgentID:     norm.AgentID,
+		CreatedBy:   norm.CreatedBy,
+		CreatedAt:   s.now().UTC(),
+		ExpiresAt:   cloneOptionalTime(norm.ExpiresAt),
+	}
+	byTenant[norm.TokenID] = rec
+	if err := s.persistLocked(); err != nil {
+		delete(byTenant, norm.TokenID)
+		return AccessTokenRecord{}, err
+	}
+	return cloneAccessTokenRecord(rec), nil
+}
+
+func (s *EmbeddedStore) GetAccessToken(ctx context.Context, tenantID, tokenID string) (AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	tokenID = strings.TrimSpace(tokenID)
+	if err := validateIdentifierToken("tenant_id", tenantID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	if err := validateAccessTokenID(tokenID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	byTenant := s.accessTokens[tenantID]
+	if byTenant == nil {
+		return AccessTokenRecord{}, fmt.Errorf("%w: access token %q", ErrNotFound, tokenID)
+	}
+	rec, ok := byTenant[tokenID]
+	if !ok {
+		return AccessTokenRecord{}, fmt.Errorf("%w: access token %q", ErrNotFound, tokenID)
+	}
+	return cloneAccessTokenRecord(rec), nil
+}
+
+func (s *EmbeddedStore) ListAccessTokens(ctx context.Context, tenantID, principalID string) ([]AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	if err := validateIdentifierToken("tenant_id", tenantID); err != nil {
+		return nil, err
+	}
+	principalID = strings.TrimSpace(principalID)
+	if principalID != "" {
+		if err := authz.ValidateConcreteUserID(principalID); err != nil {
+			return nil, fmt.Errorf("%w: principal_id: %v", ErrInvalidInput, err)
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	byTenant := s.accessTokens[tenantID]
+	out := make([]AccessTokenRecord, 0, len(byTenant))
+	for _, rec := range byTenant {
+		if principalID != "" && rec.PrincipalID != principalID {
+			continue
+		}
+		out = append(out, cloneAccessTokenRecord(rec))
+	}
+	sortAccessTokenRecords(out)
+	return out, nil
+}
+
+func (s *EmbeddedStore) RevokeAccessToken(ctx context.Context, tenantID, tokenID, actor string) (AccessTokenRecord, error) {
+	if err := checkCtx(ctx); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	tokenID = strings.TrimSpace(tokenID)
+	if err := validateIdentifierToken("tenant_id", tenantID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	if err := validateAccessTokenID(tokenID); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	actor = normalizeRevokeActor(actor)
+	if err := validatePrintableText("actor", actor, maxAccessTokenActor); err != nil {
+		return AccessTokenRecord{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byTenant := s.accessTokens[tenantID]
+	if byTenant == nil {
+		return AccessTokenRecord{}, fmt.Errorf("%w: access token %q", ErrNotFound, tokenID)
+	}
+	rec, ok := byTenant[tokenID]
+	if !ok {
+		return AccessTokenRecord{}, fmt.Errorf("%w: access token %q", ErrNotFound, tokenID)
+	}
+	if rec.RevokedAt != nil {
+		return cloneAccessTokenRecord(rec), nil
+	}
+	prev := rec
+	now := s.now().UTC()
+	rec.RevokedAt = &now
+	rec.RevokedBy = actor
+	byTenant[tokenID] = rec
+	if err := s.persistLocked(); err != nil {
+		byTenant[tokenID] = prev
+		return AccessTokenRecord{}, err
+	}
+	return cloneAccessTokenRecord(rec), nil
 }
 
 func (s *EmbeddedStore) Close() error {

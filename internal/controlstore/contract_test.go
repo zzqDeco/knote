@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/zzqDeco/knote/internal/authz"
 	"github.com/zzqDeco/knote/internal/protocol"
@@ -709,5 +713,129 @@ func RunStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store, scop
 	})
 	if err != nil || !decCarolHR.Allowed {
 		t.Fatalf("expected carol to retain can_view on sibling hr doc after eng prune: allowed=%v err=%v", decCarolHR.Allowed, err)
+	}
+
+	// Managed access tokens (PAT) contract: create, conflict, get, list/filter, idempotent revoke.
+	exp := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	hash1 := strings.Repeat("a", 64)
+	hash2 := strings.Repeat("b", 64)
+	created1, err := store.CreateAccessToken(ctx, CreateAccessTokenRequest{
+		TenantID:    scope.TenantID,
+		TokenID:     "tok_0011223344556677",
+		Name:        "fx-agent",
+		PrincipalID: "alice",
+		SecretHash:  hash1,
+		ReadOnly:    true,
+		AllowedKBs:  []string{"HRKB", "EngKB", "EngKB"},
+		AgentID:     "fx",
+		CreatedBy:   "admin",
+		ExpiresAt:   &exp,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccessToken(1): %v", err)
+	}
+	if created1.TokenID != "tok_0011223344556677" || !created1.ReadOnly || len(created1.AllowedKBs) != 2 ||
+		created1.AllowedKBs[0] != "EngKB" || created1.AllowedKBs[1] != "HRKB" {
+		t.Fatalf("unexpected created token 1: %+v", created1)
+	}
+	if _, err := store.CreateAccessToken(ctx, CreateAccessTokenRequest{
+		TenantID:    scope.TenantID,
+		TokenID:     "tok_0011223344556677",
+		Name:        "dup",
+		PrincipalID: "alice",
+		SecretHash:  hash1,
+		CreatedBy:   "admin",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate CreateAccessToken err = %v, want ErrConflict", err)
+	}
+	created2, err := store.CreateAccessToken(ctx, CreateAccessTokenRequest{
+		TenantID:    scope.TenantID,
+		TokenID:     "tok_8899aabbccddeeff",
+		Name:        "bob-cli",
+		PrincipalID: "bob",
+		SecretHash:  hash2,
+		CreatedBy:   "bob",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccessToken(2): %v", err)
+	}
+	got1, err := store.GetAccessToken(ctx, scope.TenantID, created1.TokenID)
+	if err != nil || got1.SecretHash != hash1 || got1.AgentID != "fx" {
+		t.Fatalf("GetAccessToken(1) = %+v, err=%v", got1, err)
+	}
+	if _, err := store.GetAccessToken(ctx, scope.TenantID, "tok_ffffffffffffffff"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing GetAccessToken err = %v, want ErrNotFound", err)
+	}
+	allToks, err := store.ListAccessTokens(ctx, scope.TenantID, "")
+	if err != nil || len(allToks) != 2 {
+		t.Fatalf("ListAccessTokens(all) = %d, err=%v", len(allToks), err)
+	}
+	aliceToks, err := store.ListAccessTokens(ctx, scope.TenantID, "alice")
+	if err != nil || len(aliceToks) != 1 || aliceToks[0].TokenID != created1.TokenID {
+		t.Fatalf("ListAccessTokens(alice) = %+v, err=%v", aliceToks, err)
+	}
+	rev1, err := store.RevokeAccessToken(ctx, scope.TenantID, created1.TokenID, "admin")
+	if err != nil || rev1.RevokedAt == nil || rev1.RevokedBy != "admin" {
+		t.Fatalf("RevokeAccessToken(1) = %+v, err=%v", rev1, err)
+	}
+	rev1Again, err := store.RevokeAccessToken(ctx, scope.TenantID, created1.TokenID, "alice")
+	if err != nil || rev1Again.RevokedAt == nil || !rev1Again.RevokedAt.Equal(*rev1.RevokedAt) || rev1Again.RevokedBy != "admin" {
+		t.Fatalf("idempotent RevokeAccessToken(1) = %+v, want original revoke metadata %+v, err=%v", rev1Again, rev1, err)
+	}
+	if _, err := store.RevokeAccessToken(ctx, scope.TenantID, "tok_ffffffffffffffff", "admin"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RevokeAccessToken(missing) err = %v, want ErrNotFound", err)
+	}
+	if _, err := store.GetAccessToken(ctx, "other_tenant", created2.TokenID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant GetAccessToken err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestEmbeddedStoreAccessTokenDiskPersistenceAndLegacyCompat(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "controlstore.json")
+
+	// 1. Legacy v1 snapshot without access_tokens key must load cleanly.
+	legacyJSON := `{"version":1,"next_outbox_id":1,"kbs":{},"outbox":[]}`
+	if err := os.WriteFile(stateFile, []byte(legacyJSON), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewEmbeddedStore(stateFile)
+	if err != nil {
+		t.Fatalf("NewEmbeddedStore(legacy v1): %v", err)
+	}
+	exp := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+	hash := strings.Repeat("c", 64)
+	if _, err := store.CreateAccessToken(ctx, CreateAccessTokenRequest{
+		TenantID:    "acme",
+		TokenID:     "tok_1234567890abcdef",
+		Name:        "fx-prod",
+		PrincipalID: "alice",
+		SecretHash:  hash,
+		ReadOnly:    true,
+		AllowedKBs:  []string{"EngKB"},
+		AgentID:     "fx",
+		CreatedBy:   "admin",
+		ExpiresAt:   &exp,
+	}); err != nil {
+		t.Fatalf("CreateAccessToken: %v", err)
+	}
+	if _, err := store.RevokeAccessToken(ctx, "acme", "tok_1234567890abcdef", "admin"); err != nil {
+		t.Fatalf("RevokeAccessToken: %v", err)
+	}
+	_ = store.Close()
+
+	// 2. Reopen from disk and verify exact token + revocation metadata survived.
+	reopened, err := NewEmbeddedStore(stateFile)
+	if err != nil {
+		t.Fatalf("reopen NewEmbeddedStore: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, err := reopened.GetAccessToken(ctx, "acme", "tok_1234567890abcdef")
+	if err != nil {
+		t.Fatalf("GetAccessToken after reload: %v", err)
+	}
+	if got.SecretHash != hash || !got.ReadOnly || len(got.AllowedKBs) != 1 || got.AllowedKBs[0] != "EngKB" || got.RevokedAt == nil || got.RevokedBy != "admin" {
+		t.Fatalf("reloaded access token mismatch: %+v", got)
 	}
 }

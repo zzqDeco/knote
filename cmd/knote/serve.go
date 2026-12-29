@@ -380,6 +380,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 
 	var (
 		authBackend      gateway.Authenticator
+		fallbackJWTAuth  gateway.Authenticator
 		stdioClaims      gateway.PrincipalClaims
 		adminToken       string
 		metricsToken     string
@@ -406,6 +407,12 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		authBackend = staticAuth
 		stdioClaims = staticAuth.Claims()
 	} else {
+		if adminValue := os.Getenv(adminTokenEnv); adminValue != "" {
+			if adminValue != strings.TrimSpace(adminValue) {
+				return nil, fmt.Errorf("%s must not contain leading or trailing whitespace", adminTokenEnv)
+			}
+			adminToken = adminValue
+		}
 		secret := os.Getenv(mcpJWTSecretEnv)
 		jwksURL := strings.TrimSpace(os.Getenv(mcpJWKSURLEnv))
 		hasSecret := strings.TrimSpace(secret) != ""
@@ -413,8 +420,8 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		switch {
 		case hasSecret && hasJWKS:
 			return nil, fmt.Errorf("only one of %s or %s may be configured for HTTP MCP gateway", mcpJWTSecretEnv, mcpJWKSURLEnv)
-		case !hasSecret && !hasJWKS:
-			return nil, fmt.Errorf("%s or %s is required for HTTP MCP gateway", mcpJWTSecretEnv, mcpJWKSURLEnv)
+		case !hasSecret && !hasJWKS && adminToken == "":
+			return nil, fmt.Errorf("%s, %s, or %s is required for HTTP MCP gateway", mcpJWTSecretEnv, mcpJWKSURLEnv, adminTokenEnv)
 		case hasSecret:
 			jwtAuth, err := gateway.NewHS256JWTAuthenticator(gateway.HS256Config{
 				Secret:             []byte(secret),
@@ -425,7 +432,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 			if err != nil {
 				return nil, fmt.Errorf("configure MCP JWT authenticator: %w", err)
 			}
-			authBackend = jwtAuth
+			fallbackJWTAuth = jwtAuth
 		case hasJWKS:
 			jwksAuth, err := gateway.NewJWKSJWTAuthenticator(gateway.JWKSConfig{
 				JWKSURL:            jwksURL,
@@ -436,13 +443,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 			if err != nil {
 				return nil, fmt.Errorf("configure MCP JWKS authenticator: %w", err)
 			}
-			authBackend = jwksAuth
-		}
-		if adminValue := os.Getenv(adminTokenEnv); adminValue != "" {
-			if adminValue != strings.TrimSpace(adminValue) {
-				return nil, fmt.Errorf("%s must not contain leading or trailing whitespace", adminTokenEnv)
-			}
-			adminToken = adminValue
+			fallbackJWTAuth = jwksAuth
 		}
 		if metricsValue := os.Getenv(metricsTokenEnv); metricsValue != "" {
 			if metricsValue != strings.TrimSpace(metricsValue) {
@@ -549,6 +550,20 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 	ctrlStore, err = controlstore.Open(ctx, dbDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open controlstore: %w", err)
+	}
+	tokenStore := &controlstoreAccessTokenAdapter{
+		store:    ctrlStore,
+		tenantID: scope.TenantID,
+	}
+	if !opts.MCPStdio {
+		patAuth, err := gateway.NewPATAuthenticator(tokenStore, protocolConsistency, nil)
+		if err != nil {
+			return nil, fmt.Errorf("configure managed PAT authenticator: %w", err)
+		}
+		authBackend, err = gateway.NewCompositeAuthenticator(patAuth, fallbackJWTAuth)
+		if err != nil {
+			return nil, fmt.Errorf("configure composite HTTP authenticator: %w", err)
+		}
 	}
 	objStore, err := objectstore.Open(objDSN)
 	if err != nil {
@@ -684,6 +699,7 @@ func buildServeRuntime(ctx context.Context, opts serveOptions) (*serveRuntime, e
 		Permissions:           defaultRT.Permissions,
 		Reconciler:            defaultRT.Reconciler,
 		KBResolver:            kbMgr,
+		TokenStore:            tokenStore,
 		BlobGC:                blobGC,
 		OutboxStatsFunc:       outboxStatsFn,
 		ReadOnly:              opts.ReadOnly,
@@ -966,4 +982,86 @@ func (w adminAuditFileWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+type controlstoreAccessTokenAdapter struct {
+	store    controlstore.Store
+	tenantID string
+}
+
+func (a *controlstoreAccessTokenAdapter) CreateAccessToken(ctx context.Context, req gateway.CreateStoredAccessToken) (gateway.StoredAccessToken, error) {
+	rec, err := a.store.CreateAccessToken(ctx, controlstore.CreateAccessTokenRequest{
+		TenantID:    a.tenantID,
+		TokenID:     req.TokenID,
+		Name:        req.Name,
+		PrincipalID: req.PrincipalID,
+		SecretHash:  req.SecretHash,
+		ReadOnly:    req.ReadOnly,
+		AllowedKBs:  req.AllowedKBs,
+		AgentID:     req.AgentID,
+		CreatedBy:   req.CreatedBy,
+		ExpiresAt:   req.ExpiresAt,
+	})
+	if err != nil {
+		return gateway.StoredAccessToken{}, mapControlstoreTokenError(err)
+	}
+	return toGatewayStoredAccessToken(rec), nil
+}
+
+func (a *controlstoreAccessTokenAdapter) GetAccessToken(ctx context.Context, tokenID string) (gateway.StoredAccessToken, error) {
+	rec, err := a.store.GetAccessToken(ctx, a.tenantID, tokenID)
+	if err != nil {
+		return gateway.StoredAccessToken{}, mapControlstoreTokenError(err)
+	}
+	return toGatewayStoredAccessToken(rec), nil
+}
+
+func (a *controlstoreAccessTokenAdapter) ListAccessTokens(ctx context.Context, principalID string) ([]gateway.StoredAccessToken, error) {
+	recs, err := a.store.ListAccessTokens(ctx, a.tenantID, principalID)
+	if err != nil {
+		return nil, mapControlstoreTokenError(err)
+	}
+	out := make([]gateway.StoredAccessToken, len(recs))
+	for i, rec := range recs {
+		out[i] = toGatewayStoredAccessToken(rec)
+	}
+	return out, nil
+}
+
+func (a *controlstoreAccessTokenAdapter) RevokeAccessToken(ctx context.Context, tokenID, actor string) (gateway.StoredAccessToken, error) {
+	rec, err := a.store.RevokeAccessToken(ctx, a.tenantID, tokenID, actor)
+	if err != nil {
+		return gateway.StoredAccessToken{}, mapControlstoreTokenError(err)
+	}
+	return toGatewayStoredAccessToken(rec), nil
+}
+
+func toGatewayStoredAccessToken(rec controlstore.AccessTokenRecord) gateway.StoredAccessToken {
+	return gateway.StoredAccessToken{
+		TokenID:     rec.TokenID,
+		Name:        rec.Name,
+		PrincipalID: rec.PrincipalID,
+		SecretHash:  rec.SecretHash,
+		ReadOnly:    rec.ReadOnly,
+		AllowedKBs:  rec.AllowedKBs,
+		AgentID:     rec.AgentID,
+		CreatedBy:   rec.CreatedBy,
+		CreatedAt:   rec.CreatedAt,
+		ExpiresAt:   rec.ExpiresAt,
+		RevokedAt:   rec.RevokedAt,
+		RevokedBy:   rec.RevokedBy,
+	}
+}
+
+func mapControlstoreTokenError(err error) error {
+	switch {
+	case errors.Is(err, controlstore.ErrNotFound):
+		return gateway.ErrAccessTokenNotFound
+	case errors.Is(err, controlstore.ErrConflict):
+		return gateway.ErrAccessTokenConflict
+	case errors.Is(err, controlstore.ErrInvalidInput):
+		return gateway.ErrAccessTokenInvalidInput
+	default:
+		return err
+	}
 }

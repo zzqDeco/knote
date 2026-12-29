@@ -29,7 +29,7 @@ func registerPermissionRoutes(
 		}
 		defer release()
 
-		rt, err := resolver.ResolveKB(r.Context(), extractRequestKB(r))
+		rt, err := resolveAuthorizedKBRuntime(r.Context(), resolver, claims, r)
 		if err != nil || rt.Permissions == nil {
 			if r.Method == http.MethodGet {
 				writeJSONError(w, http.StatusNotFound, "not_found")
@@ -53,7 +53,7 @@ func registerPermissionRoutes(
 			return
 		}
 
-		if cfg.ReadOnly {
+		if cfg.ReadOnly || claims.ReadOnly {
 			writeJSONError(w, http.StatusForbidden, "read_only")
 			return
 		}
