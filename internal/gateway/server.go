@@ -57,6 +57,7 @@ type ServerConfig struct {
 	Reconciler            TupleReconciler
 	BlobGC                *authorized.BlobGarbageCollector
 	KBResolver            KBResolver
+	TokenStore            AccessTokenStore
 	OutboxStatsFunc       func(ctx context.Context) (OutboxMetricsSnapshot, error)
 	ReadOnly              bool
 	Authenticator         Authenticator
@@ -316,6 +317,9 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 	if cfg.Permissions != nil || cfg.KBResolver != nil {
 		registerPermissionRoutes(mux, cfg, resolver, maxBody, observeRoute, guard)
 	}
+	if cfg.TokenStore != nil {
+		registerTokenRoutes(mux, cfg, resolver, maxBody, allowedOrigins, metrics, audit, observeRoute, guard)
+	}
 	if cfg.KBResolver != nil {
 		mux.HandleFunc("/v1/kbs", observeRoute("/v1/kbs", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
@@ -333,7 +337,7 @@ func NewHTTPHandler(cfg ServerConfig) (http.Handler, error) {
 				writeJSONError(w, http.StatusInternalServerError, "kb_list_failed")
 				return
 			}
-			writeJSONResponse(w, http.StatusOK, res)
+			writeJSONResponse(w, http.StatusOK, filterVisibleKBsForClaims(res, claims))
 		}))
 	}
 
@@ -698,6 +702,33 @@ func NewHTTPServer(listenAddr string, handler http.Handler) *http.Server {
 		WriteTimeout:      defaultWriteTimeout,
 		IdleTimeout:       defaultIdleTimeout,
 	}
+}
+
+func resolveAuthorizedKBRuntime(ctx context.Context, resolver KBResolver, claims PrincipalClaims, r *http.Request) (*KBRuntime, error) {
+	if resolver == nil {
+		return nil, ErrKBNotFound
+	}
+	reqKB := extractRequestKB(r)
+	if reqKB == "" && len(claims.AllowedKBs) == 1 {
+		reqKB = claims.AllowedKBs[0]
+	}
+	if reqKB != "" && !claims.AllowsKB(reqKB) {
+		return nil, ErrKBNotFound
+	}
+	rt, err := resolver.ResolveKB(ctx, reqKB)
+	if err != nil || rt == nil {
+		return nil, ErrKBNotFound
+	}
+	resolvedKB := strings.TrimSpace(rt.KBID)
+	if resolvedKB == "" && rt.Scope != nil {
+		if st, stErr := rt.Scope.Status(ctx); stErr == nil {
+			resolvedKB = strings.TrimSpace(st.KnowledgeBaseID)
+		}
+	}
+	if resolvedKB != "" && !claims.AllowsKB(resolvedKB) {
+		return nil, ErrKBNotFound
+	}
+	return rt, nil
 }
 
 func originAllowed(origin string, allowed map[string]struct{}) bool {

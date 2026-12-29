@@ -249,6 +249,38 @@ type OutboxStats struct {
 	OldestAt     time.Time `json:"oldest_at,omitempty"`
 }
 
+// AccessTokenRecord stores one managed Personal / Agent Access Token (PAT)
+// metadata row alongside its SHA-256 secret hash (never plaintext).
+type AccessTokenRecord struct {
+	TenantID    string     `json:"tenant_id"`
+	TokenID     string     `json:"token_id"`
+	Name        string     `json:"name"`
+	PrincipalID string     `json:"principal_id"`
+	SecretHash  string     `json:"secret_hash"`
+	ReadOnly    bool       `json:"read_only,omitempty"`
+	AllowedKBs  []string   `json:"allowed_kbs,omitempty"`
+	AgentID     string     `json:"agent_id,omitempty"`
+	CreatedBy   string     `json:"created_by"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy   string     `json:"revoked_by,omitempty"`
+}
+
+// CreateAccessTokenRequest describes a new managed access token row to persist.
+type CreateAccessTokenRequest struct {
+	TenantID    string
+	TokenID     string
+	Name        string
+	PrincipalID string
+	SecretHash  string
+	ReadOnly    bool
+	AllowedKBs  []string
+	AgentID     string
+	CreatedBy   string
+	ExpiresAt   *time.Time
+}
+
 // Store is the transactional relational control plane backing online document
 // CRUD, dynamic cross-document graph maintenance, ACL ledgers, OpenFGA outbox
 // synchronization, and multi-replica incremental index feeds.
@@ -284,6 +316,11 @@ type Store interface {
 
 	AuthoritativeTuples(ctx context.Context, tenantID, kbID string) ([]authz.Tuple, error)
 	ReferencedBlobs(ctx context.Context) (map[protocol.ContentDigest]struct{}, error)
+
+	CreateAccessToken(ctx context.Context, req CreateAccessTokenRequest) (AccessTokenRecord, error)
+	GetAccessToken(ctx context.Context, tenantID, tokenID string) (AccessTokenRecord, error)
+	ListAccessTokens(ctx context.Context, tenantID, principalID string) ([]AccessTokenRecord, error)
+	RevokeAccessToken(ctx context.Context, tenantID, tokenID, actor string) (AccessTokenRecord, error)
 
 	Close() error
 }

@@ -31,7 +31,7 @@ const (
 var ErrUnauthorized = errors.New("unauthorized")
 
 // PrincipalClaims represents the verified caller identity extracted solely at
-// the trusted transport boundary (Bearer JWT or process-level stdio binding).
+// the trusted transport boundary (Bearer JWT, managed PAT, or process-level stdio binding).
 type PrincipalClaims struct {
 	PrincipalID       string
 	IdentityWatermark string
@@ -39,6 +39,26 @@ type PrincipalClaims struct {
 	AgentID           string
 	TaskID            string
 	Consistency       protocol.ConsistencyPreference
+	ReadOnly          bool
+	AllowedKBs        []string
+}
+
+// AllowsKB reports whether these claims are permitted to access kbID. An empty
+// AllowedKBs list means unrestricted (subject to OpenFGA ReBAC).
+func (c PrincipalClaims) AllowsKB(kbID string) bool {
+	if len(c.AllowedKBs) == 0 {
+		return true
+	}
+	trimmed := strings.TrimSpace(kbID)
+	if trimmed == "" {
+		return false
+	}
+	for _, allowed := range c.AllowedKBs {
+		if allowed == trimmed {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate enforces all identity contract invariants on verified claims.
@@ -59,6 +79,11 @@ func (c PrincipalClaims) Validate() error {
 	}
 	if c.TaskID != "" {
 		if err := validateGatewayToken("task_id", c.TaskID); err != nil {
+			return err
+		}
+	}
+	for _, kb := range c.AllowedKBs {
+		if err := validateGatewayToken("allowed_kb", kb); err != nil {
 			return err
 		}
 	}

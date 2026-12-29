@@ -709,7 +709,7 @@ func sortedKeys[V any](m map[string]V) []string {
 func normalizeMetricRoute(route string) string {
 	switch route {
 	case "/healthz", "/mcp", "/metrics", "/v1/admin/refresh", "/v1/admin/revoke", "/v1/admin/reconcile", "/v1/admin/gc", "/v1/admin/kbs",
-		"/v1/kbs", "/v1/documents", "/v1/documents/{path}", "/v1/documents:move", "/v1/documents:revisions", "/v1/documents:restore", "/v1/permissions":
+		"/v1/kbs", "/v1/tokens", "/v1/tokens/{id}", "/v1/documents", "/v1/documents/{path}", "/v1/documents:move", "/v1/documents:revisions", "/v1/documents:restore", "/v1/permissions":
 		return route
 	default:
 		return "other"
@@ -765,7 +765,7 @@ func normalizeMetricBackendErrorReason(reason string) string {
 
 func normalizeMetricAdminAction(action string) string {
 	switch action {
-	case "refresh", "revoke", "reconcile", "gc", "create_kb":
+	case "refresh", "revoke", "reconcile", "gc", "create_kb", "create_token", "revoke_token":
 		return action
 	default:
 		return "unknown"
